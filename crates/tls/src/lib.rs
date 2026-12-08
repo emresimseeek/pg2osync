@@ -236,6 +236,10 @@ impl TlsSettings {
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
         std::sync::OnceLock::new();
+    // rustls 0.23.47+ deprecated the ring provider because it lacks post-quantum
+    // key exchange; keep ring here until the workspace migrates its TLS crates
+    // to aws-lc-rs together.
+    #[allow(deprecated)]
     PROVIDER
         .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
         .clone()
