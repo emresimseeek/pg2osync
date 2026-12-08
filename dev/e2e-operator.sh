@@ -248,8 +248,8 @@ ok "the source has rows to load"
 say "3. the operator"
 # The manifests pin released images; this run has just built its own.
 kubectl kustomize deploy/operator \
-  | sed -E -e "s#ghcr\.io/kennywillbe/pg2osync-operator:[^\"[:space:]]+#$OPERATOR_IMAGE#" \
-           -e "s#ghcr\.io/kennywillbe/pg2osync:[^\"[:space:]]+#$PIPELINE_IMAGE#" \
+  | sed -E -e "s#ghcr\.io/emresimseeek/pg2osync-operator:[^\"[:space:]]+#$OPERATOR_IMAGE#" \
+           -e "s#ghcr\.io/emresimseeek/pg2osync:[^\"[:space:]]+#$PIPELINE_IMAGE#" \
     > "$WORK/operator.yaml"
 kubectl apply -f "$WORK/operator.yaml" > /dev/null
 k wait --for=condition=available deploy/pg2osync-operator --timeout=180s > /dev/null

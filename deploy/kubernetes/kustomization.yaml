@@ -12,5 +12,5 @@ resources:
   # - poddisruptionbudget.yaml   # blocks node drains until you move the pod
 
 images:
-  - name: ghcr.io/kennywillbe/pg2osync
+  - name: ghcr.io/emresimseeek/pg2osync
     newTag: 2.0.0 # x-release-please-version

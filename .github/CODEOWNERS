@@ -4,4 +4,4 @@
 # Deliberately not enforced through `require_code_owner_reviews`: GitHub does not
 # let anyone approve their own pull request, so on a single-maintainer repository
 # that setting blocks every merge including the maintainer's own.
-*       @kennywillbe
+*       @emresimseeek

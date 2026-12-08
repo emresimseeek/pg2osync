@@ -11,5 +11,5 @@ resources:
   - deployment.yaml
 
 images:
-  - name: ghcr.io/kennywillbe/pg2osync-operator
+  - name: ghcr.io/emresimseeek/pg2osync-operator
     newTag: 2.0.0 # x-release-please-version

@@ -93,7 +93,7 @@ of [`[api]`](configuration.md#get-synced).
 
 ### Dashboard
 
-[`deploy/grafana/pg2osync.json`](https://github.com/kennywillbe/pg2osync/blob/main/deploy/grafana/pg2osync.json)
+[`deploy/grafana/pg2osync.json`](https://github.com/emresimseeek/pg2osync/blob/main/deploy/grafana/pg2osync.json)
 is a Grafana dashboard built from the series above: Dashboards → New → Import,
 paste the file, pick a Prometheus data source. It asks for nothing else — the
 data source, the instance and the source are dashboard variables, the last

@@ -63,7 +63,7 @@ docker run --rm \
   -e PG2OSYNC_TARGET_PASSWORD="…" \
   -v "$PWD/pg2osync.toml:/etc/pg2osync/pg2osync.toml:ro" \
   -p 9100:9100 \
-  ghcr.io/kennywillbe/pg2osync:2.0.0
+  ghcr.io/emresimseeek/pg2osync:2.0.0
 ```
 <!-- x-release-please-end -->
 
@@ -73,22 +73,22 @@ override it to use another subcommand:
 
 <!-- x-release-please-start-version -->
 ```sh
-docker run --rm … ghcr.io/kennywillbe/pg2osync:2.0.0 \
+docker run --rm … ghcr.io/emresimseeek/pg2osync:2.0.0 \
   validate -c /etc/pg2osync/pg2osync.toml
 ```
 <!-- x-release-please-end -->
 
 Build it yourself with `docker build -t pg2osync:local .`.
 
-A compose example lives in [deploy/docker-compose.yml](https://github.com/kennywillbe/pg2osync/blob/main/deploy/docker-compose.yml),
+A compose example lives in [deploy/docker-compose.yml](https://github.com/emresimseeek/pg2osync/blob/main/deploy/docker-compose.yml),
 which brings up the tool alone against databases you already run. For a stack
 that needs nothing of yours — PostgreSQL, OpenSearch and pg2osync together,
 seeded, with a searchable row at the end of it — start from
-[examples/docker-compose.yml](https://github.com/kennywillbe/pg2osync/blob/main/examples/docker-compose.yml).
+[examples/docker-compose.yml](https://github.com/emresimseeek/pg2osync/blob/main/examples/docker-compose.yml).
 
 ## Kubernetes with Helm
 
-The chart lives in [deploy/helm/pg2osync](https://github.com/kennywillbe/pg2osync/tree/main/deploy/helm/pg2osync).
+The chart lives in [deploy/helm/pg2osync](https://github.com/emresimseeek/pg2osync/tree/main/deploy/helm/pg2osync).
 
 ```sh
 helm install pg2osync deploy/helm/pg2osync \
@@ -223,7 +223,7 @@ helm template pg2osync deploy/helm/pg2osync -f my-values.yaml
 ## Kubernetes without Helm
 
 Plain manifests with a Kustomization are in
-[deploy/kubernetes](https://github.com/kennywillbe/pg2osync/tree/main/deploy/kubernetes):
+[deploy/kubernetes](https://github.com/emresimseeek/pg2osync/tree/main/deploy/kubernetes):
 
 ```sh
 kubectl apply -k deploy/kubernetes
@@ -449,7 +449,7 @@ Operator or External Secrets' Vault provider and follow the recipe below.
 pg2osync reads the environment once, at startup, so a rotated secret does not
 reach the running process. Restart the pod:
 `kubectl -n pg2osync rollout restart deploy/pg2osync`. Reloading credentials in
-place is [issue #145](https://github.com/kennywillbe/pg2osync/issues/145).
+place is [issue #145](https://github.com/emresimseeek/pg2osync/issues/145).
 
 ### AWS Secrets Manager, through the CSI driver
 
@@ -535,7 +535,7 @@ files and the synced Secret on its poll interval, but an environment variable a
 Secret populated is fixed for the life of the container. A rotated secret needs
 a restart — `kubectl -n pg2osync rollout restart deploy/pg2osync` — and so does
 a rotated certificate, which pg2osync reads once, when it opens the connection.
-Tracked as [issue #145](https://github.com/kennywillbe/pg2osync/issues/145).
+Tracked as [issue #145](https://github.com/emresimseeek/pg2osync/issues/145).
 
 ### External Secrets Operator
 
@@ -648,7 +648,7 @@ consumed through `envFrom`. So the mounted certificate changes on disk while
 the environment the process started with does not — and pg2osync reads both
 only at startup. Restart after a rotation:
 `kubectl -n pg2osync rollout restart deploy/pg2osync`. Reloading without a
-restart is [issue #145](https://github.com/kennywillbe/pg2osync/issues/145).
+restart is [issue #145](https://github.com/emresimseeek/pg2osync/issues/145).
 
 ### Why the binary has no secrets-manager client
 

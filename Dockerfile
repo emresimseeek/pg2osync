@@ -67,7 +67,7 @@ COPY --from=operator-builder /build/pg2osync-operator /usr/local/bin/pg2osync-op
 
 LABEL org.opencontainers.image.title="pg2osync-operator" \
       org.opencontainers.image.description="Kubernetes operator reconciling Pg2osync resources into pipelines" \
-      org.opencontainers.image.source="https://github.com/kennywillbe/pg2osync" \
+      org.opencontainers.image.source="https://github.com/emresimseeek/pg2osync" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 USER 10001:10001
@@ -84,7 +84,7 @@ COPY --from=builder /build/pg2osync /usr/local/bin/pg2osync
 
 LABEL org.opencontainers.image.title="pg2osync" \
       org.opencontainers.image.description="Real-time PostgreSQL/MySQL to OpenSearch, Elasticsearch and Meilisearch sync" \
-      org.opencontainers.image.source="https://github.com/kennywillbe/pg2osync" \
+      org.opencontainers.image.source="https://github.com/emresimseeek/pg2osync" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 USER 10001:10001

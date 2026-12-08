@@ -8,7 +8,7 @@ The latest `2.x` release is supported. Fixes do not go back to 1.x.
 
 Please **do not open a public issue** for security problems.
 
-Use GitHub's [private vulnerability reporting](https://github.com/kennywillbe/pg2osync/security/advisories/new).
+Use GitHub's [private vulnerability reporting](https://github.com/emresimseeek/pg2osync/security/advisories/new).
 Include:
 
 - affected version (`pg2osync --version`) and deployment shape

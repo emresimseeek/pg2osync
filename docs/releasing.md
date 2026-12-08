@@ -77,7 +77,7 @@ consider zero commits and propose nothing.
 
 Watch the **Release** workflow afterwards. It builds static binaries for Linux
 and macOS on x86-64 and arm64, attaches them with checksums, and pushes
-`ghcr.io/kennywillbe/pg2osync` and `ghcr.io/kennywillbe/pg2osync-operator`,
+`ghcr.io/emresimseeek/pg2osync` and `ghcr.io/emresimseeek/pg2osync-operator`,
 each tagged with the version and with `major.minor`. Both images come from the
 same Dockerfile and always ship together: `deploy/operator` pins both, so an
 operator release with no matching pipeline image is an install that cannot come
@@ -154,8 +154,8 @@ plan is public whatever the repository is, and the docs must not lead the code
 out. Once the repository is public, one setting starts it:
 
 ```sh
-gh api -X POST repos/kennywillbe/pg2osync/pages -f build_type=workflow
+gh api -X POST repos/emresimseeek/pg2osync/pages -f build_type=workflow
 ```
 
 Or **Settings → Pages → Source: GitHub Actions**. The site is then
-<https://kennywillbe.github.io/pg2osync/>, and nothing else has to be done again.
+<https://emresimseeek.github.io/pg2osync/>, and nothing else has to be done again.

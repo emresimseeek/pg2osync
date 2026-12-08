@@ -7,7 +7,7 @@ will not be merged, however convenient it is.
 ## Getting set up
 
 ```sh
-git clone https://github.com/kennywillbe/pg2osync
+git clone https://github.com/emresimseeek/pg2osync
 cd pg2osync
 cargo build
 
@@ -89,7 +89,7 @@ Elasticsearch 9202, Meilisearch 7701, Qdrant 6334, MySQL/MariaDB 13307), so the
 dev stack keeps running beside them.
 
 The Meilisearch cell is advisory — `compat.yml` marks it `continue-on-error`
-while [#122](https://github.com/kennywillbe/pg2osync/issues/122) is open — so a
+while [#122](https://github.com/emresimseeek/pg2osync/issues/122) is open — so a
 failure there prints `!` and does not make your run red.
 
 Two other failures are known to be timing rather than breakage, and the
@@ -224,7 +224,7 @@ Design rationale lives in [docs/decisions.md](docs/decisions.md). If your
 change contradicts a recorded decision, update that document in the same pull
 request and explain why.
 
-`docs/` is also the source of <https://kennywillbe.github.io/pg2osync/>, built
+`docs/` is also the source of <https://emresimseeek.github.io/pg2osync/>, built
 with mdBook. A new page has to be listed in
 [docs/SUMMARY.md](docs/SUMMARY.md) or CI fails, since a page nothing links to is
 a page nobody finds. Build it locally with `mdbook build` and read it with

@@ -30,7 +30,7 @@ fan-out to multiple consumers, no message replay, no transformation language.
 
 ## Install
 
-Every [release](https://github.com/kennywillbe/pg2osync/releases) ships a
+Every [release](https://github.com/emresimseeek/pg2osync/releases) ships a
 static binary for Linux and macOS on x86-64 and arm64, with a `.sha256` beside
 each archive:
 
@@ -38,8 +38,8 @@ each archive:
 ```sh
 v=v2.0.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                        # x86_64-apple-darwin, aarch64-apple-darwin
-curl -fsSLO "https://github.com/kennywillbe/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz"
-curl -fsSLO "https://github.com/kennywillbe/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz.sha256"
+curl -fsSLO "https://github.com/emresimseeek/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz"
+curl -fsSLO "https://github.com/emresimseeek/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz.sha256"
 sha256sum -c "pg2osync-$v-$t.tar.gz.sha256"   # shasum -a 256 -c on macOS
 tar -xzf "pg2osync-$v-$t.tar.gz" && sudo install pg2osync /usr/local/bin/
 ```
@@ -47,7 +47,7 @@ tar -xzf "pg2osync-$v-$t.tar.gz" && sudo install pg2osync /usr/local/bin/
 
 <!-- x-release-please-start-version -->
 Or run the multi-architecture image, tagged with the version, `major.minor` and
-`latest`: `docker run ghcr.io/kennywillbe/pg2osync:2.0.0`.
+`latest`: `docker run ghcr.io/emresimseeek/pg2osync:2.0.0`.
 <!-- x-release-please-end -->
 
 The archive holds the one `pg2osync` executable and nothing else. Or build from
@@ -55,13 +55,13 @@ source with Rust 1.90 or newer — the version CI enforces; the binary links no 
 libraries, so a toolchain is all it needs:
 
 ```sh
-git clone https://github.com/kennywillbe/pg2osync && cd pg2osync
+git clone https://github.com/emresimseeek/pg2osync && cd pg2osync
 cargo build --release          # ./target/release/pg2osync
 cargo install --path crates/bin  # or put it on PATH
 ```
 
 Kubernetes manifests, the Helm chart, systemd and secrets managers are covered
-in [Deployment](https://kennywillbe.github.io/pg2osync/deployment.html).
+in [Deployment](https://emresimseeek.github.io/pg2osync/deployment.html).
 
 ## Quickstart
 
@@ -97,7 +97,7 @@ pg2osync run                  # initial load, then streaming
 ## Documentation
 
 Everything else — configuration, sources, sinks, operations, performance and
-design decisions — is at **<https://kennywillbe.github.io/pg2osync/>**, built
+design decisions — is at **<https://emresimseeek.github.io/pg2osync/>**, built
 from [`docs/`](docs/SUMMARY.md). [CONTRIBUTING.md](CONTRIBUTING.md) covers
 development.
 
