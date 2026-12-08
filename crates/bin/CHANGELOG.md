@@ -16,6 +16,20 @@ What a major version promises here: the **configuration file** and the
 make an existing `pg2osync.toml` stop loading, or make a running pipeline
 re-read a table from the start, is a major version.
 
+## [2.0.1](https://github.com/emresimseeek/pg2osync/compare/v2.0.0...v2.0.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** bump kube from 4.2.0 to 5.0.0 ([#268](https://github.com/emresimseeek/pg2osync/issues/268)) ([284d50a](https://github.com/emresimseeek/pg2osync/commit/284d50ac4ddf87f65561ee051aa6a7cf2fcb8192))
+* **deps:** bump the patch-updates group across 1 directory with 7 updates ([#270](https://github.com/emresimseeek/pg2osync/issues/270)) ([5e8593e](https://github.com/emresimseeek/pg2osync/commit/5e8593eb4bd17477d81778d037f986a89ef6218d))
+* update GitHub username references to emresimseeek ([#271](https://github.com/emresimseeek/pg2osync/issues/271)) ([a2c62f7](https://github.com/emresimseeek/pg2osync/commit/a2c62f7fb2db8302cfa1bf2d93d753cefaf69eb4))
+
+
+### Dependencies
+
+* **deps:** bump taiki-e/install-action from 2.90.6 to 2.90.11 ([#269](https://github.com/emresimseeek/pg2osync/issues/269)) ([a1114ea](https://github.com/emresimseeek/pg2osync/commit/a1114eac648719854e1000be1100787aa351a1d4))
+
 ## [2.0.0](https://github.com/kennywillbe/pg2osync/compare/v1.5.2...v2.0.0) (2026-11-24)
 
 
