@@ -46,12 +46,12 @@ index = "users"
 ```
 
 Installing it is in the
-[README](https://github.com/kennywillbe/pg2osync#install). This site is the rest:
+[README](https://github.com/emresimseeek/pg2osync#install). This site is the rest:
 
-- **[The five-minute quickstart](https://github.com/kennywillbe/pg2osync/blob/main/examples/docker-compose.yml)**
+- **[The five-minute quickstart](https://github.com/emresimseeek/pg2osync/blob/main/examples/docker-compose.yml)**
   — PostgreSQL, OpenSearch and pg2osync in one `docker compose up`, seeded, with
   a searchable row at the end of it; and
-  [a browser demo](https://github.com/kennywillbe/pg2osync/tree/main/examples/nextjs-demo)
+  [a browser demo](https://github.com/emresimseeek/pg2osync/tree/main/examples/nextjs-demo)
   that times how long a write takes to become searchable.
 - **[Configuration](configuration.md)** — every option, with what each one costs.
 - **Sources** — what [PostgreSQL](sources/postgresql.md) and
@@ -80,7 +80,7 @@ Installing it is in the
   this way rather than another.
 
 Every number in these pages was measured by a script in
-[`dev/`](https://github.com/kennywillbe/pg2osync/tree/main/dev), and the page
+[`dev/`](https://github.com/emresimseeek/pg2osync/tree/main/dev), and the page
 says which one. Where a limit has not been measured, it says that instead.
 
 ## Why this instead of the usual stack

@@ -1,7 +1,7 @@
 [book]
 title = "pg2osync"
 description = "Real-time PostgreSQL and MySQL replication into OpenSearch, Elasticsearch and Meilisearch"
-authors = ["kennywillbe"]
+authors = ["emresimseeek"]
 language = "en"
 # The book is built straight out of docs/, so the site and the files people read
 # on GitHub are the same files. Nothing is copied or generated into a second
@@ -14,8 +14,8 @@ build-dir = "target/book"
 create-missing = false
 
 [output.html]
-git-repository-url = "https://github.com/kennywillbe/pg2osync"
-edit-url-template = "https://github.com/kennywillbe/pg2osync/edit/main/{path}"
+git-repository-url = "https://github.com/emresimseeek/pg2osync"
+edit-url-template = "https://github.com/emresimseeek/pg2osync/edit/main/{path}"
 site-url = "/pg2osync/"
 default-theme = "rust"
 # Without this, an OS in dark mode gets mdBook's factory navy instead of the

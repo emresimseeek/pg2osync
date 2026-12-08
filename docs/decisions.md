@@ -28,7 +28,7 @@ and the bold sentence is what to search for inside it.
 ### Read these first
 
 The load-bearing ones. Breaking any of these is a bug even when the tests pass,
-which is why [AGENTS.md](https://github.com/kennywillbe/pg2osync/blob/main/AGENTS.md)
+which is why [AGENTS.md](https://github.com/emresimseeek/pg2osync/blob/main/AGENTS.md)
 repeats most of them.
 
 - **Read the replication log, not triggers or timestamps.** — [Change capture](#change-capture)
@@ -941,7 +941,7 @@ checkpoint already has.
 The alias is flipped before the restart because it costs nothing to: the old
 index is exactly as stale as the new one at that moment, and both catch up
 from the same replay. A live cutover with a freshness gap of seconds is still
-two instances, as [operations.md](https://github.com/kennywillbe/pg2osync/blob/main/docs/operations.md)
+two instances, as [operations.md](https://github.com/emresimseeek/pg2osync/blob/main/docs/operations.md)
 describes — dual-writing from one process is not on the table. The seconds are
 the new instance stopped for its `switch-alias`: the lease check cannot tell a
 pipeline writing the index the alias moves to from one writing the index it
@@ -1925,7 +1925,7 @@ one, because it implies a guarantee. Options that had no effect were removed
 rather than documented.
 
 **Advisories are reviewed, not muted.** `cargo audit` runs in CI when the
-dependencies move, and every entry in [`.cargo/audit.toml`](https://github.com/kennywillbe/pg2osync/blob/main/.cargo/audit.toml)
+dependencies move, and every entry in [`.cargo/audit.toml`](https://github.com/emresimseeek/pg2osync/blob/main/.cargo/audit.toml)
 carries the argument for why the advisory does not reach this binary — for the
 `rsa` sidechannel, that the process holds no private key to leak. An advisory
 with no such argument is a bug to fix, not a line to add there.

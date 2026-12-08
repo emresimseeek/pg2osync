@@ -69,11 +69,11 @@ contract.
 No cell is marked advisory. One with a known gap would be, and kept red
 rather than trimmed, because the gap is the finding. The Meilisearch cell was advisory
 until the sink could start twice against one index
-([#122](https://github.com/kennywillbe/pg2osync/issues/122)), and the
+([#122](https://github.com/emresimseeek/pg2osync/issues/122)), and the
 Elasticsearch cell until the last write it could not make went green: a
 section pointed at an alias, which `require_alias` makes the normal shape,
 halted before its first write
-([#178](https://github.com/kennywillbe/pg2osync/issues/178)).
+([#178](https://github.com/emresimseeek/pg2osync/issues/178)).
 
 The matrix also runs on a pull request that touches the workflow, those
 scripts, a sink crate or the `Sink` contract, so the change that would break it
@@ -197,4 +197,4 @@ supported, say so here, in the [feature list](index.md#features) and in the
 README — a claim no job checks is the thing
 this page exists to prevent. Re-run the failed cell once first: the known
 timing flakes, and the etiquette around them, are listed in
-[CONTRIBUTING.md](https://github.com/kennywillbe/pg2osync/blob/main/CONTRIBUTING.md#before-every-push).
+[CONTRIBUTING.md](https://github.com/emresimseeek/pg2osync/blob/main/CONTRIBUTING.md#before-every-push).

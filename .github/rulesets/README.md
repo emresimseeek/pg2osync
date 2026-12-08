@@ -9,10 +9,10 @@ They are **documentation, not the source of truth** — GitHub is. Re-export aft
 changing anything:
 
 ```sh
-gh api repos/kennywillbe/pg2osync/rulesets --jq '.[].id' | while read id; do
-  gh api "repos/kennywillbe/pg2osync/rulesets/$id" > ".github/rulesets/release-tags.json"
+gh api repos/emresimseeek/pg2osync/rulesets --jq '.[].id' | while read id; do
+  gh api "repos/emresimseeek/pg2osync/rulesets/$id" > ".github/rulesets/release-tags.json"
 done
-gh api repos/kennywillbe/pg2osync/branches/main/protection > /tmp/protection.json
+gh api repos/emresimseeek/pg2osync/branches/main/protection > /tmp/protection.json
 ```
 
 ## What they say, and why

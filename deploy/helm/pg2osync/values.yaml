@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/kennywillbe/pg2osync
+  repository: ghcr.io/emresimseeek/pg2osync
   # defaults to the chart's appVersion
   tag: ""
   pullPolicy: IfNotPresent

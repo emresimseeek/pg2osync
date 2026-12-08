@@ -1781,7 +1781,7 @@ mod tests {
         // The 400 is what Elasticsearch answers a PUT on an alias name, and it
         // is not the already-exists it tolerates: sending the PUT at all
         // halted every require_alias run before the first write
-        // (kennywillbe/pg2osync#178).
+        // (emresimseeek/pg2osync#178).
         let target = FakeTarget::start(|line, _sent| match line {
             "HEAD /live" => (200, ""),
             "PUT /live" => (

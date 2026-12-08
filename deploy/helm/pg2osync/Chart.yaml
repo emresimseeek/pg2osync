@@ -4,9 +4,9 @@ description: Real-time PostgreSQL/MySQL to OpenSearch, Elasticsearch and Meilise
 type: application
 version: 2.0.0 # x-release-please-version
 appVersion: "2.0.0" # x-release-please-version
-home: https://github.com/kennywillbe/pg2osync
+home: https://github.com/emresimseeek/pg2osync
 sources:
-  - https://github.com/kennywillbe/pg2osync
+  - https://github.com/emresimseeek/pg2osync
 keywords:
   - cdc
   - postgresql

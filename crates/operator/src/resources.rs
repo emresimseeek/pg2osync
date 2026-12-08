@@ -373,7 +373,7 @@ mod tests {
         let files = BTreeMap::from([("pg2osync.toml".to_string(), "[source]\n".to_string())]);
         let sum = checksum(&files);
         let images = Images {
-            pipeline: "ghcr.io/kennywillbe/pg2osync:test".to_string(),
+            pipeline: "ghcr.io/emresimseeek/pg2osync:test".to_string(),
             reload_sidecar: "busybox:1.37".to_string(),
         };
 
