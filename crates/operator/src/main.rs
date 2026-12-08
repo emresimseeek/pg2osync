@@ -78,6 +78,9 @@ async fn main() -> Result<(), Error> {
             // kube builds its own TLS config, so the choice has to be
             // process-wide here rather than passed into a builder. An error
             // means something already installed one, which is just as good.
+            // Keep ring aligned with pg2osync-tls until the workspace switches
+            // to aws-lc-rs together.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
             let client = kube::Client::try_default().await?;
             controller::run(
