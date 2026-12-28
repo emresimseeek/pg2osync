@@ -13,7 +13,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/emresimseeek/pg2osync"
 homepage = "https://github.com/emresimseeek/pg2osync"
@@ -22,22 +22,22 @@ keywords = ["cdc", "postgresql", "mysql", "opensearch", "elasticsearch"]
 categories = ["database", "command-line-utilities"]
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
-tokio-postgres = "0.7"
-pgwire-replication = "0.5"
-opensearch = { version = "2.4", default-features = false, features = ["rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1.1"
-thiserror = "2"
-sha1 = "0.11"
-sha2 = "0.11"
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-async-trait = "0.1"
-tracing = "0.1"
+tokio = { version = "=1.54.2", features = ["full"] }
+tokio-postgres = "=0.7.19"
+pgwire-replication = "=0.5.0"
+opensearch = { version = "=2.4.0", default-features = false, features = ["rustls-tls"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.3"
+thiserror = "=2.0.21"
+sha1 = "=0.11.0"
+sha2 = "=0.11.3"
+anyhow = "=1.0.105"
+clap = { version = "=4.6.10", features = ["derive"] }
+async-trait = "=0.1.92"
+tracing = "=0.1.45"
 # `clock` is left off on purpose: nothing here may read a local time zone, or
 # the same value would normalize differently on two hosts. Feature unification
 # turns it on anyway through serde_with, so the flag states intent, not weight.
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 
