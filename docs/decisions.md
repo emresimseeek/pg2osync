@@ -28,7 +28,7 @@ and the bold sentence is what to search for inside it.
 ### Read these first
 
 The load-bearing ones. Breaking any of these is a bug even when the tests pass,
-which is why [AGENTS.md](https://github.com/emresimseeek/pg2osync/blob/main/AGENTS.md)
+which is why [CONTRIBUTING.md](https://github.com/emresimseeek/pg2osync/blob/main/CONTRIBUTING.md#architecture-rules)
 repeats most of them.
 
 - **Read the replication log, not triggers or timestamps.** — [Change capture](#change-capture)

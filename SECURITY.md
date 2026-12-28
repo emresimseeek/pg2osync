@@ -2,7 +2,13 @@
 
 ## Supported versions
 
-The latest `2.x` release is supported. Fixes do not go back to 1.x.
+Security fixes are made on `main` and shipped in the next release.
+
+| Branch / Version | Supported |
+| --- | --- |
+| `2.x` (latest release) | Yes |
+| `main` | Yes |
+| `1.x` | No |
 
 ## Reporting a vulnerability
 

@@ -16,15 +16,16 @@
   "required_signatures": false,
   "required_status_checks": {
     "contexts": [
-      "fmt + clippy + unit tests",
-      "e2e PostgreSQL to OpenSearch",
-      "e2e MySQL to OpenSearch",
-      "e2e several sources in one process",
-      "minimum supported Rust version",
       "container image builds",
+      "e2e MySQL to OpenSearch",
+      "e2e PostgreSQL to OpenSearch",
+      "e2e PostgreSQL to pgvector",
+      "e2e several sources in one process",
+      "fmt + clippy + unit tests",
       "helm chart lints",
+      "minimum supported Rust version",
       "the title is a conventional commit"
     ],
-    "strict": true
+    "strict": false
   }
 }

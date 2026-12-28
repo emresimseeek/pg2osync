@@ -2,4 +2,5 @@
 /spike/
 /pg2osync.toml
 /.pg2osync-state/
+/tmp/
 .DS_Store

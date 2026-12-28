@@ -1,11 +1,7 @@
 {
-  "bypass_actors": [
-    {
-      "actor_id": 5,
-      "actor_type": "RepositoryRole",
-      "bypass_mode": "always"
-    }
-  ],
+  "name": "only the owner tags a release",
+  "target": "tag",
+  "enforcement": "active",
   "conditions": {
     "ref_name": {
       "exclude": [],
@@ -14,8 +10,6 @@
       ]
     }
   },
-  "enforcement": "active",
-  "name": "only the owner tags a release",
   "rules": [
     {
       "type": "creation"
@@ -27,5 +21,11 @@
       "type": "deletion"
     }
   ],
-  "target": "tag"
+  "bypass_actors": [
+    {
+      "actor_id": 5,
+      "actor_type": "RepositoryRole",
+      "bypass_mode": "always"
+    }
+  ]
 }
