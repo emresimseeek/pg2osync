@@ -1,5 +1,5 @@
 # Build a static musl binary so the runtime image needs no libc at all.
-FROM rust:1.100-alpine AS builder
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 RUN apk add --no-cache musl-dev perl make cmake g++
 WORKDIR /build
 
@@ -59,7 +59,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && strip target/release/pg2osync-operator \
     && cp target/release/pg2osync-operator /build/pg2osync-operator
 
-FROM alpine:3.24 AS operator
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS operator
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
 COPY LICENSE /usr/share/licenses/pg2osync/LICENSE
@@ -76,7 +76,7 @@ USER 10001:10001
 ENTRYPOINT ["pg2osync-operator"]
 
 # Last, so a build with no --target is still the pipeline image.
-FROM alpine:3.24 AS pipeline
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS pipeline
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
 COPY LICENSE /usr/share/licenses/pg2osync/LICENSE
