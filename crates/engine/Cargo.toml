@@ -13,13 +13,13 @@ pg2osync-core = { path = "../core" }
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
-sha2 = "0.11.0"
+sha2 = "=0.11.3"
 chrono.workspace = true
 thiserror.workspace = true
-aes-siv = { version = "0.8.0", default-features = false, features = ["alloc"] }
-base64 = "0.23.1"
-zeroize = { version = "1", default-features = false }
+aes-siv = { version = "=0.8.0", default-features = false, features = ["alloc"] }
+base64 = "=0.23.1"
+zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]
 async-trait.workspace = true
-tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry", "std"] }

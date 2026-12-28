@@ -282,5 +282,15 @@ pre.mermaid, .mermaid {
   border-radius: 6px;
 }
 
+/* Logo follows the active mdBook theme */
+.pg2osync-logo { margin: 0.5em 0 1.2em; }
+.pg2osync-logo .logo-dark { display: none; }
+.navy .pg2osync-logo .logo-light,
+.ayu .pg2osync-logo .logo-light,
+.coal .pg2osync-logo .logo-light { display: none; }
+.navy .pg2osync-logo .logo-dark,
+.ayu .pg2osync-logo .logo-dark,
+.coal .pg2osync-logo .logo-dark { display: inline; }
+
 /* Footer / edit link subtle */
 .nav-wrapper a.mobile-nav-chapters { border-radius: 8px; }

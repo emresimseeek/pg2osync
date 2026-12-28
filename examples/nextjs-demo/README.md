@@ -40,7 +40,7 @@ a single number.
   `localhost:9200`.
 - `pg2osync` on your machine. Either take the binary from a release — no
   toolchain needed, four targets, see the
-  [install section](../../README.md#install) — or build it:
+  [quickstart section](../../README.md#quickstart) — or build it:
   ```sh
   cargo build --release
   ```

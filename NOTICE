@@ -1,0 +1,10 @@
+pg2osync
+Copyright (c) 2026 pg2osync Contributors
+
+This product includes software developed by the pg2osync project
+(https://github.com/emresimseeek/pg2osync), licensed under the
+Apache License, Version 2.0.
+
+See THIRD_PARTY_NOTICES.txt for the third-party Rust crate licenses
+and notices bundled in release binaries, generated from Cargo.lock
+with cargo-about (about.toml, about.hbs).

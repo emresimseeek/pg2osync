@@ -7,10 +7,6 @@ use crate::error::{Context as _, MySqlError, Result};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-/// The OAEP hash has to come from the digest generation `rsa` was built
-/// against, which is older than the one the rest of this crate uses.
-use sha1_oaep::Sha1 as Sha1Oaep;
-
 /// `mysql_native_password`: SHA1(password) XOR SHA1(nonce || SHA1(SHA1(password)))
 pub fn native_password(password: &[u8], nonce: &[u8]) -> Vec<u8> {
     if password.is_empty() {
@@ -71,7 +67,7 @@ pub fn rsa_encrypted_password(
     nonce: &[u8],
     public_key_pem: &[u8],
 ) -> Result<Vec<u8>> {
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs8::DecodePublicKey;
 
     if nonce.is_empty() {
@@ -82,7 +78,7 @@ pub fn rsa_encrypted_password(
     let pem = std::str::from_utf8(public_key_pem)
         .auth_ctx(|| "server public key is not valid UTF-8".into())?
         .trim();
-    let key = RsaPublicKey::from_public_key_pem(pem)
+    let key = PublicKey::from_public_key_pem(pem)
         .auth_ctx(|| "cannot parse the server's caching_sha2_password public key".into())?;
 
     let obfuscated: Vec<u8> = cleartext_password(password)
@@ -92,8 +88,8 @@ pub fn rsa_encrypted_password(
         .collect();
 
     // MySQL encrypts with OAEP/SHA-1, which is what the server decrypts with
-    let padding = rsa::Oaep::new::<Sha1Oaep>();
-    key.encrypt(&mut rand_oaep::thread_rng(), padding, &obfuscated)
+    let padding = rsa::Oaep::<Sha1>::new();
+    key.encrypt(&mut rand::rng(), padding, &obfuscated)
         .auth_ctx(|| "cannot encrypt the password with the server's public key".into())
 }
 
@@ -160,11 +156,11 @@ mod tests {
     #[test]
     fn rsa_path_round_trips_through_the_matching_private_key() {
         use rsa::pkcs8::EncodePublicKey;
-        use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+        use rsa::{Oaep, PrivateKey, PublicKey};
 
-        let mut rng = rand_oaep::thread_rng();
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("key generated");
-        let public = RsaPublicKey::from(&private);
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048).expect("key generated");
+        let public = PublicKey::from(&private);
         let pem = public
             .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
             .expect("pem encoded");
@@ -175,7 +171,7 @@ mod tests {
             rsa_encrypted_password(password, &nonce, pem.as_bytes()).expect("encrypted");
 
         let decrypted = private
-            .decrypt(Oaep::new::<Sha1Oaep>(), &ciphertext)
+            .decrypt(Oaep::<Sha1>::new(), &ciphertext)
             .expect("decrypted");
         let recovered: Vec<u8> = decrypted
             .iter()

@@ -1,44 +1,116 @@
+# Dependency version updates wait 14 days after release (cooldown); Dependabot
+# security updates stay enabled and ignore the cooldown.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 14
     open-pull-requests-limit: 5
     # cargo dependencies ship inside the binary, so a bump is a user-visible
-    # fix: it must cut a patch release, not vanish as a hidden build commit
+    # fix: it cuts a patch release instead of hiding as a build commit.
     commit-message:
       prefix: fix
       include: scope
     groups:
       # the otel crates require each other's exact minor version, so a bump of
       # one alone cannot compile; listed first because a crate joins only the
-      # first group it matches
+      # first group it matches.
       opentelemetry:
+        applies-to: version-updates
         patterns: ["opentelemetry*", "tracing-opentelemetry"]
-      # one PR for patch bumps keeps review focused on real upgrades
-      patch-updates:
-        update-types: ["patch"]
-    ignore:
-      # kube 5.1 needs Rust 1.95, above our MSRV of 1.90, and k8s-openapi
-      # 0.29 only builds against kube 5; held until the MSRV moves for a
-      # reason of its own
-      - dependency-name: kube
-        versions: [">= 5.1"]
-      - dependency-name: k8s-openapi
-        versions: [">= 0.29"]
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: build
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
-    # CI-only: never reaches a user, so it must not bump a version
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+    # CI-only: never reaches a user, so it must not bump a version.
     commit-message:
       prefix: build
       include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
     commit-message:
       prefix: build
       include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: docker-compose
+    directories:
+      - /deploy
+      - /dev
+      - /examples
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: npm
+    directory: /examples/nextjs-demo
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: helm
+    directory: /deploy/helm/pg2osync
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]

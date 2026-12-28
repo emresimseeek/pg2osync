@@ -19,6 +19,7 @@ so a regression there would ship unnoticed.
 | MariaDB | 11.8 LTS | nightly |
 | OpenSearch | 2.19.6 | every pull request |
 | OpenSearch | other 2.x | not tested |
+| [Quorix](sinks/quorix.md) | 1.1.0 | nightly, full suite |
 | Elasticsearch | 8.19.20 | nightly, full suite |
 | Elasticsearch | 7.x | not tested, known gaps |
 | pgvector | pg17 (PostgreSQL 17) | every pull request |
@@ -33,7 +34,7 @@ so a regression there would ship unnoticed.
 every cell. Three scripts do the work:
 
 - `dev/e2e-test.sh` — the full PostgreSQL suite. `TARGET_FLAVOR` picks
-  OpenSearch or Elasticsearch; everything else is identical, because the two
+  OpenSearch (also used for Quorix) or Elasticsearch; everything else is identical, because the two
   differ only in REST dialect details the sink hides.
 - `dev/e2e-mysql-test.sh` — the full MySQL/MariaDB suite. `MYSQL_CLIENT`
   picks the client binary the container ships.

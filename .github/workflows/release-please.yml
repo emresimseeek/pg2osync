@@ -10,7 +10,7 @@ permissions:
 jobs:
   release-please:
     name: keep the release PR up to date
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Mapped to an env var deliberately: the `secrets` context is not dependably
     # available in a step-level `if`, and a guard that quietly fails to evaluate
@@ -43,7 +43,7 @@ jobs:
       # Pinned by commit rather than by tag: this is the one workflow holding a
       # personal access token, so a tag moved under us would move what the token
       # runs. Dependabot bumps the pin with the version in the comment.
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ env.RELEASE_TOKEN }}
           config-file: release-please-config.json

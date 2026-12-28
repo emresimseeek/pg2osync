@@ -1,106 +1,80 @@
-# pg2osync
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img alt="pg2osync" src="assets/logo.svg" height="64">
+  </picture>
+</h1>
 
-**Keep your search index in sync with your database, in real time, from one
-binary.** No Logstash, no Kafka, no Redis, no JVM.
+<p align="center"><strong>Keep your search index in sync with your database, in real time, from one static Rust binary.</strong></p>
 
-pg2osync reads changes straight from the database's replication stream —
-PostgreSQL's WAL or MySQL's binlog — and writes them to OpenSearch,
-Elasticsearch, Meilisearch, a pgvector table or Qdrant within milliseconds.
-Inserts, updates, deletes and truncates included. One static Rust binary, one
-TOML file. It is a single-purpose pipeline, not a streaming platform: no
-fan-out to multiple consumers, no message replay, no transformation language.
+<p align="center">
+  <a href="https://github.com/emresimseeek/pg2osync/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/emresimseeek/pg2osync/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/emresimseeek/pg2osync/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/emresimseeek/pg2osync"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <img alt="Rust 1.95+" src="https://img.shields.io/badge/MSRV-1.95-orange">
+</p>
 
-## Features
+pg2osync reads changes straight from PostgreSQL's WAL or MySQL/MariaDB's binlog and writes them to
+OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector or Qdrant within milliseconds. One static
+binary, one TOML file — no Logstash, no Kafka, no Redis, no JVM.
 
-- PostgreSQL 15+, MySQL 8.0+ and MariaDB 10.6+ as sources, plus
-  PostgreSQL-derived services; which versions CI runs is in
-  [Compatibility](docs/compatibility.md).
-- A consistent initial load, then live streaming; `kill -9` safe, resuming
-  from the last durable checkpoint.
-- Nested children, many-to-many through a junction table, aggregates and
-  parent-child join fields, all kept live.
-- Column projection, row filters, field renames, constants and eight named
-  transforms, including keyed pseudonyms.
-- Derived ids, per-document routing, one row to many documents, a per-row
-  index and several tables feeding one index.
-- Read-your-writes: `GET /synced` returns once your commit is searchable.
-- Reconcile, re-snapshot, zero-downtime re-index and a quarantine for
-  documents the target refuses.
-- Prometheus metrics, a Grafana dashboard, JSON logs and OTLP traces.
-
-## Install
-
-Every [release](https://github.com/emresimseeek/pg2osync/releases) ships a
-static binary for Linux and macOS on x86-64 and arm64, with a `.sha256` beside
-each archive:
-
-<!-- x-release-please-start-version -->
-```sh
-v=v2.0.1 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
-                                       # x86_64-apple-darwin, aarch64-apple-darwin
-curl -fsSLO "https://github.com/emresimseeek/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz"
-curl -fsSLO "https://github.com/emresimseeek/pg2osync/releases/download/$v/pg2osync-$v-$t.tar.gz.sha256"
-sha256sum -c "pg2osync-$v-$t.tar.gz.sha256"   # shasum -a 256 -c on macOS
-tar -xzf "pg2osync-$v-$t.tar.gz" && sudo install pg2osync /usr/local/bin/
-```
-<!-- x-release-please-end -->
-
-<!-- x-release-please-start-version -->
-Or run the multi-architecture image, tagged with the version, `major.minor` and
-`latest`: `docker run ghcr.io/emresimseeek/pg2osync:2.0.1`.
-<!-- x-release-please-end -->
-
-The archive holds the one `pg2osync` executable and nothing else. Or build from
-source with Rust 1.90 or newer — the version CI enforces; the binary links no C
-libraries, so a toolchain is all it needs:
-
-```sh
-git clone https://github.com/emresimseeek/pg2osync && cd pg2osync
-cargo build --release          # ./target/release/pg2osync
-cargo install --path crates/bin  # or put it on PATH
-```
-
-Kubernetes manifests, the Helm chart, systemd and secrets managers are covered
-in [Deployment](https://emresimseeek.github.io/pg2osync/deployment.html).
+- PostgreSQL 15+, MySQL 8.0+ and MariaDB 10.6+ sources (including TimescaleDB and Supabase; see [compatibility](docs/compatibility.md))
+- Consistent initial load followed by live streaming; `kill -9` safe via durable target-side checkpoints
+- Nested children, many-to-many junctions, aggregates, parent-child joins and per-row indices kept live
+- Projections, row filters, renames, derived IDs, routing and transforms including keyed pseudonyms
+- Read-your-writes (`GET /synced`), reconcile, re-snapshot, zero-downtime re-index and quarantine
+- Prometheus metrics, Grafana dashboard, JSON logs and OpenTelemetry traces
 
 ## Quickstart
 
-No database of your own and no toolchain: PostgreSQL, OpenSearch and pg2osync
-come up together, a seeded table is loaded, and the rows are searchable.
+Start PostgreSQL, OpenSearch and pg2osync together with a seeded `products` table:
 
 ```sh
-docker compose -f examples/docker-compose.yml up -d --wait   # --wait: until it is streaming
+docker compose -f examples/docker-compose.yml up -d --wait
 curl -s 'localhost:19200/products/_search?q=espresso' | jq '.hits.hits[]._source'
 docker compose -f examples/docker-compose.yml down -v
 ```
 
-```json
-{ "id": 1, "name": "espresso machine", "price": "249.00" }
-```
+Output: `{ "id": 1, "name": "espresso machine", "price": "249.00" }`.
+The whole configuration is [examples/quickstart/pg2osync.toml](examples/quickstart/pg2osync.toml).
 
-Nothing indexed that document directly: pg2osync read it out of the WAL. Write
-another row and it is searchable before you can run the query again —
-`docker compose -f examples/docker-compose.yml exec postgres psql -U postgres -d shop`.
-The ports are unusual on purpose, so the stack comes up beside whatever you already
-run; its whole configuration is
-[examples/quickstart/pg2osync.toml](examples/quickstart/pg2osync.toml).
+Against your own database, use a [release binary](https://github.com/emresimseeek/pg2osync/releases) (Linux/macOS, x86-64/arm64, with `SHA256SUMS` and SPDX SBOM) or the multi-arch container image:
 
-Against your own database the only difference is the URL:
-
+<!-- x-release-please-start-version -->
 ```sh
-export PG2OSYNC_SOURCE_URL="postgres://user:pass@db-host/mydb"
-pg2osync init --table users   # writes pg2osync.toml, checks the table exists
-pg2osync validate             # checks both ends and the server's settings
-pg2osync run                  # initial load, then streaming
+docker run --rm -e PG2OSYNC_SOURCE_URL="postgres://user:pass@db/mydb" \
+  -v "$PWD/pg2osync.toml:/etc/pg2osync/pg2osync.toml:ro" \
+  ghcr.io/emresimseeek/pg2osync:2.0.1 validate
 ```
+<!-- x-release-please-end -->
+
+To build from source (Rust 1.95+): `cargo build --release --locked -p pg2osync`.
+
+## Kubernetes
+
+Install the Helm chart from GitHub Container Registry:
+
+<!-- x-release-please-start-version -->
+```sh
+helm install pg2osync oci://ghcr.io/emresimseeek/charts/pg2osync \
+  --version 2.0.1 \
+  --namespace pg2osync --create-namespace \
+  -f my-values.yaml
+```
+<!-- x-release-please-end -->
+
+Plain manifests and the Kubernetes operator are documented in [docs/deployment.md](docs/deployment.md) and [docs/operator.md](docs/operator.md).
 
 ## Documentation
 
-Everything else — configuration, sources, sinks, operations, performance and
-design decisions — is at **<https://emresimseeek.github.io/pg2osync/>**, built
-from [`docs/`](docs/SUMMARY.md). [CONTRIBUTING.md](CONTRIBUTING.md) covers
-development.
+- [Documentation site](https://emresimseeek.github.io/pg2osync/) ([source](docs/SUMMARY.md)) — [configuration](docs/configuration.md), [sources](docs/sources/postgresql.md), [sinks](docs/sinks/opensearch.md), [Quorix](docs/sinks/quorix.md), [operations](docs/operations.md)
+- [Compatibility matrix](docs/compatibility.md) and [architecture](docs/architecture.md)
+- [Changelog](CHANGELOG.md) and [releasing](docs/releasing.md)
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).

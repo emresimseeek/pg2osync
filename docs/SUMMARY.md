@@ -10,6 +10,7 @@
   - [MySQL and MariaDB](sources/mysql.md)
 - [Sinks]()
   - [OpenSearch](sinks/opensearch.md)
+  - [Quorix](sinks/quorix.md)
   - [Elasticsearch](sinks/elasticsearch.md)
   - [Meilisearch](sinks/meilisearch.md)
   - [PostgreSQL (pgvector)](sinks/postgresql.md)

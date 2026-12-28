@@ -140,10 +140,11 @@ the image build and the matrix, which is about a minute instead of the better
 part of an hour. It is a loop, not a definition of done: run the whole script
 before you push.
 
-You need Docker, `helm`, `kubectl`, `mdbook`, `rustup`/`cargo`, `curl` and
-`python3`. `gh` is optional — without it, pass your title as
-`--title "fix: ..."`. `cargo-audit` and the MSRV toolchain are installed on
-demand.
+You need Docker, `helm`, `kubectl`, `mdbook`, `rustup`/`cargo`, `curl`,
+`python3`, and `kind` for the operator cell. `gh` is optional — without it,
+pass your title as `--title "fix: ..."`. Selectors include `--only <job>`,
+`--skip <job>`, `--matrix`, `--no-matrix`, `--isolated`, `--jobs <n>` and
+`--fast`. `cargo-audit` and the MSRV toolchain are installed on demand.
 
 Deeper probes are not part of CI and stay manual:
 
@@ -202,7 +203,7 @@ one for the case you fix rather than only testing through the pipeline.
 A pull request merges once its checks are green; `gh pr merge --squash --auto`
 lands it the moment they are. The branch does not have to be up to date with
 `main` — what guards a batch of pull requests landing together is that they are
-verified locally as one stack (see AGENTS.md), not a re-run per merge.
+verified locally as one stack, not a re-run per merge.
 
 ## Architecture rules
 
@@ -217,8 +218,16 @@ request that crosses them will be sent back:
 - Sources own their protocol. pgoutput decoding stays in `crates/source`,
   binlog decoding in `crates/source-mysql`. No CDC framework dependency.
 - New targets implement `Sink`. The engine must never match on a sink kind.
+  A new sink is not done until it answers `pg2osync_core::testkit` against a
+  live target; a check it cannot answer is gated in the trait (for example
+  `truncates_at_a_position` or a document the target refuses).
+- Delivery is at-least-once with idempotent writes: `_id` is the primary key,
+  an id the configuration derives, or — for an `append_only` table — a content
+  hash, so a replay overwrites rather than duplicates.
 - A partial transaction must never be visible as a complete one, and a
   position must never be acknowledged before the data is durable.
+- Checkpoint state lives in the target (a hidden index, a state table, or a
+  state file for Meilisearch), never in the source database.
 
 Design rationale lives in [docs/decisions.md](docs/decisions.md). If your
 change contradicts a recorded decision, update that document in the same pull
@@ -233,12 +242,15 @@ a page nobody finds. Build it locally with `mdbook build` and read it with
 ## Style
 
 - Comments explain **why**, not what. No commented-out code, no changelog
-  comments, no bare `TODO` without an issue link.
+  comments, no bare `TODO` without an issue reference.
+- SOLID and YAGNI: build only what the change needs. An abstraction with one
+  implementation and no second caller in sight is not an improvement.
 - Errors: `thiserror` in libraries, `anyhow` only in `crates/bin`.
 - No `unwrap()`/`expect()` outside tests unless the invariant is proven in a
   comment right there.
-- Build only what the change needs. An abstraction with one implementation and
-  no second caller in sight is not an improvement.
+- Async everywhere with tokio; never block the runtime.
+- Never edit `crates/bin/CHANGELOG.md` by hand: release-please writes it from
+  the commit subjects on `main`.
 - Secrets never reach logs, errors, or test fixtures.
 
 ## Commit messages and pull requests
