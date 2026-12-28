@@ -111,7 +111,7 @@ PR_TITLE_GIVEN=0
 ALL_JOBS="lint msrv e2e-postgres e2e-mysql e2e-multi-source e2e-postgres-sink
 docker helm docs
 pr-title audit
-compat-postgres15 compat-timescaledb compat-supabase compat-elasticsearch
+compat-postgres15 compat-timescaledb compat-supabase compat-quorix compat-elasticsearch
 compat-meilisearch compat-qdrant compat-conformance-kit compat-mysql84
 compat-mariadb106 compat-mariadb118 compat-operator"
 
@@ -161,6 +161,7 @@ COMPAT_PG_IMAGE=$(first_match 's|.*POSTGRES_DB=sourcedb \(postgres:[^ ]*\).*|\1|
 COMPAT_TIMESCALE_IMAGE=$(first_match 's|^ *pg_image: \(timescale/timescaledb:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_SUPABASE_IMAGE=$(first_match 's|^ *pg_image: \(supabase/postgres:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_OS_IMAGE=$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\)$|\1|p' "$COMPAT_WF")
+COMPAT_QUORIX_IMAGE=$(first_match 's|^ *image: \(ghcr.io/emresimseeek/quorix:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_ES_IMAGE=$(first_match 's|^ *image: \(docker.elastic.co/elasticsearch/elasticsearch:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_MEILI_IMAGE=$(first_match 's|^ *image: \(getmeili/meilisearch:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_QDRANT_IMAGE=$(first_match 's|^ *image: \(qdrant/qdrant:[^ ]*\)$|\1|p' "$COMPAT_WF")
@@ -170,7 +171,7 @@ COMPAT_MARIADB_2=$(sed -n 's|^ *image: \(mariadb:[^ ]*\)$|\1|p' "$COMPAT_WF" | s
 
 for name in PG_IMAGE OS_IMAGE MYSQL_IMAGE PGVECTOR_IMAGE MSRV CARGO_MSRV MDBOOK_VERSION \
   TITLE_PATTERN AUDIT_CMD COMPAT_PG15_IMAGE COMPAT_PG_IMAGE \
-  COMPAT_TIMESCALE_IMAGE COMPAT_SUPABASE_IMAGE COMPAT_OS_IMAGE \
+  COMPAT_TIMESCALE_IMAGE COMPAT_SUPABASE_IMAGE COMPAT_OS_IMAGE COMPAT_QUORIX_IMAGE \
   COMPAT_ES_IMAGE COMPAT_MEILI_IMAGE COMPAT_QDRANT_IMAGE COMPAT_MYSQL_IMAGE \
   COMPAT_MARIADB_1 COMPAT_MARIADB_2; do
   eval "value=\${$name}"
@@ -903,6 +904,14 @@ job_compat_supabase() {
   compat_derived "$COMPAT_SUPABASE_IMAGE" "" "-c listen_addresses=0.0.0.0" supabase_admin compat-supabase
 }
 
+job_compat_quorix() {
+  cell_start "$CELL_PG" "$CELL_OS" || return 1
+  cell_opensearch "$COMPAT_QUORIX_IMAGE" || return 1
+  cell_postgres "$COMPAT_PG_IMAGE" || return 1
+  PG_CONTAINER=$CELL_PG PG_PORT=$CELL_PG_PORT OS_URL=$CELL_OS_URL \
+    E2E_LOG=$RUN_DIR/compat-quorix-pipeline.log ./dev/e2e-test.sh || return 1
+}
+
 job_compat_elasticsearch() {
   cell_start "$CELL_PG" "$CELL_ES" || return 1
   cell_elasticsearch "$COMPAT_ES_IMAGE" || return 1
@@ -1026,7 +1035,7 @@ note "audit       $AUDIT_CMD ($AUDIT_WF) — $AUDIT_REASON"
 note "matrix      $([ "$MATRIX_ON" = 1 ] && echo on || echo off) — $MATRIX_REASON"
 if [ "$MATRIX_ON" = 1 ]; then
   note "  images    $COMPAT_PG15_IMAGE, $COMPAT_PG_IMAGE, $COMPAT_TIMESCALE_IMAGE,"
-  note "            $COMPAT_SUPABASE_IMAGE, $COMPAT_ES_IMAGE, $COMPAT_MEILI_IMAGE,"
+  note "            $COMPAT_SUPABASE_IMAGE, $COMPAT_QUORIX_IMAGE, $COMPAT_ES_IMAGE, $COMPAT_MEILI_IMAGE,"
   note "            $COMPAT_QDRANT_IMAGE, $COMPAT_MYSQL_IMAGE, $COMPAT_MARIADB_1,"
   note "            $COMPAT_MARIADB_2"
   if [ "$ISOLATED" = 1 ]; then
@@ -1067,6 +1076,7 @@ if [ "$MATRIX_ON" = 1 ] && [ "$FAST" = 0 ]; then
 compat-postgres15|PostgreSQL 15 to OpenSearch|compat-postgres
 compat-timescaledb|TimescaleDB to OpenSearch|compat-derived
 compat-supabase|Supabase PostgreSQL to OpenSearch|compat-derived
+compat-quorix|PostgreSQL 17 to Quorix|compat-quorix
 compat-elasticsearch|PostgreSQL 17 to Elasticsearch|compat-elasticsearch
 compat-meilisearch|PostgreSQL 17 to Meilisearch|compat-meilisearch
 compat-qdrant|PostgreSQL 17 to Qdrant|compat-qdrant

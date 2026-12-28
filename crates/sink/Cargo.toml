@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OpenSearch, Elasticsearch, Meilisearch, PostgreSQL and Qdrant sinks for pg2osync"
+description = "OpenSearch (and Quorix), Elasticsearch, Meilisearch, PostgreSQL and Qdrant sinks for pg2osync"
 
 [dependencies]
 pg2osync-core = { path = "../core" }

@@ -181,6 +181,40 @@ jobs:
       - run: docker exec -i dev-postgres-1 psql -U postgres -d sourcedb < dev/seed.sql
       - run: ./dev/e2e-test.sh
 
+  compat-quorix:
+    name: PostgreSQL 17 to Quorix 1.1.0
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      quorix:
+        image: ghcr.io/emresimseeek/quorix:1.1.0@sha256:082ced632472bfcf9a7a7d4133943f03584e5637a07c29eb5dbe139ec7748fe9
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "/usr/local/bin/quorix health"
+          --health-interval 10s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pg2osync
+          path: target/release
+      - run: chmod +x target/release/pg2osync
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name dev-postgres-1 -p 15432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=sourcedb postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 \
+            -c wal_level=logical -c max_wal_senders=10 -c max_replication_slots=10
+          for _ in $(seq 1 60); do
+            docker exec dev-postgres-1 pg_isready -h 127.0.0.1 -U postgres -d sourcedb && break
+            sleep 2
+          done
+      - run: docker exec -i dev-postgres-1 psql -U postgres -d sourcedb < dev/seed.sql
+      - run: ./dev/e2e-test.sh
+
   compat-elasticsearch:
     name: PostgreSQL 17 to Elasticsearch 8.19.20
     needs: build
@@ -532,7 +566,7 @@ jobs:
   report:
     name: file a nightly failure
     needs:
-      [build, compat-postgres, compat-derived, compat-elasticsearch,
+      [build, compat-postgres, compat-derived, compat-quorix, compat-elasticsearch,
        compat-meilisearch, compat-qdrant, conformance-kit, compat-mysql,
        compat-mariadb, compat-operator]
     # A pull request already reports itself on the pull request; only the
