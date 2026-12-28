@@ -22,12 +22,8 @@ crc32fast = "=1.5.6"
 url = "=2.5.9"
 tokio-rustls = "=0.26.6"
 rustls = { version = "=0.23.49", features = ["ring"] }
-rsa = "=0.9.10"
-# rsa 0.9 is built on digest 0.10 and rand_core 0.6, while the workspace has
-# moved on to sha1/sha2 0.11. These pinned aliases exist only to feed OAEP;
-# rsa 0.10 is handled in the following commit.
-sha1-oaep = { package = "sha1", version = "=0.10.7" }
-rand-oaep = { package = "rand", version = "=0.8.7" }
+rsa = "=0.10.0"
+rand = "=0.10.2"
 
 [dev-dependencies]
 # The examples are small binaries, not library code: they may report with
