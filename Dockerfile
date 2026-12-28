@@ -62,7 +62,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS operator
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
-COPY LICENSE /usr/share/licenses/pg2osync/LICENSE
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/licenses/pg2osync/
 COPY --from=operator-builder /build/pg2osync-operator /usr/local/bin/pg2osync-operator
 
 LABEL org.opencontainers.image.title="pg2osync-operator" \
@@ -79,7 +79,7 @@ ENTRYPOINT ["pg2osync-operator"]
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS pipeline
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
-COPY LICENSE /usr/share/licenses/pg2osync/LICENSE
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/licenses/pg2osync/
 COPY --from=builder /build/pg2osync /usr/local/bin/pg2osync
 
 LABEL org.opencontainers.image.title="pg2osync" \

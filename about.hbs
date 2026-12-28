@@ -1,0 +1,29 @@
+Third-Party Software Notices for pg2osync
+========================================
+
+This file lists the licenses and notices of the third-party Rust crates
+bundled in pg2osync release binaries. It is generated from Cargo.lock with:
+
+  cargo about generate --locked --workspace --fail about.hbs -o THIRD_PARTY_NOTICES.txt
+
+Overview
+--------
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+Licenses
+--------
+{{#each licenses}}
+================================================================================
+{{{name}}}
+================================================================================
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
