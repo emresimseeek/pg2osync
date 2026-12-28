@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::sink::{
-    DocumentOp, Health, IndexSpec, LsnOp, Rejection, Sink, SinkAck, StoredReject,
+    DocumentOp, Health, IndexSpec, LeaseToken, LsnOp, Rejection, Sink, SinkAck, StoredReject,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -55,6 +55,7 @@ pub struct PostgresSink {
     /// What `ensure_ready` found out about each table, so a write costs no
     /// catalog round trip.
     shapes: std::sync::Mutex<HashMap<String, TableShape>>,
+    write_guard: std::sync::Mutex<Option<pg2osync_core::sink::WriteGuard>>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,10 @@ pub struct PostgresSinkConfig {
     pub url: String,
     pub retry: crate::RetryPolicy,
 }
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_LOCK_TIMEOUT_MS: u64 = 10_000;
 
 /// What a write needs to know about one target table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +185,7 @@ impl PostgresSink {
             retry: cfg.retry,
             client: tokio::sync::Mutex::new(None),
             shapes: std::sync::Mutex::new(HashMap::new()),
+            write_guard: std::sync::Mutex::new(None),
         })
     }
 
@@ -192,17 +198,61 @@ impl PostgresSink {
     where
         F: AsyncFnOnce(&mut Client) -> Result<T, CoreError>,
     {
-        let mut held = self.client.lock().await;
+        self.with_client_inner(false, f).await
+    }
+
+    async fn with_client_guarded<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        F: AsyncFnOnce(&mut Client) -> Result<T, CoreError>,
+    {
+        self.with_client_inner(true, f).await
+    }
+
+    async fn with_client_inner<T, F>(&self, guarded: bool, f: F) -> Result<T, CoreError>
+    where
+        F: AsyncFnOnce(&mut Client) -> Result<T, CoreError>,
+    {
+        let mut held = if guarded {
+            crate::run_guarded(&self.write_guard, async { Ok(self.client.lock().await) }).await?
+        } else {
+            self.client.lock().await
+        };
+        // Re-check after acquiring the connection lock so a writer that waited
+        // behind another query never executes after the lease expired.
+        if guarded {
+            crate::check_write_guard(&self.write_guard)?;
+        }
         if held.as_ref().is_none_or(Client::is_closed) {
-            *held = Some(
-                connect_target(&self.tls, &self.url)
+            let timeout_ms = self
+                .retry
+                .max_elapsed_ms()
+                .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_MS)
+                .max(1);
+            let connect = connect_target(&self.tls, &self.url, timeout_ms);
+            let client = if guarded {
+                crate::run_guarded(&self.write_guard, async {
+                    connect
+                        .await
+                        .map_err(|e| CoreError::SinkTransient(format!("connect to target: {e}")))
+                })
+                .await?
+            } else {
+                connect
                     .await
-                    .map_err(|e| CoreError::SinkTransient(format!("connect to target: {e}")))?,
-            );
+                    .map_err(|e| CoreError::SinkTransient(format!("connect to target: {e}")))?
+            };
+            *held = Some(client);
+        }
+        if guarded {
+            crate::check_write_guard(&self.write_guard)?;
         }
         // proven Some by the branch above
         let client = held.as_mut().expect("a connection was just established");
-        let out = f(client).await;
+        let out = if guarded {
+            crate::run_guarded(&self.write_guard, f(client)).await
+        } else {
+            f(client).await
+        };
         if matches!(out, Err(CoreError::SinkTransient(_))) {
             *held = None;
         }
@@ -379,7 +429,7 @@ impl PostgresSink {
         batch: &[LsnOp],
         shapes: &HashMap<String, TableShape>,
     ) -> Result<Vec<(usize, String)>, CoreError> {
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             // Committed before anything is acknowledged: a partial transaction
             // must never be visible as a complete one, and the position the ack
             // carries is only durable once the commit returns.
@@ -431,9 +481,22 @@ impl PostgresSink {
     }
 
     async fn put_state_doc(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        self.put_state_doc_inner(key, doc, false).await
+    }
+
+    async fn put_state_doc_guarded(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        self.put_state_doc_inner(key, doc, true).await
+    }
+
+    async fn put_state_doc_inner(
+        &self,
+        key: &str,
+        doc: &Value,
+        guarded: bool,
+    ) -> Result<(), CoreError> {
         let key = key.to_string();
         let doc = doc.clone();
-        self.with_client(async |client| {
+        self.with_client_inner(guarded, async |client| {
             Self::ensure_own_tables(client).await?;
             client
                 .execute(
@@ -502,29 +565,46 @@ fn document_body(
 async fn connect_target(
     tls: &pg2osync_tls::TlsSettings,
     url: &str,
+    statement_timeout_ms: u64,
 ) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
-    if tls.mode == pg2osync_tls::SslMode::Disable {
-        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    let mut config: tokio_postgres::Config = url.parse()?;
+    let connect_timeout = CONNECT_TIMEOUT.min(std::time::Duration::from_millis(
+        statement_timeout_ms.max(1),
+    ));
+    config.connect_timeout(connect_timeout);
+    let client = if tls.mode == pg2osync_tls::SslMode::Disable {
+        let (client, connection) =
+            tokio::time::timeout(connect_timeout, config.connect(tokio_postgres::NoTls)).await??;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::warn!(target: "pg2osync::sink", "target connection ended: {e}");
             }
         });
-        return Ok(client);
-    }
-    let mut config: tokio_postgres::Config = url.parse()?;
-    config.ssl_mode(if tls.mode.requires_tls() {
-        tokio_postgres::config::SslMode::Require
+        client
     } else {
-        tokio_postgres::config::SslMode::Prefer
-    });
-    let connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls.client_config()?);
-    let (client, connection) = config.connect(connector).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            tracing::warn!(target: "pg2osync::sink", "target connection ended: {e}");
-        }
-    });
+        config.ssl_mode(if tls.mode.requires_tls() {
+            tokio_postgres::config::SslMode::Require
+        } else {
+            tokio_postgres::config::SslMode::Prefer
+        });
+        let connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls.client_config()?);
+        let (client, connection) =
+            tokio::time::timeout(connect_timeout, config.connect(connector)).await??;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::warn!(target: "pg2osync::sink", "target connection ended: {e}");
+            }
+        });
+        client
+    };
+    let lock_timeout_ms = statement_timeout_ms.clamp(1, DEFAULT_LOCK_TIMEOUT_MS);
+    tokio::time::timeout(
+        connect_timeout,
+        client.batch_execute(&format!(
+            "SET statement_timeout = {statement_timeout_ms}; SET lock_timeout = {lock_timeout_ms};"
+        )),
+    )
+    .await??;
     Ok(client)
 }
 
@@ -634,6 +714,18 @@ impl Sink for PostgresSink {
             .set(max_attempts, base_backoff_ms, max_elapsed_ms);
     }
 
+    fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
+        *crate::lock(&self.write_guard) = Some(guard);
+    }
+
+    /// Physical `DELETE` removes the row and its `_pg2osync_version` column, so
+    /// an older concurrent resnapshot upsert would resurrect a deleted row.
+    /// Returning `false` ensures `resnapshot` holds the stream lease and
+    /// `write_concurrency` stays 1.
+    fn orders_by_version(&self) -> bool {
+        false
+    }
+
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
         if batch.is_empty() {
             return Err(CoreError::Sink(
@@ -656,7 +748,10 @@ impl Sink for PostgresSink {
         // nothing half-written to resume from and re-running it is the only
         // attempt there is.
         let refusals: Vec<(usize, String)> =
-            crate::retry_transient(&self.retry, || self.write_once(&batch, &shapes)).await?;
+            crate::retry_transient_guarded(&self.retry, None, Some(&self.write_guard), || {
+                self.write_once(&batch, &shapes)
+            })
+            .await?;
         // the batch is non-empty, checked above
         let max_position = batch.last().expect("nonempty checked").position.clone();
         let rejected = crate::rejections(&batch, refusals)?;
@@ -691,7 +786,7 @@ impl Sink for PostgresSink {
             table = quote_qualified(index),
             version = quote_ident(VERSION_COLUMN),
         );
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             client
                 .execute(&sql, &[&at])
                 .await
@@ -735,7 +830,7 @@ impl Sink for PostgresSink {
 
     async fn delete_index(&self, name: &str) -> Result<(), CoreError> {
         let sql = format!("DROP TABLE IF EXISTS {}", quote_qualified(name));
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             client
                 .execute(&sql, &[])
                 .await
@@ -758,10 +853,10 @@ impl Sink for PostgresSink {
             .map(|r| {
                 let doc = crate::reject_doc(r);
                 let at = doc["at_epoch"].as_i64().unwrap_or_default();
-                (crate::reject_doc_id(&r.index, &r.doc_id), doc, at)
+                (crate::reject_key_for(r), doc, at)
             })
             .collect();
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             Self::ensure_own_tables(client).await?;
             let sql = format!(
                 "INSERT INTO {} (id, doc, at_epoch) VALUES ($1, $2, $3) \
@@ -820,7 +915,7 @@ impl Sink for PostgresSink {
 
     async fn clear_reject(&self, id: &str) -> Result<(), CoreError> {
         let id = id.to_string();
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             let sql = format!("DELETE FROM {} WHERE id = $1", quote_ident(REJECTS_TABLE));
             match client.execute(&sql, &[&id]).await {
                 Ok(_) => Ok(()),
@@ -837,12 +932,13 @@ impl Sink for PostgresSink {
     }
 
     async fn write_state(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
-        self.put_state_doc(&format!("state-{key}"), doc).await
+        self.put_state_doc_guarded(&format!("state-{key}"), doc)
+            .await
     }
 
     async fn clear_state(&self, key: &str) -> Result<(), CoreError> {
         let key = format!("state-{key}");
-        self.with_client(async |client| {
+        self.with_client_guarded(async |client| {
             let sql = format!("DELETE FROM {} WHERE key = $1", quote_ident(STATE_TABLE));
             match client.execute(&sql, &[&key]).await {
                 Ok(_) => Ok(()),
@@ -854,7 +950,7 @@ impl Sink for PostgresSink {
     }
 
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError> {
-        self.put_state_doc(
+        self.put_state_doc_guarded(
             &checkpoint_key(&checkpoint.stream),
             &crate::checkpoint_doc(checkpoint),
         )
@@ -886,6 +982,108 @@ impl Sink for PostgresSink {
             .await?
             .as_ref()
             .and_then(crate::lease_from_doc))
+    }
+
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+        let Some(doc) = self.state_doc(&lease_key(stream)).await? else {
+            return Ok((None, None));
+        };
+        let Some(lease) = crate::lease_from_doc(&doc) else {
+            return Err(CoreError::Sink(format!(
+                "corrupt lease document for {}: {doc}",
+                lease_key(stream)
+            )));
+        };
+        let token = LeaseToken::Sql {
+            run: lease.run.clone(),
+            counter: lease.counter,
+        };
+        Ok((Some(lease), Some(token)))
+    }
+
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError> {
+        let key = lease_key(&lease.stream);
+        let doc = crate::lease_doc(lease);
+        let expected_pair = match expected {
+            None => None,
+            Some(LeaseToken::Sql { run, counter }) => {
+                let c = i64::try_from(*counter).map_err(|_| {
+                    CoreError::Sink(format!("write lease: counter overflow {counter}"))
+                })?;
+                Some((run.clone(), c))
+            }
+            Some(other) => {
+                return Err(CoreError::Sink(format!(
+                    "write lease: incompatible token {other:?}"
+                )));
+            }
+        };
+        let written = self
+            .with_client(async |client| {
+                Self::ensure_own_tables(client).await?;
+                let rows = match &expected_pair {
+                    None => {
+                        let sql = format!(
+                            "INSERT INTO {} (key, doc, updated_at) VALUES ($1, $2, now()) \
+                             ON CONFLICT (key) DO NOTHING",
+                            quote_ident(STATE_TABLE)
+                        );
+                        client
+                            .execute(&sql, &[&key, &doc])
+                            .await
+                            .map_err(|e| db_err(&format!("create lease {key}"), e))?
+                    }
+                    Some((run, counter)) => {
+                        let sql = format!(
+                            "UPDATE {} SET doc = $2, updated_at = now() \
+                             WHERE key = $1 AND doc->>'lease_run' = $3 \
+                             AND (doc->>'lease_counter')::bigint = $4",
+                            quote_ident(STATE_TABLE)
+                        );
+                        client
+                            .execute(&sql, &[&key, &doc, run, counter])
+                            .await
+                            .map_err(|e| db_err(&format!("update lease {key}"), e))?
+                    }
+                };
+                Ok(rows == 1)
+            })
+            .await?;
+        if !written {
+            return Ok(None);
+        }
+        Ok(Some(LeaseToken::Sql {
+            run: lease.run.clone(),
+            counter: lease.counter,
+        }))
+    }
+
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError> {
+        let key = lease_key(stream);
+        let run = run.to_string();
+        self.with_client(async |client| {
+            let sql = format!(
+                "DELETE FROM {} WHERE key = $1 AND doc->>'lease_run' = $2",
+                quote_ident(STATE_TABLE)
+            );
+            match client.execute(&sql, &[&key, &run]).await {
+                Ok(rows) => Ok(rows == 1),
+                Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(true),
+                Err(e) => Err(db_err(&format!("clear lease {key}"), e)),
+            }
+        })
+        .await
     }
 
     async fn clear_lease(

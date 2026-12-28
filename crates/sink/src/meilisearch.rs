@@ -10,13 +10,16 @@
 use async_trait::async_trait;
 use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
-use pg2osync_core::sink::{DocumentOp, Health, IndexSpec, LsnOp, Sink, SinkAck};
+use pg2osync_core::sink::{DocumentOp, Health, IndexSpec, LeaseToken, LsnOp, Sink, SinkAck};
 use serde_json::{Value, json};
 
 pub struct MeilisearchSink {
     http: reqwest::Client,
     base_url: String,
     state_dir: String,
+    retry: crate::RetryPolicy,
+    auth_observer: std::sync::Mutex<Option<crate::AuthObserver>>,
+    write_guard: std::sync::Mutex<Option<pg2osync_core::sink::WriteGuard>>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +59,9 @@ impl MeilisearchSink {
             http,
             base_url: cfg.url.trim_end_matches('/').to_string(),
             state_dir: cfg.state_dir,
+            retry: crate::RetryPolicy::default(),
+            auth_observer: std::sync::Mutex::new(None),
+            write_guard: std::sync::Mutex::new(None),
         })
     }
 
@@ -65,23 +71,52 @@ impl MeilisearchSink {
         path: &str,
         body: Option<Value>,
     ) -> Result<(u16, Value), CoreError> {
-        let mut req = self
-            .http
-            .request(method, format!("{}{}", self.base_url, path));
-        if let Some(b) = body {
-            req = req.json(&b);
+        let is_mutation = matches!(
+            method,
+            reqwest::Method::POST
+                | reqwest::Method::PUT
+                | reqwest::Method::PATCH
+                | reqwest::Method::DELETE
+        );
+        let fut = async {
+            let mut req = self
+                .http
+                .request(method, format!("{}{}", self.base_url, path));
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| CoreError::Sink(format!("request failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| CoreError::Sink(e.to_string()))?;
+            let body = if (200..300).contains(&status) {
+                if path == "/health" && text.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&text)
+                        .map_err(|e| CoreError::Sink(format!("invalid JSON from {path}: {e}")))?
+                }
+            } else {
+                serde_json::from_str(&text).unwrap_or_else(|_| {
+                    if text.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(text)
+                    }
+                })
+            };
+            Ok((status, body))
+        };
+        if is_mutation {
+            crate::run_guarded(&self.write_guard, fut).await
+        } else {
+            fut.await
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::Sink(format!("request failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok((status, body))
     }
 
     /// Meilisearch operations are async tasks; block (bounded) until success.
@@ -101,19 +136,32 @@ impl MeilisearchSink {
             let (status, body) = self
                 .send(reqwest::Method::GET, &format!("/tasks/{task_uid}"), None)
                 .await?;
-            if status == 200 {
-                match body["status"].as_str() {
-                    Some("succeeded") => return Ok(()),
-                    Some("failed") => {
-                        if tolerated.is_some() && body["error"]["code"].as_str() == tolerated {
-                            return Ok(());
-                        }
-                        return Err(CoreError::Sink(format!(
-                            "task {task_uid} failed: {}",
-                            body["error"]
-                        )));
+            if !(200..300).contains(&status) {
+                return Err(crate::status_error(
+                    status,
+                    &format!("poll task {task_uid}"),
+                    &body,
+                ));
+            }
+            match body["status"].as_str() {
+                Some("succeeded") => return Ok(()),
+                Some("failed") => {
+                    if tolerated.is_some() && body["error"]["code"].as_str() == tolerated {
+                        return Ok(());
                     }
-                    _ => {}
+                    return Err(CoreError::Sink(format!(
+                        "task {task_uid} failed: {}",
+                        body["error"]
+                    )));
+                }
+                Some("canceled") => {
+                    return Err(CoreError::Sink(format!("task {task_uid} was canceled")));
+                }
+                Some("enqueued" | "processing") => {}
+                other => {
+                    return Err(CoreError::Sink(format!(
+                        "task {task_uid} returned unexpected status {other:?}: {body}"
+                    )));
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -203,13 +251,81 @@ impl Sink for MeilisearchSink {
         false
     }
 
+    fn supports_atomic_lease(&self) -> bool {
+        false
+    }
+
+    fn can_quarantine(&self) -> bool {
+        false
+    }
+
+    async fn quarantine(
+        &self,
+        _rejected: &[pg2osync_core::sink::Rejection],
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Sink(
+            "this target cannot record a rejected document; \
+             set on_permanent_rejection = \"halt\""
+                .into(),
+        ))
+    }
+
+    async fn list_rejects(
+        &self,
+        _limit: usize,
+    ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+        Err(CoreError::Sink(
+            "this target holds no quarantined documents".into(),
+        ))
+    }
+
+    async fn clear_reject(&self, _id: &str) -> Result<(), CoreError> {
+        Err(CoreError::Sink(
+            "this target holds no quarantined documents".into(),
+        ))
+    }
+
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+        pg2osync_core::sink::read_lease_guarded_snapshot(self, stream).await
+    }
+
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError> {
+        pg2osync_core::sink::clear_lease_if_owner_snapshot(self, stream, run).await
+    }
+
     /// And it stores no position either, so a truncate here clears the index
     /// whole rather than up to a point in the stream.
     fn truncates_at_a_position(&self) -> bool {
         false
     }
 
+    fn set_retry_policy(
+        &self,
+        max_attempts: u32,
+        base_backoff_ms: u64,
+        max_elapsed_ms: Option<u64>,
+    ) {
+        self.retry
+            .set(max_attempts, base_backoff_ms, max_elapsed_ms);
+    }
+
+    fn set_auth_error_observer(&self, observer: crate::AuthObserver) {
+        *crate::lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
+        *crate::lock(&self.write_guard) = Some(guard);
+    }
+
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
+        crate::check_write_guard(&self.write_guard)?;
         for spec in tables {
             // refused by config before it gets here; kept so a new caller
             // cannot create an index literally named after a glob
@@ -231,15 +347,23 @@ impl Sink for MeilisearchSink {
             // Asking first is what makes a restart work: the index the
             // previous run created is left alone instead of being created
             // again, which Meilisearch reports as a failed task.
-            let (status, _) = self
+            let (status, body) = self
                 .send(
                     reqwest::Method::GET,
                     &format!("/indexes/{}", spec.name),
                     None,
                 )
                 .await?;
-            if status == 200 {
-                continue;
+            match status {
+                200..=299 => continue,
+                404 => {}
+                other => {
+                    return Err(crate::status_error(
+                        other,
+                        &format!("check index {}", spec.name),
+                        &body,
+                    ));
+                }
             }
             // "id" as primary key matches our pk_to_id rendering contract
             let (status, body) = self
@@ -253,21 +377,25 @@ impl Sink for MeilisearchSink {
                 )
                 .await?;
             if status == 202 {
-                if let Some(uid) = body["taskUid"].as_u64() {
-                    // two pipelines starting at once, or a replay, can still
-                    // create the same index between the check above and here
-                    self.wait_task_tolerating(uid, Some("index_already_exists"))
-                        .await?;
-                }
-            } else if status != 200 && status != 201 {
-                // index_already_exists is acceptable
-                let err = body.to_string();
-                if !err.contains("already_exists") && !err.contains("existing") {
+                let Some(uid) = body["taskUid"].as_u64() else {
                     return Err(CoreError::Sink(format!(
-                        "create index {}: {status} {err}",
+                        "create index {} was accepted without taskUid: {body}",
                         spec.name
                     )));
-                }
+                };
+                // two pipelines starting at once, or a replay, can still
+                // create the same index between the check above and here
+                self.wait_task_tolerating(uid, Some("index_already_exists"))
+                    .await?;
+            } else if status != 200
+                && status != 201
+                && body["code"].as_str() != Some("index_already_exists")
+            {
+                return Err(crate::status_error(
+                    status,
+                    &format!("create index {}", spec.name),
+                    &body,
+                ));
             }
         }
         Ok(())
@@ -288,7 +416,17 @@ impl Sink for MeilisearchSink {
                     None,
                 )
                 .await?;
-            out.push(if status == 200 { Some(body) } else { None });
+            match status {
+                200..=299 => out.push(Some(body)),
+                404 => out.push(None),
+                other => {
+                    return Err(crate::status_error(
+                        other,
+                        &format!("get document {index}/{id}"),
+                        &body,
+                    ));
+                }
+            }
         }
         Ok(out)
     }
@@ -303,14 +441,14 @@ impl Sink for MeilisearchSink {
         // of one kind on one index share a request. Runs keep batch order
         // because the engine coalesces transactions without collapsing them
         // per id: a delete followed by a re-insert must land in that order.
-        let mut runs: Vec<(String, bool, Vec<Value>)> = Vec::new();
-        for op in &batch {
+        // Keep each operation's original batch index so a single 413 document
+        // can be returned as a permanent refusal in place.
+        let mut runs: Vec<(String, bool, Vec<(usize, Value)>)> = Vec::new();
+        for (nth, op) in batch.iter().enumerate() {
             let (index, upsert, item) = match &op.op {
                 DocumentOp::Upsert { index, doc, .. } => (index, true, doc.clone()),
                 DocumentOp::Delete { index, id, .. } => (index, false, Value::String(id.clone())),
                 DocumentOp::DeleteChildren { .. } => {
-                    // an error and not a no-op: a cascade dropped here would be
-                    // indistinguishable from one that ran
                     return Err(CoreError::Sink(
                         "a join field's cascade cannot be expressed in Meilisearch, which \
                          has no parent-child data model; this operation should have been \
@@ -320,10 +458,14 @@ impl Sink for MeilisearchSink {
                 }
             };
             match runs.last_mut() {
-                Some((last, kind, items)) if last == index && *kind == upsert => items.push(item),
-                _ => runs.push((index.clone(), upsert, vec![item])),
+                Some((last, kind, items)) if last == index && *kind == upsert => {
+                    items.push((nth, item))
+                }
+                _ => runs.push((index.clone(), upsert, vec![(nth, item)])),
             }
         }
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut permanent = Vec::new();
         for (index, upsert, items) in runs {
             let (path, what) = if upsert {
                 (
@@ -336,19 +478,62 @@ impl Sink for MeilisearchSink {
                     "delete documents from",
                 )
             };
-            let (status, body) = self
-                .send(reqwest::Method::POST, &path, Some(Value::Array(items)))
+            let mut pending: Vec<&[(usize, Value)]> = vec![items.as_slice()];
+            while let Some(slice) = pending.pop() {
+                let payload: Vec<Value> = slice.iter().map(|(_, v)| v.clone()).collect();
+                let attempt = crate::retry_transient_guarded(
+                    &self.retry,
+                    observer.as_ref(),
+                    Some(&self.write_guard),
+                    || {
+                        let path = &path;
+                        let index = &index;
+                        let payload = payload.clone();
+                        async move {
+                            let (status, body) = self
+                                .send(reqwest::Method::POST, path, Some(Value::Array(payload)))
+                                .await?;
+                            if status == 413 {
+                                return Ok(None);
+                            }
+                            if status != 202 {
+                                return Err(crate::status_error(
+                                    status,
+                                    &format!("{what} {index}"),
+                                    &body,
+                                ));
+                            }
+                            let Some(uid) = body["taskUid"].as_u64() else {
+                                return Err(CoreError::Sink(format!(
+                                    "{what} {index} was accepted without taskUid: {body}"
+                                )));
+                            };
+                            self.wait_task(uid).await?;
+                            Ok(Some(()))
+                        }
+                    },
+                )
                 .await?;
-            if status != 202 {
-                return Err(CoreError::Sink(format!("{what} {index}: {status}")));
-            }
-            if let Some(uid) = body["taskUid"].as_u64() {
-                self.wait_task(uid).await?;
+                if attempt.is_none() {
+                    if slice.len() > 1 {
+                        let mid = slice.len() / 2;
+                        pending.push(&slice[mid..]);
+                        pending.push(&slice[..mid]);
+                    } else {
+                        permanent.push((
+                            slice[0].0,
+                            "http 413: payload too large (single document exceeds target limit)"
+                                .to_string(),
+                        ));
+                    }
+                }
             }
         }
-        Ok(SinkAck::written(
-            batch.last().expect("nonempty").position.clone(),
-        ))
+        let rejected = crate::rejections(&batch, permanent)?;
+        Ok(SinkAck {
+            max_position: batch.last().expect("nonempty").position.clone(),
+            rejected,
+        })
     }
 
     async fn truncate_index(
@@ -376,11 +561,18 @@ impl Sink for MeilisearchSink {
             )
             .await?;
         if status != 202 {
-            return Err(CoreError::Sink(format!("truncate {index}: {status}")));
+            return Err(crate::status_error(
+                status,
+                &format!("truncate {index}"),
+                &body,
+            ));
         }
-        if let Some(uid) = body["taskUid"].as_u64() {
-            self.wait_task(uid).await?;
-        }
+        let Some(uid) = body["taskUid"].as_u64() else {
+            return Err(CoreError::Sink(format!(
+                "truncate {index} was accepted without taskUid: {body}"
+            )));
+        };
+        self.wait_task(uid).await?;
         Ok(())
     }
 
@@ -435,11 +627,15 @@ impl Sink for MeilisearchSink {
                     self.wait_task_tolerating(uid, Some("index_not_found"))
                         .await
                 }
-                None => Ok(()),
+                None => Err(CoreError::Sink(format!(
+                    "delete index {name} was accepted without taskUid: {body}"
+                ))),
             },
-            other => Err(CoreError::Sink(format!(
-                "delete index {name}: {other} {body}"
-            ))),
+            other => Err(crate::status_error(
+                other,
+                &format!("delete index {name}"),
+                &body,
+            )),
         }
     }
 
@@ -523,6 +719,63 @@ impl Sink for MeilisearchSink {
                 .map_err(|e| CoreError::Sink(format!("lease read: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(CoreError::Sink(format!("lease read: {e}"))),
+        }
+    }
+
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError> {
+        let path = self.lease_path(&lease.stream);
+        let bytes = serde_json::to_vec_pretty(&crate::lease_doc(lease))
+            .map_err(|e| CoreError::Sink(e.to_string()))?;
+        match expected {
+            None => {
+                use std::io::Write;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(&bytes)
+                            .and_then(|()| file.sync_all())
+                            .map_err(|e| CoreError::Sink(format!("lease create: {e}")))?;
+                        Ok(Some(LeaseToken::Snapshot {
+                            run: lease.run.clone(),
+                            counter: lease.counter,
+                        }))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                    Err(e) => Err(CoreError::Sink(format!("lease create: {e}"))),
+                }
+            }
+            Some(LeaseToken::Snapshot { run, counter }) => {
+                let first = self.read_lease(&lease.stream).await?;
+                if !first
+                    .as_ref()
+                    .is_some_and(|l| l.run == *run && l.counter == *counter)
+                {
+                    return Ok(None);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let second = self.read_lease(&lease.stream).await?;
+                if !second
+                    .as_ref()
+                    .is_some_and(|l| l.run == *run && l.counter == *counter)
+                {
+                    return Ok(None);
+                }
+                self.write_lease(lease).await?;
+                Ok(Some(LeaseToken::Snapshot {
+                    run: lease.run.clone(),
+                    counter: lease.counter,
+                }))
+            }
+            Some(other) => Err(CoreError::Sink(format!(
+                "write lease: incompatible token {other:?}"
+            ))),
         }
     }
 
@@ -936,5 +1189,92 @@ mod tests {
             matches!(result, Err(CoreError::Sink(ref e)) if e.contains("invalid_index_uid")),
             "an index that was never created looked ready: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn meilisearch_checks_statuses_and_requires_task_uid() {
+        let target = FakeTarget::start(|line| match line {
+            "GET /indexes/users" => (403, r#"{"code":"invalid_api_key"}"#),
+            _ => (202, r#"{"taskUid":1}"#),
+        })
+        .await;
+        assert!(target.sink().ensure_ready(&users()).await.is_err());
+        assert_eq!(target.seen(), vec!["GET /indexes/users".to_string()]);
+
+        let target = FakeTarget::start(|_| (500, r#"{"code":"internal"}"#)).await;
+        assert!(
+            target
+                .sink()
+                .get_documents("users", &[("1".into(), None)])
+                .await
+                .is_err()
+        );
+
+        let target = FakeTarget::start(|_| (202, r#"{"status":"enqueued"}"#)).await;
+        let op = LsnOp {
+            position: crate::test_position(1),
+            op: DocumentOp::Upsert {
+                index: "users".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"id": "1"}),
+                version: None,
+                pipeline: None,
+                alias: None,
+            },
+        };
+        assert!(target.sink().write(vec![op]).await.is_err());
+        assert!(
+            target
+                .sink()
+                .truncate_index("users", None, None)
+                .await
+                .is_err()
+        );
+        assert!(target.sink().delete_index("users").await.is_err());
+
+        let target = FakeTarget::start(|line| match line {
+            "POST /indexes/users/documents?primaryKey=id" => {
+                (202, r#"{"taskUid":9,"status":"enqueued"}"#)
+            }
+            "GET /tasks/9" => (401, r#"{"code":"missing_authorization_header"}"#),
+            _ => (500, "{}"),
+        })
+        .await;
+        let sink = target.sink();
+        sink.set_retry_policy(1, 1, None);
+        let op = LsnOp {
+            position: crate::test_position(1),
+            op: DocumentOp::Upsert {
+                index: "users".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"id": "1"}),
+                version: None,
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), sink.write(vec![op]))
+            .await
+            .expect("401 on task poll must fail immediately, not time out");
+        assert!(matches!(res, Err(CoreError::SinkAuth(_))), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn meilisearch_rejects_empty_or_html_200() {
+        type Answer = fn(&str) -> (u16, &'static str);
+        let cases: &[Answer] = &[|_| (200, ""), |_| (200, "<html>ok</html>")];
+        for answer in cases {
+            let target = FakeTarget::start(*answer).await;
+            assert!(
+                target
+                    .sink()
+                    .send(reqwest::Method::GET, "/indexes/users", None)
+                    .await
+                    .is_err(),
+                "meilisearch must reject non-JSON 200 body"
+            );
+        }
     }
 }

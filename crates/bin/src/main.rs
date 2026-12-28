@@ -230,6 +230,15 @@ enum Command {
         /// Submit each one again, clearing the ones the target now accepts.
         #[arg(long)]
         replay: bool,
+        /// Source table (`schema.table`) to replay from when an older reject
+        /// without stored source identity lives in an index fed by multiple tables.
+        /// Must be paired with one or more `--id` flags.
+        #[arg(long, value_name = "SCHEMA.TABLE")]
+        table: Option<String>,
+        /// Reject store document id(s) to replay (repeatable). Required with
+        /// `--table` for legacy rejects without a stored source table in a shared index.
+        #[arg(long = "id", value_name = "REJECT_ID")]
+        ids: Vec<String>,
         /// How many to show.
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -596,11 +605,15 @@ async fn run_command(command: Command) -> Result<()> {
             config,
             source,
             replay,
+            table,
+            ids,
             limit,
         } => {
             rejects_cmd(
                 one_source(&config, source.as_deref(), "rejects")?,
                 replay,
+                table.as_deref(),
+                &ids,
                 limit,
             )
             .await
@@ -1078,7 +1091,7 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
         }
         let verb = if delete { "removed" } else { "found" };
         for report in &reports {
-            total_orphans += report.orphaned.len() + report.stray.len();
+            total_orphans += report.orphaned_count + report.stray_count;
             if templated && report.scanned == 0 {
                 // the template claims it, so it is shown; nothing in it can be
                 // wrong, and an index is never removed by reconcile
@@ -1088,18 +1101,21 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
             let stray = if templated {
                 format!(
                     ", {} {verb} whose row belongs in another index",
-                    report.stray.len()
+                    report.stray_count
                 )
             } else {
                 String::new()
             };
             println!(
                 "{}: {} document(s) scanned, {} {verb} with no row in {}{stray}",
-                report.index,
-                report.scanned,
-                report.orphaned.len(),
-                spec.qualified
+                report.index, report.scanned, report.orphaned_count, spec.qualified
             );
+            if report.skipped > 0 {
+                println!(
+                    "  {} skipped because the row or document changed after the scan",
+                    report.skipped
+                );
+            }
             // enough to investigate with, without pasting a whole index into a
             // terminal when something has gone badly wrong
             let named = report.orphaned.iter().map(|(id, _)| id.clone()).chain(
@@ -1111,9 +1127,10 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
             for line in named.take(10) {
                 println!("  {line}");
             }
-            let shown = report.orphaned.len() + report.stray.len();
-            if shown > 10 {
-                println!("  … and {} more", shown - 10);
+            let total = report.orphaned_count + report.stray_count;
+            let shown = (report.orphaned.len() + report.stray.len()).min(10);
+            if total > shown {
+                println!("  … and {} more", total - shown);
             }
         }
     }
@@ -1137,54 +1154,59 @@ async fn switch_alias(cfg: config::AppConfig, alias: &str) -> Result<()> {
             indices.len()
         );
     };
-    let templated = templated_switch(&cfg, alias)?;
+    let templated = templated_switch(&cfg, alias)?.map(|(k, t)| (k.to_string(), t.clone()));
     let secrets = cfg.resolve_secrets()?;
-    let sink = run::build_sink(&cfg, secrets.target_password)?;
-    // A pipeline still running this config's stream may be one started from
-    // the config before the rebuild, writing the index the alias leaves; its
-    // checkpoint then advances past what it wrote there, so a restart against
-    // the index the alias now names never replays it. The lease cannot tell
-    // that pipeline from one already writing the index switched to, so both
-    // are refused and the switch is made with this stream stopped.
-    lease::refuse_a_running_pipeline(sink.as_ref(), &cfg.stream_id()).await?;
-    if let Some((key, tbl)) = templated {
-        let target = tbl
-            .index_target(key, &run::pk_columns_for(tbl))
-            .map_err(|e| anyhow::anyhow!("[sync.{key}] {e}"))?;
-        let listed = sink.list_indices(index).await?;
-        let pairs =
-            reindex::alias_pairs(&cfg, &secrets.source_url, &tbl.table, &target, &listed).await?;
-        if pairs.is_empty() {
-            bail!("no index {index} matches has an alias to render; nothing was switched");
-        }
-        let left = reindex::switch_generation(
-            sink.as_ref(),
-            &target,
-            &pairs,
-            &listed,
-            "Stop the pipeline, delete them and run switch-alias again: nothing in the source \
-             renders them, so they hold no row it still has, and the stream creates each again \
-             with its alias on the next row that chooses it. Deleted beside a running pipeline, \
-             the next write there would leave the target to create the index with neither its \
-             mapping nor its alias",
-        )
-        .await?;
-        println!(
-            "{} {index} matches",
-            reindex::switch_summary(&pairs, listed.len())
-        );
-        for (alias, index) in pairs.iter().take(10) {
-            println!("  {alias} -> {index}");
-        }
-        if pairs.len() > 10 {
-            println!("  … and {} more", pairs.len() - 10);
-        }
-        reindex::report_left_behind(&left);
-        return Ok(());
-    }
-    sink.switch_alias(alias, index).await?;
-    println!("alias {alias} now points at {index}");
-    Ok(())
+    let sink = run::build_sink(&cfg, secrets.target_password.clone())?;
+    let lease_sink = run::build_sink(&cfg, secrets.target_password)?;
+    let source_url = secrets.source_url;
+    let stream_id = cfg.stream_id();
+    // Hold the stream lease across the alias switch so no pipeline can start
+    // mid-switch, write to the old target, and advance its checkpoint past
+    // changes that the new target never received.
+    lease::with_lease(sink, lease_sink, stream_id, lease::interval(), |sink| async move {
+            if let Some((key, tbl)) = templated {
+                let target = tbl
+                    .index_target(&key, &run::pk_columns_for(&tbl))
+                    .map_err(|e| anyhow::anyhow!("[sync.{key}] {e}"))?;
+                let listed = sink.list_indices(index).await?;
+                let pairs =
+                    reindex::alias_pairs(&cfg, &source_url, &tbl.table, &target, &listed).await?;
+                if pairs.is_empty() {
+                    bail!(
+                        "no index {index} matches has an alias to render; nothing was switched"
+                    );
+                }
+                let left = reindex::switch_generation(
+                    sink.as_ref(),
+                    &target,
+                    &pairs,
+                    &listed,
+                    "Stop the pipeline, delete them and run switch-alias again: nothing in the source \
+                     renders them, so they hold no row it still has, and the stream creates each again \
+                     with its alias on the next row that chooses it. Deleted beside a running pipeline, \
+                     the next write there would leave the target to create the index with neither its \
+                     mapping nor its alias",
+                )
+                .await?;
+                println!(
+                    "{} {index} matches",
+                    reindex::switch_summary(&pairs, listed.len())
+                );
+                for (alias, index) in pairs.iter().take(10) {
+                    println!("  {alias} -> {index}");
+                }
+                if pairs.len() > 10 {
+                    println!("  … and {} more", pairs.len() - 10);
+                }
+                reindex::report_left_behind(&left);
+                return Ok(());
+            }
+            sink.switch_alias(alias, index).await?;
+            println!("alias {alias} now points at {index}");
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// The templated section a switch moves the aliases of, if there is one, once
@@ -1378,15 +1400,635 @@ async fn reindex_cmd(
     .await
 }
 
-/// Show what the target refused, and optionally offer it again.
-///
-/// A replay reuses the ordinary write path with the version the document was
-/// refused at, so anything the source has since superseded is
-/// refused by the version rule and the newer value stands — which is what
-/// should happen, and costs no special handling here.
-async fn rejects_cmd(cfg: config::AppConfig, replay: bool, limit: usize) -> Result<()> {
+/// SQL literal for one primary-key column value in a replay `WHERE` filter.
+fn pk_sql_literal(flavor: &str, value: &serde_json::Value) -> Result<String> {
+    match value {
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.into()),
+        serde_json::Value::String(s) => {
+            if flavor == "mysql" {
+                let escaped = s.replace('\\', "\\\\").replace('\'', "''");
+                Ok(format!("'{escaped}'"))
+            } else {
+                Ok(format!("'{}'", s.replace('\'', "''")))
+            }
+        }
+        other => bail!("unsupported primary key value for replay: {other}"),
+    }
+}
+
+/// Build the key-scoped `WHERE` predicate passed to `LoadScope::resnapshot`
+/// so PostgreSQL and MySQL loaders read only the quarantined row.
+fn pk_filter_sql(flavor: &str, pk_pairs: &[(String, serde_json::Value)]) -> Result<String> {
+    let mut parts = Vec::with_capacity(pk_pairs.len());
+    for (col, val) in pk_pairs {
+        let ident = if flavor == "mysql" {
+            pg2osync_source_mysql::catalog::quote_ident(col)
+        } else {
+            format!("p.{}", backfill::quote_ident(col))
+        };
+        let lit = pk_sql_literal(flavor, val)?;
+        parts.push(format!("{ident} = {lit}"));
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// Extract the primary-key columns of a quarantined record.
+fn pk_values_for_reject(
+    table_cfg: &config::TableSync,
+    pk_cols: &[String],
+    reject: &pg2osync_core::sink::Rejection,
+) -> Result<Vec<(String, serde_json::Value)>> {
+    use pg2osync_core::sink::DocumentOp;
+    match &reject.op {
+        DocumentOp::Upsert { doc, .. } => {
+            let mut out = Vec::with_capacity(pk_cols.len());
+            for col in pk_cols {
+                let val = doc
+                    .get(col)
+                    .cloned()
+                    .or_else(|| {
+                        (pk_cols.len() == 1 && table_cfg.id.is_none())
+                            .then(|| serde_json::Value::String(reject.doc_id.clone()))
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "cannot determine primary key column {col} for {}/{}; refusing to replay",
+                            reject.index,
+                            reject.doc_id
+                        )
+                    })?;
+                out.push((col.clone(), val));
+            }
+            Ok(out)
+        }
+        DocumentOp::Delete { .. } if pk_cols.len() == 1 && table_cfg.id.is_none() => Ok(vec![(
+            pk_cols[0].clone(),
+            serde_json::Value::String(reject.doc_id.clone()),
+        )]),
+        DocumentOp::DeleteChildren { .. } => bail!(
+            "cannot replay cascade delete for {}/{}: re-read the parent and run reconcile",
+            reject.index,
+            reject.doc_id
+        ),
+        DocumentOp::Delete { .. } => bail!(
+            "cannot determine primary key for deleted {}/{}; refusing to replay",
+            reject.index,
+            reject.doc_id
+        ),
+    }
+}
+
+struct ReplayOutcome {
+    old_delete: Option<pg2osync_core::sink::DocumentOp>,
+    refused_reason: Option<String>,
+}
+
+/// Decide whether the quarantined location must be deleted after the key-scoped
+/// load ran: kept when still refused; deleted with `version - 1` when the row
+/// moved routing inside the same index (safe on one shard under `external_gte`);
+/// deleted with `current_version` when the row moved index or is gone.
+fn reconcile_replayed_reject(
+    reject: &pg2osync_core::sink::Rejection,
+    written: &[(String, String, Option<String>, Option<u64>)],
+    rejected: &[(String, String, String)],
+    fallback_version: Option<u64>,
+) -> ReplayOutcome {
+    use pg2osync_core::sink::DocumentOp;
+    if let Some((_, _, reason)) = rejected.first() {
+        return ReplayOutcome {
+            old_delete: None,
+            refused_reason: Some(reason.clone()),
+        };
+    }
+    let (old_routing, old_alias) = match &reject.op {
+        DocumentOp::Upsert { routing, alias, .. } => (routing.clone(), alias.clone()),
+        DocumentOp::Delete { routing, alias, .. } => (routing.clone(), alias.clone()),
+        DocumentOp::DeleteChildren { .. } => (None, None),
+    };
+    let same_place = written
+        .iter()
+        .any(|(idx, id, r, _)| idx == &reject.index && id == &reject.doc_id && r == &old_routing);
+    if same_place {
+        return ReplayOutcome {
+            old_delete: None,
+            refused_reason: None,
+        };
+    }
+    let same_index_moved_routing = written
+        .iter()
+        .any(|(idx, id, r, _)| idx == &reject.index && id == &reject.doc_id && r != &old_routing);
+    let version = written
+        .iter()
+        .filter_map(|(_, _, _, v)| *v)
+        .max()
+        .or(fallback_version)
+        .map(|v| {
+            if same_index_moved_routing {
+                v.saturating_sub(1)
+            } else {
+                v
+            }
+        });
+    ReplayOutcome {
+        old_delete: Some(DocumentOp::Delete {
+            index: reject.index.clone(),
+            id: reject.doc_id.clone(),
+            routing: old_routing,
+            version,
+            alias: old_alias,
+        }),
+        refused_reason: None,
+    }
+}
+
+type WrittenOp = (String, String, Option<String>, Option<u64>);
+
+/// Captures what `resnapshot::load_one` wrote and refused for one key without
+/// storing duplicate quarantine entries before the original reject is cleared.
+struct ReplayRecorderSink {
+    inner: std::sync::Arc<dyn pg2osync_core::sink::Sink>,
+    written: std::sync::Mutex<Vec<WrittenOp>>,
+    rejected: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+impl ReplayRecorderSink {
+    fn new(inner: std::sync::Arc<dyn pg2osync_core::sink::Sink>) -> Self {
+        Self {
+            inner,
+            written: std::sync::Mutex::new(Vec::new()),
+            rejected: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl pg2osync_core::sink::Sink for ReplayRecorderSink {
+    async fn ensure_ready(
+        &self,
+        tables: &[pg2osync_core::sink::IndexSpec],
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.ensure_ready(tables).await
+    }
+    async fn get_documents(
+        &self,
+        index: &str,
+        ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<serde_json::Value>>, pg2osync_core::CoreError> {
+        self.inner.get_documents(index, ids).await
+    }
+    async fn write(
+        &self,
+        batch: Vec<pg2osync_core::sink::LsnOp>,
+    ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+        use pg2osync_core::sink::DocumentOp;
+        let snapshot: Vec<_> = batch
+            .iter()
+            .filter_map(|o| match &o.op {
+                DocumentOp::Upsert {
+                    index,
+                    id,
+                    routing,
+                    version,
+                    ..
+                } => Some((index.clone(), id.clone(), routing.clone(), *version)),
+                _ => None,
+            })
+            .collect();
+        let ack = self.inner.write(batch).await?;
+        let refused: std::collections::HashSet<_> = ack
+            .rejected
+            .iter()
+            .map(|r| (r.index.as_str(), r.doc_id.as_str()))
+            .collect();
+        {
+            let mut w = self.written.lock().expect("not poisoned");
+            for entry in snapshot {
+                if !refused.contains(&(entry.0.as_str(), entry.1.as_str())) {
+                    w.push(entry);
+                }
+            }
+        }
+        {
+            let mut rej = self.rejected.lock().expect("not poisoned");
+            for r in &ack.rejected {
+                rej.push((r.index.clone(), r.doc_id.clone(), r.reason.clone()));
+            }
+        }
+        Ok(ack)
+    }
+    async fn truncate_index(
+        &self,
+        index: &str,
+        version: Option<u64>,
+        only: Option<(&str, &str)>,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.truncate_index(index, version, only).await
+    }
+    async fn refresh(&self, indices: &[String]) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.refresh(indices).await
+    }
+    async fn write_checkpoint(
+        &self,
+        checkpoint: &pg2osync_core::checkpoint::Checkpoint,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.write_checkpoint(checkpoint).await
+    }
+    async fn read_checkpoint(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError> {
+        self.inner.read_checkpoint(stream).await
+    }
+    async fn write_lease(
+        &self,
+        lease: &pg2osync_core::checkpoint::Lease,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.write_lease(lease).await
+    }
+    async fn read_lease(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError> {
+        self.inner.read_lease(stream).await
+    }
+    async fn clear_lease(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.clear_lease(stream).await
+    }
+    async fn health(&self) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+        self.inner.health().await
+    }
+    fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
+        self.inner.set_write_guard(guard);
+    }
+    fn set_retry_policy(
+        &self,
+        max_attempts: u32,
+        base_backoff_ms: u64,
+        max_elapsed_ms: Option<u64>,
+    ) {
+        self.inner
+            .set_retry_policy(max_attempts, base_backoff_ms, max_elapsed_ms);
+    }
+    fn set_auth_error_observer(&self, observer: pg2osync_core::sink::AuthErrorObserver) {
+        self.inner.set_auth_error_observer(observer);
+    }
+    fn can_quarantine(&self) -> bool {
+        self.inner.can_quarantine()
+    }
+    fn truncates_at_a_position(&self) -> bool {
+        self.inner.truncates_at_a_position()
+    }
+    async fn quarantine(
+        &self,
+        rejections: &[pg2osync_core::sink::Rejection],
+    ) -> Result<(), pg2osync_core::CoreError> {
+        let mut rej = self.rejected.lock().expect("not poisoned");
+        for rejection in rejections {
+            rej.push((
+                rejection.index.clone(),
+                rejection.doc_id.clone(),
+                rejection.reason.clone(),
+            ));
+        }
+        Ok(())
+    }
+    async fn list_rejects(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError> {
+        self.inner.list_rejects(limit).await
+    }
+    async fn clear_reject(&self, id: &str) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.clear_reject(id).await
+    }
+    async fn begin_bulk_load(
+        &self,
+        indices: &[String],
+    ) -> Result<pg2osync_core::sink::BulkLoadSettings, pg2osync_core::CoreError> {
+        self.inner.begin_bulk_load(indices).await
+    }
+    async fn end_bulk_load(
+        &self,
+        saved: &pg2osync_core::sink::BulkLoadSettings,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.end_bulk_load(saved).await
+    }
+    async fn scan_keys(
+        &self,
+        index: &str,
+        key_field: &str,
+        only: Option<(&str, &str)>,
+        after: Option<&serde_json::Value>,
+        size: usize,
+    ) -> Result<Vec<(String, serde_json::Value, Option<String>)>, pg2osync_core::CoreError> {
+        self.inner
+            .scan_keys(index, key_field, only, after, size)
+            .await
+    }
+    async fn scan_keys_guarded(
+        &self,
+        index: &str,
+        key_field: &str,
+        only: Option<(&str, &str)>,
+        after: Option<&serde_json::Value>,
+        size: usize,
+    ) -> Result<Vec<pg2osync_core::sink::ScannedKey>, pg2osync_core::CoreError> {
+        self.inner
+            .scan_keys_guarded(index, key_field, only, after, size)
+            .await
+    }
+    async fn delete_if_unchanged(
+        &self,
+        deletes: Vec<pg2osync_core::sink::ConditionalDelete>,
+    ) -> Result<pg2osync_core::sink::ConditionalDeleteOutcome, pg2osync_core::CoreError> {
+        self.inner.delete_if_unchanged(deletes).await
+    }
+    async fn list_indices(&self, pattern: &str) -> Result<Vec<String>, pg2osync_core::CoreError> {
+        self.inner.list_indices(pattern).await
+    }
+    async fn list_aliases(
+        &self,
+        pattern: &str,
+    ) -> Result<Vec<(String, String)>, pg2osync_core::CoreError> {
+        self.inner.list_aliases(pattern).await
+    }
+    async fn index_gc_deletes(
+        &self,
+        index: &str,
+    ) -> Result<Option<std::time::Duration>, pg2osync_core::CoreError> {
+        self.inner.index_gc_deletes(index).await
+    }
+    async fn count_documents(&self, index: &str) -> Result<Option<u64>, pg2osync_core::CoreError> {
+        self.inner.count_documents(index).await
+    }
+    async fn index_exists(&self, name: &str) -> Result<bool, pg2osync_core::CoreError> {
+        self.inner.index_exists(name).await
+    }
+    async fn delete_index(&self, name: &str) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.delete_index(name).await
+    }
+    async fn switch_alias(&self, alias: &str, index: &str) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.switch_alias(alias, index).await
+    }
+    async fn switch_aliases(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.switch_aliases(pairs).await
+    }
+    async fn write_state(
+        &self,
+        key: &str,
+        doc: &serde_json::Value,
+    ) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.write_state(key, doc).await
+    }
+    async fn clear_state(&self, key: &str) -> Result<(), pg2osync_core::CoreError> {
+        self.inner.clear_state(key).await
+    }
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<
+        (
+            Option<pg2osync_core::checkpoint::Lease>,
+            Option<pg2osync_core::sink::LeaseToken>,
+        ),
+        pg2osync_core::CoreError,
+    > {
+        self.inner.read_lease_guarded(stream).await
+    }
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &pg2osync_core::checkpoint::Lease,
+        expected: Option<&pg2osync_core::sink::LeaseToken>,
+    ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError> {
+        self.inner.write_lease_if_unchanged(lease, expected).await
+    }
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, pg2osync_core::CoreError> {
+        self.inner.clear_lease_if_owner(stream, run).await
+    }
+    async fn has_pipeline(&self, name: &str) -> Result<bool, pg2osync_core::CoreError> {
+        self.inner.has_pipeline(name).await
+    }
+    async fn is_alias(&self, name: &str) -> Result<bool, pg2osync_core::CoreError> {
+        self.inner.is_alias(name).await
+    }
+    fn orders_by_version(&self) -> bool {
+        self.inner.orders_by_version()
+    }
+    fn supports_atomic_lease(&self) -> bool {
+        self.inner.supports_atomic_lease()
+    }
+    async fn read_state(
+        &self,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, pg2osync_core::CoreError> {
+        self.inner.read_state(key).await
+    }
+    async fn read_legacy_position_text(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<Option<String>, pg2osync_core::CoreError> {
+        self.inner.read_legacy_position_text(stream).await
+    }
+}
+
+pub(crate) async fn current_source_version(
+    cfg: &config::AppConfig,
+    source_url: &str,
+    sink: &dyn pg2osync_core::sink::Sink,
+) -> Result<(Option<pg2osync_core::Position>, Option<u64>)> {
+    if cfg.source.flavor == "mysql" {
+        let src_cfg = run::mysql_config_for(cfg, source_url, None)?;
+        let source = pg2osync_source_mysql::runner::MySqlSource::new(src_cfg);
+        let mut conn = source.admin_connection().await?;
+        let base = resnapshot::mysql_version_base(sink, &cfg.stream_id()).await?;
+        let (file, pos) = pg2osync_source_mysql::catalog::master_position(&mut conn).await?;
+        let v = pg2osync_source_mysql::catalog::version(base, &file, pos);
+        return Ok((None, Some(v)));
+    }
+    if cfg.source.mode == "wal" {
+        let pg = connect_pg(cfg, source_url)
+            .await
+            .context("cannot read source PostgreSQL for replay version")?;
+        let row = pg
+            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+            .await
+            .context("cannot read current WAL LSN for replay")?;
+        let text: String = row.get(0);
+        let lsn: Lsn = text
+            .parse()
+            .map_err(|e| anyhow::anyhow!("cannot parse pg_current_wal_lsn {text:?}: {e}"))?;
+        return Ok((Some(lsn.to_position()), Some(lsn.0)));
+    }
+    Ok((None, None))
+}
+
+/// Show what the target refused, and optionally replay each entry by running
+/// the regular key-scoped load path (`resnapshot::load_one`) under the stream
+/// lease so routing, templated indices, children, aggregates and transforms
+/// match live replication on both PostgreSQL and MySQL.
+fn resolve_reject_table<'a>(
+    cfg: &'a config::AppConfig,
+    r: &pg2osync_core::sink::Rejection,
+    table_override: Option<&str>,
+) -> Result<(&'a str, &'a config::TableSync)> {
+    let matches_index = |key: &str, tbl: &config::TableSync| {
+        tbl.index_target(key, &run::pk_columns_for(tbl))
+            .is_ok_and(|target| {
+                pg2osync_core::sink::index_matches_pattern(&target.pattern(), &r.index)
+            })
+    };
+    if let Some(wanted) = table_override {
+        if let Some(stored) = r.source_table.as_deref()
+            && stored != wanted
+        {
+            bail!(
+                "quarantined document {}/{} belongs to {stored}, not {wanted}; refusing to replay from the wrong table",
+                r.index,
+                r.doc_id
+            );
+        }
+        let Some((key, tbl)) = cfg.sync.iter().find(|(_, t)| t.table == wanted) else {
+            bail!(
+                "--table {wanted} is not configured; configured tables: {}",
+                cfg.sync
+                    .values()
+                    .map(|t| t.table.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        if !matches_index(key, tbl) {
+            bail!(
+                "--table {wanted} does not write into quarantined index {:?}",
+                r.index
+            );
+        }
+        return Ok((key.as_str(), tbl));
+    }
+    if let Some(stored) = r.source_table.as_deref() {
+        let Some((key, tbl)) = cfg.sync.iter().find(|(_, t)| t.table == stored) else {
+            bail!(
+                "quarantined document {}/{} names source table {stored}, which is no longer configured",
+                r.index,
+                r.doc_id
+            );
+        };
+        return Ok((key.as_str(), tbl));
+    }
+    let candidates: Vec<(&str, &config::TableSync)> = cfg
+        .sync
+        .iter()
+        .filter(|(key, tbl)| matches_index(key, tbl))
+        .map(|(k, t)| (k.as_str(), t))
+        .collect();
+    match candidates.as_slice() {
+        [] => bail!(
+            "no configured table matches quarantined index {:?}; refusing to replay stale payload",
+            r.index
+        ),
+        [one] => Ok(*one),
+        many => {
+            let names = many
+                .iter()
+                .map(|(_, t)| t.table.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "quarantined document {}/{} has no stored source table and {} configured tables \
+                 match index {:?} ({names}); refusing to guess — pass --table <schema.table>",
+                r.index,
+                r.doc_id,
+                many.len(),
+                r.index
+            );
+        }
+    }
+}
+
+fn select_rejects_for_replay<'a>(
+    cfg: &'a config::AppConfig,
+    stored: &'a [pg2osync_core::sink::StoredReject],
+    table_override: Option<&str>,
+    selected_ids: &[String],
+) -> Result<Vec<(&'a pg2osync_core::sink::StoredReject, &'a config::TableSync)>> {
+    let selected: Vec<&pg2osync_core::sink::StoredReject> = if selected_ids.is_empty() {
+        stored.iter().collect()
+    } else {
+        let mut missing = Vec::new();
+        let mut picked = Vec::new();
+        for id in selected_ids {
+            match stored.iter().find(|r| &r.id == id) {
+                Some(r) => picked.push(r),
+                None => missing.push(id.as_str()),
+            }
+        }
+        if !missing.is_empty() {
+            bail!(
+                "reject id(s) not found in the listed quarantine entries: {}",
+                missing.join(", ")
+            );
+        }
+        picked
+    };
+
+    let matches_index = |key: &str, tbl: &config::TableSync, index: &str| {
+        tbl.index_target(key, &run::pk_columns_for(tbl))
+            .is_ok_and(|target| {
+                pg2osync_core::sink::index_matches_pattern(&target.pattern(), index)
+            })
+    };
+
+    let mut ambiguous_legacy = Vec::new();
+    for reject in &selected {
+        let r = &reject.rejection;
+        if r.source_table.is_none() {
+            let count = cfg
+                .sync
+                .iter()
+                .filter(|(key, tbl)| matches_index(key, tbl, &r.index))
+                .count();
+            if count > 1 && selected_ids.is_empty() {
+                ambiguous_legacy.push(format!("{} ({}/{})", reject.id, r.index, r.doc_id));
+            }
+        }
+    }
+    if !ambiguous_legacy.is_empty() {
+        bail!(
+            "legacy reject(s) in shared index(es) have no stored source table: {}; \
+             refusing to apply --table to all of them — pass --table <schema.table> \
+             together with one or more --id <reject_id> flags",
+            ambiguous_legacy.join(", ")
+        );
+    }
+
+    let mut plan = Vec::with_capacity(selected.len());
+    for reject in selected {
+        let (_key, tbl) = resolve_reject_table(cfg, &reject.rejection, table_override)?;
+        plan.push((reject, tbl));
+    }
+    Ok(plan)
+}
+
+async fn rejects_cmd(
+    cfg: config::AppConfig,
+    replay: bool,
+    table_override: Option<&str>,
+    selected_ids: &[String],
+    limit: usize,
+) -> Result<()> {
     let secrets = cfg.resolve_secrets()?;
-    let sink = run::build_sink(&cfg, secrets.target_password)?;
+    let sink = run::build_sink(&cfg, secrets.target_password.clone())?;
     let (stored, total) = sink.list_rejects(limit).await?;
     if total == 0 {
         println!("no quarantined documents");
@@ -1404,59 +2046,121 @@ async fn rejects_cmd(cfg: config::AppConfig, replay: bool, limit: usize) -> Resu
             format!(", showing {}", stored.len())
         }
     );
-    if replay {
-        // the sink learns the section's templates here, as a run does: a
-        // replay can be the first write to a per-row index, which must then
-        // appear with its mapping and alias rather than as whatever the
-        // target infers from one document
-        sink.ensure_ready(&run::index_specs(&cfg)?).await?;
-    }
-    let mut replayed = 0usize;
-    let mut still_refused = 0usize;
-    for reject in &stored {
-        let r = &reject.rejection;
-        println!(
-            "  {}/{} at {}: {}",
-            r.index,
-            r.doc_id,
-            reject_position(
-                &cfg.source.flavor,
-                checkpoint.as_deref(),
-                r.position.as_ref(),
-                op_version(&r.op)
-            ),
-            r.reason
-        );
-        if !replay {
-            continue;
+    if !replay {
+        for reject in &stored {
+            let r = &reject.rejection;
+            println!(
+                "  [id={}] {}/{} at {}: {}",
+                reject.id,
+                r.index,
+                r.doc_id,
+                reject_position(
+                    &cfg.source.flavor,
+                    checkpoint.as_deref(),
+                    r.position.as_ref(),
+                    op_version(&r.op)
+                ),
+                r.reason
+            );
         }
-        let ack = sink
-            .write(vec![pg2osync_core::sink::LsnOp {
-                position: r.position.clone(),
-                op: r.op.clone(),
-            }])
-            .await?;
-        if ack.rejected.is_empty() {
-            // cleared only once the target has taken it: the record is the only
-            // copy of this document, so removing it first could lose it
-            sink.clear_reject(&reject.id).await?;
-            replayed += 1;
-            // "no longer refused" rather than "written": a document the source
-            // has changed since is declined by the version rule instead, and
-            // either way the record has done its job
-            println!("    ✓ no longer refused, cleared from the store");
-        } else {
-            still_refused += 1;
-            println!("    ✗ still refused: {}", ack.rejected[0].reason);
-        }
+        return Ok(());
     }
-    if replay {
-        println!("\nreplayed {replayed}, still refused {still_refused}");
-        if still_refused > 0 {
-            bail!("{still_refused} document(s) are still refused");
-        }
-    }
-    Ok(())
+    let plan = select_rejects_for_replay(&cfg, &stored, table_override, selected_ids)?;
+    let lease_sink = run::build_sink(&cfg, secrets.target_password)?;
+    let source_url = secrets.source_url;
+    let admin_url = secrets.admin_url;
+    let table_filters = run::table_filters(&cfg)?;
+    let stream_id = cfg.stream_id();
+    let owned_plan: Vec<(pg2osync_core::sink::StoredReject, config::TableSync)> = plan
+        .into_iter()
+        .map(|(r, t)| (r.clone(), t.clone()))
+        .collect();
+    lease::with_lease(
+        sink,
+        lease_sink,
+        stream_id,
+        lease::interval(),
+        |sink| async move {
+            sink.ensure_ready(&run::index_specs(&cfg)?).await?;
+            let mut replayed = 0usize;
+            let mut still_refused = 0usize;
+            for (reject, table_cfg) in &owned_plan {
+                let r = &reject.rejection;
+                println!(
+                    "  [id={}] {}/{} at {}: {}",
+                    reject.id,
+                    r.index,
+                    r.doc_id,
+                    reject_position(
+                        &cfg.source.flavor,
+                        checkpoint.as_deref(),
+                        r.position.as_ref(),
+                        op_version(&r.op)
+                    ),
+                    r.reason
+                );
+                let pk_cols = run::pk_columns_for(table_cfg);
+                let pk_pairs = pk_values_for_reject(table_cfg, &pk_cols, r)?;
+                let filter = pk_filter_sql(&cfg.source.flavor, &pk_pairs)?;
+                let (fallback_pos, fallback_version) =
+                    current_source_version(&cfg, &source_url, sink.as_ref()).await?;
+                let scope =
+                    pg2osync_core::load::LoadScope::resnapshot(&table_cfg.table, Some(filter))
+                        .with_table_filters(table_filters.clone());
+                let mut replay_cfg = cfg.clone();
+                replay_cfg.engine.on_permanent_rejection =
+                    pg2osync_engine::RejectionPolicy::Quarantine;
+                replay_cfg.engine.max_rejects = u64::MAX;
+                let recorder = std::sync::Arc::new(ReplayRecorderSink::new(sink.clone()));
+                resnapshot::load_one(
+                    &replay_cfg,
+                    &source_url,
+                    &admin_url,
+                    recorder.clone(),
+                    &scope,
+                )
+                .await
+                .with_context(|| {
+                    format!("failed replaying {}/{} from source", r.index, r.doc_id)
+                })?;
+                let written = recorder.written.lock().expect("not poisoned").clone();
+                let rejected = recorder.rejected.lock().expect("not poisoned").clone();
+                let outcome = reconcile_replayed_reject(r, &written, &rejected, fallback_version);
+                if let Some(reason) = outcome.refused_reason {
+                    still_refused += 1;
+                    println!("    ✗ still refused: {reason}");
+                    continue;
+                }
+                if let Some(old_delete) = outcome.old_delete {
+                    let ack = sink
+                        .write(vec![pg2osync_core::sink::LsnOp {
+                            position: fallback_pos,
+                            op: old_delete,
+                        }])
+                        .await?;
+                    if !ack.rejected.is_empty() {
+                        still_refused += 1;
+                        println!(
+                            "    ✗ still refused removing old location: {}",
+                            ack.rejected[0].reason
+                        );
+                        continue;
+                    }
+                }
+                // Cleared only after the target accepted the current state (and
+                // deleted any stale old routing/index location).
+                sink.clear_reject(&reject.id).await?;
+                replayed += 1;
+                println!("    ✓ replayed current source state, cleared from the store");
+            }
+            println!("\nreplayed {replayed}, still refused {still_refused}");
+            if still_refused > 0 {
+                bail!("{still_refused} document(s) are still refused");
+            }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Validate every source, and report all of them: an operator fixing a
@@ -1568,7 +2272,10 @@ async fn validate_source(cfg: config::AppConfig) -> Result<()> {
         println!("! {note}");
     }
     if cfg.engine.on_permanent_rejection == pg2osync_engine::RejectionPolicy::Quarantine {
-        let (_, held) = sink.list_rejects(0).await.unwrap_or_default();
+        let (_, held) = sink
+            .list_rejects(0)
+            .await
+            .context("cannot read the quarantine store")?;
         println!(
             "✓ quarantine on permanent rejection, {held} of {} used",
             cfg.engine.max_rejects
@@ -3442,6 +4149,266 @@ mod tests {
         assert_ne!(
             parsed.source.server_id, 0,
             "a replica id of zero is not usable against a real server"
+        );
+    }
+
+    #[test]
+    fn replay_reconciles_moved_routing_moved_index_missing_row_and_mysql_filter() {
+        use pg2osync_core::sink::{DocumentOp, Rejection};
+        let reject = Rejection {
+            index: "orders-a".into(),
+            doc_id: "42".into(),
+            reason: "old failure".into(),
+            position: None,
+            source_table: None,
+            op: DocumentOp::Upsert {
+                index: "orders-a".into(),
+                id: "42".into(),
+                routing: Some("acme".into()),
+                doc: serde_json::json!({"id": 42, "tenant": "acme"}),
+                version: Some(5),
+                pipeline: None,
+                alias: None,
+            },
+        };
+
+        // Same index, routing moved acme -> globex: delete old routing at V-1
+        // so same-shard routing moves leave the new upsert at V untouched.
+        let moved_routing = reconcile_replayed_reject(
+            &reject,
+            &[(
+                "orders-a".into(),
+                "42".into(),
+                Some("globex".into()),
+                Some(100),
+            )],
+            &[],
+            Some(100),
+        );
+        assert!(moved_routing.refused_reason.is_none());
+        assert_eq!(
+            moved_routing.old_delete,
+            Some(DocumentOp::Delete {
+                index: "orders-a".into(),
+                id: "42".into(),
+                routing: Some("acme".into()),
+                version: Some(99),
+                alias: None,
+            })
+        );
+
+        // Moved to another index: delete old index at V.
+        let moved_index = reconcile_replayed_reject(
+            &reject,
+            &[(
+                "orders-b".into(),
+                "42".into(),
+                Some("globex".into()),
+                Some(100),
+            )],
+            &[],
+            Some(100),
+        );
+        assert_eq!(
+            moved_index.old_delete,
+            Some(DocumentOp::Delete {
+                index: "orders-a".into(),
+                id: "42".into(),
+                routing: Some("acme".into()),
+                version: Some(100),
+                alias: None,
+            })
+        );
+
+        // Row gone from source: delete old location at fallback version.
+        let gone = reconcile_replayed_reject(&reject, &[], &[], Some(120));
+        assert_eq!(
+            gone.old_delete,
+            Some(DocumentOp::Delete {
+                index: "orders-a".into(),
+                id: "42".into(),
+                routing: Some("acme".into()),
+                version: Some(120),
+                alias: None,
+            })
+        );
+
+        // Still refused: never emit old delete, keep reject.
+        let refused = reconcile_replayed_reject(
+            &reject,
+            &[],
+            &[(
+                "orders-a".into(),
+                "42".into(),
+                "mapper_parsing_exception".into(),
+            )],
+            Some(120),
+        );
+        assert!(refused.old_delete.is_none());
+        assert_eq!(
+            refused.refused_reason.as_deref(),
+            Some("mapper_parsing_exception")
+        );
+
+        // MySQL & PostgreSQL key predicates escape identifiers and literals.
+        assert_eq!(
+            pk_filter_sql(
+                "mysql",
+                &[
+                    ("tenant".into(), serde_json::json!("a'b\\c")),
+                    ("id".into(), serde_json::json!(42)),
+                ]
+            )
+            .unwrap(),
+            "`tenant` = 'a''b\\\\c' AND `id` = 42"
+        );
+        assert_eq!(
+            pk_filter_sql("postgres", &[("id".into(), serde_json::json!("o'neil"))]).unwrap(),
+            "p.\"id\" = 'o''neil'"
+        );
+    }
+
+    #[test]
+    fn resolve_reject_table_refuses_ambiguous_legacy_shared_index_reject() {
+        use pg2osync_core::sink::{DocumentOp, Rejection};
+        let cfg: config::AppConfig = toml::from_str(
+            r#"
+[source]
+url = "postgres://u@h/db"
+[target]
+url = "http://localhost:9200"
+[sync.orders]
+table = "public.orders"
+index = "shop"
+[sync.lines]
+table = "public.order_lines"
+index = "shop"
+"#,
+        )
+        .unwrap();
+        let make = |source_table: Option<&str>| Rejection {
+            index: "shop".into(),
+            doc_id: "7".into(),
+            reason: "boom".into(),
+            position: None,
+            source_table: source_table.map(str::to_string),
+            op: DocumentOp::Upsert {
+                index: "shop".into(),
+                id: "7".into(),
+                routing: None,
+                doc: serde_json::json!({}),
+                version: Some(10),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        // Stored source_table picks unambiguously.
+        let (_, tbl) = resolve_reject_table(&cfg, &make(Some("public.order_lines")), None)
+            .expect("stored source_table resolves");
+        assert_eq!(tbl.table, "public.order_lines");
+        // Legacy reject without source_table refuses on shared index instead of guessing.
+        let err = resolve_reject_table(&cfg, &make(None), None)
+            .expect_err("ambiguous shared-index reject must refuse")
+            .to_string();
+        assert!(
+            err.contains("public.orders") && err.contains("public.order_lines"),
+            "{err}"
+        );
+        assert!(err.contains("--table"), "{err}");
+        // Explicit --table resolves a legacy reject.
+        let (_, tbl) = resolve_reject_table(&cfg, &make(None), Some("public.orders"))
+            .expect("--table resolves legacy reject");
+        assert_eq!(tbl.table, "public.orders");
+        // Mismatched --table against stored source_table is refused.
+        assert!(
+            resolve_reject_table(
+                &cfg,
+                &make(Some("public.order_lines")),
+                Some("public.orders")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_shared_index_replay_requires_id_with_table() {
+        use pg2osync_core::sink::{DocumentOp, Rejection, StoredReject};
+        let cfg: config::AppConfig = toml::from_str(
+            r#"
+[source]
+url = "postgres://u@h/db"
+[target]
+url = "http://localhost:9200"
+[sync.orders]
+table = "public.orders"
+index = "shop"
+[sync.lines]
+table = "public.order_lines"
+index = "shop"
+"#,
+        )
+        .unwrap();
+        let stored = vec![
+            StoredReject {
+                id: "r-orders".into(),
+                at_epoch: 1,
+                rejection: Rejection {
+                    index: "shop".into(),
+                    doc_id: "1".into(),
+                    reason: "boom".into(),
+                    position: None,
+                    source_table: None,
+                    op: DocumentOp::Upsert {
+                        index: "shop".into(),
+                        id: "1".into(),
+                        routing: None,
+                        doc: serde_json::json!({}),
+                        version: Some(10),
+                        pipeline: None,
+                        alias: None,
+                    },
+                },
+            },
+            StoredReject {
+                id: "r-lines".into(),
+                at_epoch: 2,
+                rejection: Rejection {
+                    index: "shop".into(),
+                    doc_id: "2".into(),
+                    reason: "boom".into(),
+                    position: None,
+                    source_table: None,
+                    op: DocumentOp::Upsert {
+                        index: "shop".into(),
+                        id: "2".into(),
+                        routing: None,
+                        doc: serde_json::json!({}),
+                        version: Some(11),
+                        pipeline: None,
+                        alias: None,
+                    },
+                },
+            },
+        ];
+        // --table alone must refuse and list both legacy reject ids.
+        let err = select_rejects_for_replay(&cfg, &stored, Some("public.orders"), &[])
+            .expect_err("--table alone must not apply to all legacy rejects in a shared index")
+            .to_string();
+        assert!(err.contains("r-orders") && err.contains("r-lines"), "{err}");
+        assert!(err.contains("--id"), "{err}");
+
+        // Naming --id with --table replays only that reject and leaves the other untouched.
+        let selected =
+            select_rejects_for_replay(&cfg, &stored, Some("public.orders"), &["r-orders".into()])
+                .expect("--table with --id selects the named reject");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0.id, "r-orders");
+        assert_eq!(selected[0].1.table, "public.orders");
+
+        // Unknown --id is refused.
+        assert!(
+            select_rejects_for_replay(&cfg, &stored, Some("public.orders"), &["nope".into()])
+                .is_err()
         );
     }
 }

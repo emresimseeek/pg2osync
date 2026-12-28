@@ -478,14 +478,47 @@ rollback — one alias flip away.
   refuses on evidence, not a flag: an active replication slot on PostgreSQL,
   and on either source the pipeline's lease or its checkpoint moving. `run`
   refreshes a lease beside the checkpoint every five seconds, idle or not, so
-  the command reads it, waits twelve seconds, and reads it again — before the
+  the command reads it, waits eighteen seconds, and reads it again — before the
   load and once more right before the alias moves, where a lease that differs
   from the one the first check saw is refused too. The refusal names the stream
   and the instance (`PG2OSYNC_INSTANCE_ID`, or the host, and the process id).
-  A clean stop clears the lease; a pipeline that was killed leaves one that
-  never moves again, which costs the wait and blocks nothing. No clock is
-  compared, so hosts that disagree about the time do not matter. There is no
-  `--force`.
+  A clean stop writes a `released` lease marker with compare-and-swap instead
+  of deleting the document, so a clean restart acquires immediately while a
+  missing lease document on an existing stream (one that already has a
+  checkpoint or stream state) waits the full fence window (`18s` at the `5s`
+  default) before creating a new lease. A truly new stream with no lease and
+  no checkpoint starts at once. A new instance acquires, renews, and releases
+  the lease with compare-and-swap
+  (`op_type=create` / `if_seq_no` / `if_primary_term` on OpenSearch, Quorix, and
+  Elasticsearch; `INSERT ... ON CONFLICT DO NOTHING` and `UPDATE/DELETE ...
+  WHERE` on PostgreSQL): if another run holds the lease, it stays not-ready
+  (`503 lease_waiting`, `pg2osync_lease_waiting = 1`) and writes nothing until
+  the other run's counter has not moved for `18s` (at the `5s` default),
+  measured on the new instance's own monotonic clock so clock skew does not
+  matter. Qdrant (pinned at v1.15.1, which predates `update_filter` in v1.16
+  and `update_mode` in v1.17) and Meilisearch (local file lease) have no
+  atomic conditional update: **run exactly one instance** against those
+  targets; the lease check only reduces the risk of overlap. A running writer
+  tries each renewal with a 2s timeout and 1s retry delay and fences writes if
+  its lease cannot be renewed within three intervals (15s by default),
+  including immediately on wake-up after a process pause. In-flight requests
+  keep their own upper timeout and continue while the lease keeps renewing,
+  and are cancelled as soon as the lease is fenced or taken over. While fenced,
+  `pg2osync_lease_state` reports `2` and `/healthz/<name>` returns `503`
+  (`lease_fenced`); once the target answers again, the writer conditionally
+  reclaims the lease, discards in-flight work, and resumes from the durable
+  checkpoint without restarting. If another pipeline took over the lease, it
+  stops with a non-zero exit and no reconnect loop. Permanent auth/config
+  errors (401/403) during initial acquisition, renewal, or reclaim fail
+  immediately with the reason logged and reflected in readiness instead of
+  retrying forever. There is no `--force`. Remaining limit: an HTTP write
+  already in flight before a pause or network partition can still land after
+  the lease window passes, because targets do not enforce server-side fencing
+  tokens; on OpenSearch, Quorix, Elasticsearch, and PostgreSQL external
+  versions still reject older writes, whereas Qdrant and Meilisearch overwrite
+  unconditionally. On targets without
+  external document versions (Meilisearch, Qdrant), `resnapshot` also refuses
+  to run while the pipeline's lease is moving.
 - **`switch-alias` makes the same lease check** before it moves anything, for
   the stream its config names, because a pipeline of that stream still running
   from the config before a rebuild keeps writing the index the alias leaves.
@@ -1781,9 +1814,12 @@ ten million.
   document, and the old value comes from the before-image — the same rule a
   non-key `id` follows; `run` refuses to start otherwise. MySQL already
   guarantees the before-image with `binlog_row_image = FULL`.
-- **A changed value moves the document**: written under the new routing
-  first, deleted under the old second, exactly as a changed `id` or a changed
-  index template moves it.
+- **A changed value moves the document**: deleted under the old routing
+  first and written under the new routing second in the same bulk request,
+  checkpointed only after both — so two routings that hash to the same shard
+  (always with one primary shard) cannot delete the new document via
+  `external_gte`. Changed `id`s and changed index templates target distinct
+  documents and keep write-first, delete-second.
 - **Fanned-out elements inherit the row's routing**, and a row that changes
   its routing takes them all with it.
 - **A routing column that is both projected away and TOASTable halts on an

@@ -50,7 +50,7 @@ say() { printf "\n\033[1m== %s ==\033[0m\n" "$1"; }
 osq() { curl -s "http://localhost:9200/$1"; }
 
 drop_slot() { pg "SELECT pg_drop_replication_slot('$SLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$SLOT');" > /dev/null 2>&1 || true; }
-stop_runner() { docker rm -f "$RUNNER" > /dev/null 2>&1 || true; }
+stop_runner() { docker rm -fv "$RUNNER" > /dev/null 2>&1 || true; }
 
 cleanup() {
   stop_runner

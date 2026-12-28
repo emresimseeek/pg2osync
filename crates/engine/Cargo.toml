@@ -22,4 +22,5 @@ zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]
 async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry", "std"] }

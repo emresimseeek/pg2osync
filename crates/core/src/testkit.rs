@@ -460,6 +460,7 @@ impl SinkTestHarness {
             interval_ms: 5_000,
             holder: "kit".into(),
             refreshed_at_epoch: 1_700_000_000,
+            released: false,
         };
         sink.write_lease(&first).await?;
         match sink.read_lease(&mine).await? {

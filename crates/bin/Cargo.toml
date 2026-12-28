@@ -40,6 +40,7 @@ opentelemetry-otlp = { version = "=0.33.1", default-features = false, features =
 futures = "=0.3.34"
 bytes = "=1.12.2"
 url = "=2.5.9"
+async-trait.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

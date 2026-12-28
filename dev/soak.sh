@@ -189,7 +189,7 @@ cleanup() {
   docker exec "$PG" psql -U postgres -d sourcedb -qtAc \
     "SELECT pg_drop_replication_slot('$SLOT') WHERE EXISTS
        (SELECT 1 FROM pg_replication_slots WHERE slot_name='$SLOT');" > /dev/null 2>&1 || true
-  docker rm -f "$PG" "$OS_CONTAINER" > /dev/null 2>&1 || true
+  docker rm -fv "$PG" "$OS_CONTAINER" > /dev/null 2>&1 || true
   rm -f "$CONFIG" "$SNAP"
 }
 trap cleanup EXIT

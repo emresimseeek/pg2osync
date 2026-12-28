@@ -705,6 +705,19 @@ WantedBy=multi-user.target
 
 ## Upgrades and rollbacks
 
+### Upgrading from or rolling back to 2.0.1
+
+Stop the old process first (scale to `0` replicas before starting the other
+version). No `2.0.1` instance may run alongside a newer instance: release
+`2.0.1` writes its lease document unconditionally without compare-and-swap, so
+running it alongside a newer version lets it overwrite the lease while the newer
+instance waits. The Helm chart already uses `strategy: Recreate` with
+`replicas: 1`, which handles this automatically.
+After upgrading from `2.0.1`, the first start sees an absent lease beside an
+existing checkpoint and waits one full fence window (`18s` at the `5s` default)
+before taking ownership; subsequent clean stops write a `released` marker so
+normal restarts acquire immediately.
+
 A newer version resumes from checkpoints in the current layout (schema v3). A
 checkpoint 1.x wrote is in an earlier layout and is not resumed from, so the
 first start after an upgrade from 1.x runs a full initial load. On MySQL that

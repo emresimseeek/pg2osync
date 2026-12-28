@@ -728,6 +728,15 @@ else
   bad "rejects did not list the refused document"
   $BIN rejects -c "$QCONFIG" 2>&1 | tail -3 | sed 's/^/    /'
 fi
+# replay beside a running pipeline must refuse with non-zero exit code
+refusal_code=0
+refusal=$($BIN rejects -c "$QCONFIG" --replay 2>&1) || refusal_code=$?
+echo "$refusal" >> "$LOG"
+if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep -q "was refreshed while this was checking"; then
+  ok "rejects --replay refuses a live pipeline by its lease (exit $refusal_code)"
+else
+  bad "rejects --replay did not refuse live pipeline (exit $refusal_code): $refusal"
+fi
 stop_sync
 
 # fix the mapping, then replay what was held back
@@ -2378,12 +2387,17 @@ esac
 # pipeline idle for the whole check is still running
 check "status shows the running pipeline's lease" \
   "$($BIN status -c "$XCONFIG" 2>&1 | grep -c '^lease: held by ')" "1"
-refusal=$($BIN switch-alias -c "$XCONFIG" --alias "$XALIAS" 2>&1 || true)
+refusal_code=0
+refusal=$($BIN switch-alias -c "$XCONFIG" --alias "$XALIAS" 2>&1) || refusal_code=$?
 echo "$refusal" >> "$LOG"
 case "$refusal" in
   *"lease of the PostgreSQL stream on slot $XSLOT was refreshed while this was checking"*"Stop the pipeline"*)
-    ok "switch-alias refuses an idle running pipeline by its lease" ;;
-  *) bad "switch-alias moved an alias away from a running pipeline, or said something else: $refusal" ;;
+    if [ "$refusal_code" -ne 0 ]; then
+      ok "switch-alias refuses an idle running pipeline by its lease (exit $refusal_code)"
+    else
+      bad "switch-alias printed refusal but exited 0: $refusal"
+    fi ;;
+  *) bad "switch-alias moved an alias away from a running pipeline, or said something else (exit $refusal_code): $refusal" ;;
 esac
 check "and moved nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$OS/_alias/$XALIAS")" "404"
 stop_sync

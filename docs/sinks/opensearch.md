@@ -132,3 +132,7 @@ name on its bulk action, so the target runs the pipeline on the way in.
 `validate` refuses a pipeline the target does not have. See
 [Ingest pipelines](../configuration.md#ingest-pipelines) for the mapping the
 pipeline fills and what follows from the pipeline being per section.
+
+## Security notes
+
+- `tls_verify = false` is for local development only; never in production.

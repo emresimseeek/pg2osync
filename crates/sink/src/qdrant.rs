@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::sink::{
-    DocumentOp, Health, IndexSpec, LsnOp, Rejection, Sink, SinkAck, StoredReject,
+    DocumentOp, Health, IndexSpec, LeaseToken, LsnOp, Rejection, Sink, SinkAck, StoredReject,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -68,6 +68,8 @@ pub struct QdrantSink {
     /// that three round trips to be told "yes, still there" is a cost worth
     /// paying once.
     own_collections: std::sync::atomic::AtomicBool,
+    auth_observer: std::sync::Mutex<Option<crate::AuthObserver>>,
+    write_guard: std::sync::Mutex<Option<pg2osync_core::sink::WriteGuard>>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +277,8 @@ impl QdrantSink {
             retry: cfg.retry,
             shapes: std::sync::Mutex::new(HashMap::new()),
             own_collections: std::sync::atomic::AtomicBool::new(false),
+            auth_observer: std::sync::Mutex::new(None),
+            write_guard: std::sync::Mutex::new(None),
         })
     }
 
@@ -284,23 +288,81 @@ impl QdrantSink {
         path: &str,
         body: Option<Value>,
     ) -> Result<(u16, Value), CoreError> {
-        let mut req = self
-            .http
-            .request(method, format!("{}{}", self.base_url, path));
-        if let Some(b) = body {
-            req = req.json(&b);
+        let is_read_post = method == reqwest::Method::POST
+            && (path.ends_with("/points")
+                || path.ends_with("/points/scroll")
+                || path.ends_with("/points/count"));
+        let guarded = matches!(
+            method,
+            reqwest::Method::PUT | reqwest::Method::POST | reqwest::Method::DELETE
+        ) && !is_read_post;
+        self.send_inner(method, path, body, guarded).await
+    }
+
+    async fn send_inner(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        guarded: bool,
+    ) -> Result<(u16, Value), CoreError> {
+        let fut = async {
+            let mut req = self
+                .http
+                .request(method, format!("{}{}", self.base_url, path));
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let resp = req.send().await.map_err(|e| {
+                // a connection that never answered is the blip the engine retries
+                CoreError::SinkTransient(format!("request to the target failed: {e}"))
+            })?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.map_err(|e| {
+                CoreError::SinkTransient(format!("reading the target's answer: {e}"))
+            })?;
+            let body = if (200..300).contains(&status) {
+                if path == "/healthz" {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&text)
+                        .map_err(|e| CoreError::Sink(format!("invalid JSON response: {e}")))?
+                }
+            } else {
+                serde_json::from_str(&text).unwrap_or_else(|_| {
+                    if text.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(text)
+                    }
+                })
+            };
+            Ok((status, body))
+        };
+        if guarded {
+            crate::run_guarded(&self.write_guard, fut).await
+        } else {
+            fut.await
         }
-        let resp = req.send().await.map_err(|e| {
-            // a connection that never answered is the blip the engine retries
-            CoreError::SinkTransient(format!("request to the target failed: {e}"))
-        })?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::SinkTransient(format!("reading the target's answer: {e}")))?;
-        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok((status, body))
+    }
+
+    fn check_ok(body: &Value, what: &str) -> Result<(), CoreError> {
+        if body.get("status").and_then(Value::as_str) != Some("ok") {
+            return Err(CoreError::Sink(format!(
+                "{what}: expected status=\"ok\", got {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_completed(body: &Value, what: &str) -> Result<(), CoreError> {
+        Self::check_ok(body, what)?;
+        if body["result"]["status"].as_str() != Some("completed") {
+            return Err(CoreError::Sink(format!(
+                "{what}: expected result.status=\"completed\" with wait=true, got {body}"
+            )));
+        }
+        Ok(())
     }
 
     /// A request that has to have worked, as the taxonomy the engine retries
@@ -314,6 +376,11 @@ impl QdrantSink {
     ) -> Result<Value, CoreError> {
         let (status, body) = self.send(method, path, body).await?;
         if (200..300).contains(&status) {
+            if path.contains("wait=true") {
+                Self::check_completed(&body, what)?;
+            } else {
+                Self::check_ok(&body, what)?;
+            }
             return Ok(body);
         }
         Err(status_error(status, what, &body))
@@ -341,9 +408,10 @@ impl QdrantSink {
                     Some(json!({"vectors": {}})),
                 )
                 .await?;
-            // two pipelines starting at once can create it between the check
-            // above and here, and that is the state this asked for
-            if !(200..300).contains(&status) && !self.collection_exists(name).await? {
+            // two pipelines starting at once can race with 409 Conflict
+            if !(200..300).contains(&status)
+                && !(status == 409 && self.collection_exists(name).await?)
+            {
                 return Err(status_error(status, &format!("create {name}"), &body));
             }
         }
@@ -431,32 +499,55 @@ impl QdrantSink {
         points: &[(usize, Value)],
     ) -> Result<Vec<(usize, String)>, CoreError> {
         let path = format!("/collections/{index}/points?wait=true");
-        let body: Vec<Value> = points.iter().map(|(_, point)| point.clone()).collect();
-        let (status, answer) = self
-            .send(reqwest::Method::PUT, &path, Some(json!({"points": body})))
-            .await?;
-        if (200..300).contains(&status) {
-            return Ok(Vec::new());
-        }
-        if !is_refusal(status) {
-            return Err(status_error(status, &format!("write to {index}"), &answer));
-        }
         let mut refused = Vec::new();
-        for (nth, point) in points {
+        let mut pending: Vec<&[(usize, Value)]> = vec![points];
+        while let Some(slice) = pending.pop() {
+            let body: Vec<Value> = slice.iter().map(|(_, point)| point.clone()).collect();
             let (status, answer) = self
-                .send(
-                    reqwest::Method::PUT,
-                    &path,
-                    Some(json!({"points": [point]})),
-                )
+                .send(reqwest::Method::PUT, &path, Some(json!({"points": body})))
                 .await?;
             if (200..300).contains(&status) {
+                Self::check_completed(&answer, &format!("write to {index}"))?;
+                continue;
+            }
+            if status == 413 {
+                if slice.len() > 1 {
+                    let mid = slice.len() / 2;
+                    pending.push(&slice[mid..]);
+                    pending.push(&slice[..mid]);
+                } else {
+                    refused.push((
+                        slice[0].0,
+                        "http 413: payload too large (single document exceeds target limit)"
+                            .to_string(),
+                    ));
+                }
                 continue;
             }
             if !is_refusal(status) {
                 return Err(status_error(status, &format!("write to {index}"), &answer));
             }
-            refused.push((*nth, refusal(&answer)));
+            if slice.len() == 1 {
+                refused.push((slice[0].0, refusal(&answer)));
+                continue;
+            }
+            for (nth, point) in slice {
+                let (status, answer) = self
+                    .send(
+                        reqwest::Method::PUT,
+                        &path,
+                        Some(json!({"points": [point]})),
+                    )
+                    .await?;
+                if (200..300).contains(&status) {
+                    Self::check_completed(&answer, &format!("write to {index}"))?;
+                    continue;
+                }
+                if !is_refusal(status) {
+                    return Err(status_error(status, &format!("write to {index}"), &answer));
+                }
+                refused.push((*nth, refusal(&answer)));
+            }
         }
         Ok(refused)
     }
@@ -495,63 +586,99 @@ impl QdrantSink {
             // nothing has ever been written to this target, which is not the
             // same as an error
             404 => Ok(None),
-            200 => Ok(body["result"]
-                .as_array()
-                .and_then(|found| found.first())
-                .map(|point| point["payload"]["doc"].clone())
-                .filter(|doc| !doc.is_null())),
+            200..=299 => {
+                let Some(found) = body.get("result").and_then(Value::as_array) else {
+                    return Err(CoreError::Sink(format!(
+                        "read state {key}: missing result array: {body}"
+                    )));
+                };
+                Ok(found
+                    .first()
+                    .map(|point| point["payload"]["doc"].clone())
+                    .filter(|doc| !doc.is_null()))
+            }
             other => Err(status_error(other, &format!("read state {key}"), &body)),
         }
     }
 
     async fn put_state_doc(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        self.put_state_doc_inner(key, doc, true).await
+    }
+
+    async fn put_lease_doc(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        self.put_state_doc_inner(key, doc, false).await
+    }
+
+    async fn put_state_doc_inner(
+        &self,
+        key: &str,
+        doc: &Value,
+        guarded: bool,
+    ) -> Result<(), CoreError> {
         self.ensure_own_collections().await?;
-        self.call(
-            reqwest::Method::PUT,
-            &format!("/collections/{STATE_COLLECTION}/points?wait=true"),
-            Some(json!({"points": [{
-                "id": point_id(key),
-                "payload": {"key": key, "doc": doc},
-                "vector": {},
-            }]})),
-            &format!("write state {key}"),
-        )
-        .await
-        .map(|_| ())
+        let (status, body) = self
+            .send_inner(
+                reqwest::Method::PUT,
+                &format!("/collections/{STATE_COLLECTION}/points?wait=true"),
+                Some(json!({"points": [{
+                    "id": point_id(key),
+                    "payload": {"key": key, "doc": doc},
+                    "vector": {},
+                }]})),
+                guarded,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            return Self::check_completed(&body, &format!("write state {key}"));
+        }
+        Err(status_error(status, &format!("write state {key}"), &body))
     }
 
     async fn drop_point(&self, collection: &str, key: &str) -> Result<(), CoreError> {
+        self.drop_point_inner(collection, key, true).await
+    }
+
+    async fn drop_lease_point(&self, collection: &str, key: &str) -> Result<(), CoreError> {
+        self.drop_point_inner(collection, key, false).await
+    }
+
+    async fn drop_point_inner(
+        &self,
+        collection: &str,
+        key: &str,
+        guarded: bool,
+    ) -> Result<(), CoreError> {
         let (status, body) = self
-            .send(
+            .send_inner(
                 reqwest::Method::POST,
                 &format!("/collections/{collection}/points/delete?wait=true"),
                 Some(json!({"points": [point_id(key)]})),
+                guarded,
             )
             .await?;
         match status {
             // a collection nothing was ever written to holds nothing to remove
             404 => Ok(()),
-            s if (200..300).contains(&s) => Ok(()),
+            s if (200..300).contains(&s) => Self::check_completed(&body, &format!("clear {key}")),
             other => Err(status_error(other, &format!("clear {key}"), &body)),
         }
     }
 }
 
-/// Whether the target refused the request rather than failed at it.
-///
-/// 429 is the one 4xx that is not a refusal: it is the server saying "later",
-/// and a document is not wrong for having arrived while it was busy.
+/// Only payload validation errors are per-document refusals. Auth failures
+/// (401/403), missing collections (404), size limits (413), timeouts (408) and
+/// throttling (429) describe the request or credentials, not the document.
 fn is_refusal(status: u16) -> bool {
-    (400..500).contains(&status) && status != 429
+    matches!(status, 400 | 422)
 }
 
 /// An unsuccessful response as the taxonomy the engine retries on.
 fn status_error(status: u16, what: &str, body: &Value) -> CoreError {
     let reason = format!("{what}: {status} {}", refusal(body));
-    if is_refusal(status) {
-        CoreError::Sink(reason)
-    } else {
-        CoreError::SinkTransient(reason)
+    match status {
+        401 | 403 => CoreError::SinkAuth(reason),
+        408 | 429 | 500..=599 => CoreError::SinkTransient(reason),
+        _ => CoreError::Sink(reason),
     }
 }
 
@@ -573,7 +700,27 @@ impl Sink for QdrantSink {
         false
     }
 
+    fn supports_atomic_lease(&self) -> bool {
+        false
+    }
+
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+        pg2osync_core::sink::read_lease_guarded_snapshot(self, stream).await
+    }
+
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError> {
+        pg2osync_core::sink::clear_lease_if_owner_snapshot(self, stream, run).await
+    }
+
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
+        crate::check_write_guard(&self.write_guard)?;
         self.ensure_own_collections().await?;
         for spec in tables {
             // refused by config before it gets here; kept so a new caller
@@ -605,7 +752,9 @@ impl Sink for QdrantSink {
                         Some(body),
                     )
                     .await?;
-                if !(200..300).contains(&status) && !self.collection_exists(&spec.name).await? {
+                if !(200..300).contains(&status)
+                    && !(status == 409 && self.collection_exists(&spec.name).await?)
+                {
                     return Err(status_error(
                         status,
                         &format!("create collection {}", spec.name),
@@ -655,10 +804,13 @@ impl Sink for QdrantSink {
                 &format!("read documents of {index}"),
             )
             .await?;
-        let found: HashMap<String, Value> = body["result"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let Some(items) = body.get("result").and_then(Value::as_array) else {
+            return Err(CoreError::Sink(format!(
+                "read documents of {index}: missing result array: {body}"
+            )));
+        };
+        let found: HashMap<String, Value> = items
+            .iter()
             .filter_map(|point| {
                 point["id"]
                     .as_str()
@@ -678,6 +830,14 @@ impl Sink for QdrantSink {
     ) {
         self.retry
             .set(max_attempts, base_backoff_ms, max_elapsed_ms);
+    }
+
+    fn set_auth_error_observer(&self, observer: crate::AuthObserver) {
+        *crate::lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
+        *crate::lock(&self.write_guard) = Some(guard);
     }
 
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
@@ -746,8 +906,14 @@ impl Sink for QdrantSink {
         }
         // A run can end up empty when every document in it was refused before
         // it was built, and a request carrying no points is one nobody needs.
+        let observer = crate::lock(&self.auth_observer).clone();
         for run in runs.iter().filter(|run| !run.is_empty()) {
-            refusals.extend(crate::retry_transient(&self.retry, || self.apply_run(run)).await?);
+            refusals.extend(
+                crate::retry_transient_observed(&self.retry, observer.as_ref(), || {
+                    self.apply_run(run)
+                })
+                .await?,
+            );
         }
         refusals.sort_by_key(|(nth, _)| *nth);
         // the batch is non-empty, checked above
@@ -784,7 +950,9 @@ impl Sink for QdrantSink {
         match status {
             // a collection that was never created holds nothing to clear
             404 => Ok(()),
-            s if (200..300).contains(&s) => Ok(()),
+            s if (200..300).contains(&s) => {
+                Self::check_completed(&body, &format!("truncate {index}"))
+            }
             other => Err(status_error(other, &format!("truncate {index}"), &body)),
         }
     }
@@ -830,7 +998,9 @@ impl Sink for QdrantSink {
         match status {
             // gone already is the state the caller asked for
             404 => Ok(()),
-            s if (200..300).contains(&s) => Ok(()),
+            s if (200..300).contains(&s) => {
+                Self::check_ok(&body, &format!("delete collection {name}"))
+            }
             other => Err(status_error(
                 other,
                 &format!("delete collection {name}"),
@@ -852,7 +1022,7 @@ impl Sink for QdrantSink {
             .iter()
             .map(|r| {
                 let doc = crate::reject_doc(r);
-                let id = crate::reject_doc_id(&r.index, &r.doc_id);
+                let id = crate::reject_key_for(r);
                 json!({
                     "id": point_id(&id),
                     "payload": {
@@ -904,10 +1074,13 @@ impl Sink for QdrantSink {
         if status != 200 {
             return Err(status_error(status, "list rejects", &body));
         }
-        let stored: Vec<StoredReject> = body["result"]["points"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let Some(points) = body["result"]["points"].as_array() else {
+            return Err(CoreError::Sink(format!(
+                "list rejects: missing result.points array: {body}"
+            )));
+        };
+        let stored: Vec<StoredReject> = points
+            .iter()
             .filter_map(|point| {
                 let payload = &point["payload"];
                 crate::reject_from_doc(payload["key"].as_str()?, &payload["doc"])
@@ -959,7 +1132,7 @@ impl Sink for QdrantSink {
     }
 
     async fn write_lease(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.put_state_doc(&lease_key(&lease.stream), &crate::lease_doc(lease))
+        self.put_lease_doc(&lease_key(&lease.stream), &crate::lease_doc(lease))
             .await
     }
 
@@ -974,11 +1147,44 @@ impl Sink for QdrantSink {
             .and_then(crate::lease_from_doc))
     }
 
+    /// Qdrant v1.15.1 has no conditional point upsert (`update_filter` landed
+    /// in v1.16 and `update_mode` in v1.17). Re-read once after a short delay
+    /// to narrow the concurrent-start race window before writing.
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError> {
+        let matches = |cur: Option<&Lease>| match (cur, expected) {
+            (None, None) => true,
+            (Some(c), Some(LeaseToken::Snapshot { run, counter })) => {
+                c.run == *run && c.counter == *counter
+            }
+            _ => false,
+        };
+        let first = self.read_lease(&lease.stream).await?;
+        if !matches(first.as_ref()) {
+            return Ok(None);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let second = self.read_lease(&lease.stream).await?;
+        if !matches(second.as_ref()) {
+            return Ok(None);
+        }
+        self.put_lease_doc(&lease_key(&lease.stream), &crate::lease_doc(lease))
+            .await?;
+        Ok(Some(LeaseToken::Snapshot {
+            run: lease.run.clone(),
+            counter: lease.counter,
+        }))
+    }
+
     async fn clear_lease(
         &self,
         stream: &pg2osync_core::checkpoint::StreamId,
     ) -> Result<(), CoreError> {
-        self.drop_point(STATE_COLLECTION, &lease_key(stream)).await
+        self.drop_lease_point(STATE_COLLECTION, &lease_key(stream))
+            .await
     }
 
     /// 1.x kept its checkpoint under the key the current one uses; no shared
@@ -1233,5 +1439,83 @@ mod tests {
             status_error(503, "write", &Value::Null),
             CoreError::SinkTransient(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn qdrant_auth_and_missing_collection_are_not_document_refusals() {
+        let (sink, seen) = loopback_sink(401, r#"{"status":{"error":"Unauthorized"}}"#).await;
+        sink.set_retry_policy(1, 1, None);
+        crate::lock(&sink.shapes).insert("users".into(), documents());
+        let op = LsnOp {
+            position: crate::test_position(1),
+            op: DocumentOp::Upsert {
+                index: "users".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"embedding": [1.0, 2.0, 3.0]}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let res = sink.write(vec![op.clone()]).await;
+        assert!(
+            matches!(res, Err(CoreError::SinkAuth(_))),
+            "401 must return SinkAuth, not a document refusal: {res:?}"
+        );
+        assert_eq!(crate::lock(&seen).len(), 1);
+
+        let (sink, _) = loopback_sink(404, r#"{"status":{"error":"Not found"}}"#).await;
+        sink.set_retry_policy(1, 1, None);
+        crate::lock(&sink.shapes).insert("users".into(), documents());
+        assert!(matches!(
+            sink.write(vec![op]).await,
+            Err(CoreError::Sink(_))
+        ));
+
+        let (sink, _) = loopback_sink(200, r#"{"ok":true}"#).await;
+        crate::lock(&sink.shapes).insert("users".into(), documents());
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        assert!(sink.read_checkpoint(&stream).await.is_err());
+        assert!(
+            sink.get_documents("users", &[("1".into(), None)])
+                .await
+                .is_err()
+        );
+        assert!(sink.list_rejects(10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn qdrant_writes_reject_empty_html_or_uncompleted_200() {
+        let op = LsnOp {
+            position: crate::test_position(1),
+            op: DocumentOp::Upsert {
+                index: "users".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"embedding": [1.0, 2.0, 3.0]}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        for body in [
+            "",
+            "<html>ok</html>",
+            r#"{"status":"error"}"#,
+            r#"{"status":"ok","result":{"status":"acknowledged"}}"#,
+        ] {
+            let (sink, _) = loopback_sink(200, body).await;
+            sink.set_retry_policy(1, 1, None);
+            crate::lock(&sink.shapes).insert("users".into(), documents());
+            assert!(
+                sink.write(vec![op.clone()]).await.is_err(),
+                "qdrant write must reject 200 body {body:?}"
+            );
+        }
     }
 }

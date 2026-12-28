@@ -103,6 +103,14 @@ after a restart writes the same document again.
 
 ## The checkpoint lives in the target
 
+**Run exactly one instance per stream.** Qdrant v1.15.1 has no atomic
+conditional update (`update_filter` arrived in v1.16 and `update_mode` in
+v1.17), so the stream lease cannot prevent two concurrent starts atomically;
+it only reduces the risk of overlap. Do not delete the metadata collection
+while a pipeline is running: without external version ordering, a restarted
+instance cannot tell a deleted lease from a new stream and could overwrite
+newer points.
+
 Two collections are created and are pg2osync's own:
 
 | Collection | What it holds |

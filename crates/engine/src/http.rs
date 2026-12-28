@@ -5,6 +5,15 @@
 //! read-your-writes endpoints agree on what a request is and, more to the
 //! point, on what counts as authorised.
 
+use std::time::Duration;
+
+/// Maximum concurrent connections handled by each built-in HTTP listener.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Maximum time allowed for reading a request header.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time allowed for writing a response body.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The target of a `GET`, or `None` for anything else.
 pub fn request_target(request: &str) -> Option<&str> {
     let first_line = request.lines().next()?;

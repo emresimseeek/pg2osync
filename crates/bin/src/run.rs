@@ -170,21 +170,48 @@ pub async fn run_pipeline(
     }
     let index_specs = index_specs(&cfg)?;
 
-    // Held from before setup to after the last reconnect, not per attempt: a
-    // pipeline between two attempts, or still loading, is running all the
-    // same, and a rebuild beside it would lose what it writes next. Released
-    // on an error too, because a source that halted inside a process that
-    // keeps running its other sources is a stopped pipeline.
-    let lease = match rt.mode {
-        Mode::Run => Some(crate::lease::hold(
-            build_sink(&cfg, secrets.target_password.clone())?,
-            cfg.stream_id(),
-            crate::lease::interval(),
-        )),
-        Mode::Bootstrap => None,
+    let stream_id = cfg.stream_id();
+    crate::lease::warn_if_non_atomic(sink.as_ref(), &stream_id);
+    // Deferred until read-only preflight succeeds so bad config never creates
+    // metadata or acquires a lease before refusing. Both `run` and `bootstrap`
+    // hold the lease while mutating the source or target.
+    let mut state_keys: Vec<String> = cfg
+        .sync
+        .values()
+        .map(|t| pg2osync_core::load::load_progress_key(&stream_id, &t.table))
+        .collect();
+    state_keys.sort();
+    state_keys.dedup();
+    let (probe, lease_mode) = match rt.mode {
+        Mode::Run => (
+            crate::lease::StreamStateProbe { state_keys },
+            crate::lease::WaitMode::WaitForever,
+        ),
+        Mode::Bootstrap => (
+            crate::lease::StreamStateProbe::default(),
+            crate::lease::WaitMode::RefuseIfLive,
+        ),
     };
-    let result = match cfg.source.flavor.as_str() {
-        "mysql" => run_mysql(cfg, secrets.source_url, sink, index_specs, rt).await,
+    let deferred_lease = crate::lease::DeferredLease::new(
+        build_sink(&cfg, secrets.target_password.clone())?,
+        stream_id,
+        crate::lease::interval(),
+        matches!(rt.mode, Mode::Run).then(|| rt.metrics.clone()),
+        probe,
+        lease_mode,
+    );
+    match cfg.source.flavor.as_str() {
+        "mysql" => {
+            run_mysql(
+                cfg,
+                secrets.source_url,
+                sink,
+                index_specs,
+                rt,
+                Some(deferred_lease),
+            )
+            .await
+        }
         "postgres" | "postgresql" => {
             run_postgres(
                 cfg,
@@ -193,17 +220,14 @@ pub async fn run_pipeline(
                 sink,
                 index_specs,
                 rt,
+                Some(deferred_lease),
             )
             .await
         }
         other => Err(anyhow::anyhow!(
             "unsupported source.flavor {other:?}; expected \"postgres\" or \"mysql\""
         )),
-    };
-    if let Some(lease) = lease {
-        lease.release().await;
     }
-    result
 }
 
 // ---------------------------------------------------------------- shared wiring
@@ -1126,10 +1150,42 @@ enum AttemptEnd {
 /// is deliberate rather than wasteful: a partially buffered transaction is
 /// invalid once the stream repositions, and tearing the pipeline down is what
 /// discards it.
+async fn wait_for_lease(
+    handle: &crate::lease::LeaseHandle,
+    metrics: &SharedMetrics,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<bool> {
+    match handle.status() {
+        crate::lease::LeaseStatus::Held => return Ok(true),
+        crate::lease::LeaseStatus::TakenOver | crate::lease::LeaseStatus::Failed => {
+            return Err(anyhow::anyhow!(
+                "{}",
+                handle
+                    .taken_over_reason()
+                    .unwrap_or_else(|| "lease lost or failed to initialize".into())
+            ));
+        }
+        crate::lease::LeaseStatus::Pending | crate::lease::LeaseStatus::Fenced => {}
+    }
+    metrics.set_state(SourceState::Reconnecting);
+    let mut rx = shutdown.clone();
+    tokio::select! {
+        res = handle.wait_held_or_lost() => match res {
+            Ok(()) => Ok(true),
+            Err(reason) => Err(anyhow::anyhow!("{reason}")),
+        },
+        _ = rx.changed() => {
+            metrics.set_state(SourceState::Stopped);
+            Ok(false)
+        }
+    }
+}
+
 async fn stream_with_reconnect<A>(
     policy: ReconnectPolicy,
     metrics: SharedMetrics,
     shutdown: &watch::Receiver<bool>,
+    lease: Option<crate::lease::LeaseHandle>,
     mut attempt: A,
 ) -> Result<()>
 where
@@ -1140,14 +1196,55 @@ where
 {
     let mut failures = 0u32;
     loop {
+        if let Some(handle) = &lease
+            && !wait_for_lease(handle, &metrics, shutdown).await?
+        {
+            return Ok(());
+        }
         metrics.set_source_connected(true);
         metrics.set_state(SourceState::Streaming);
-        let outcome = attempt().await;
+        let outcome = match &lease {
+            Some(handle) => {
+                let handle = handle.clone();
+                tokio::select! {
+                    res = attempt() => res,
+                    reason = handle.wait_taken_over() => {
+                        metrics.set_source_connected(false);
+                        metrics.set_state(SourceState::Halted);
+                        return Err(anyhow::anyhow!("{reason}"));
+                    }
+                }
+            }
+            None => attempt().await,
+        };
         metrics.set_source_connected(false);
 
         if *shutdown.borrow() {
             metrics.set_state(SourceState::Stopped);
             return Ok(());
+        }
+        if let Some(handle) = &lease {
+            match handle.status() {
+                crate::lease::LeaseStatus::TakenOver | crate::lease::LeaseStatus::Failed => {
+                    metrics.set_state(SourceState::Halted);
+                    return Err(anyhow::anyhow!(
+                        "{}",
+                        handle
+                            .taken_over_reason()
+                            .unwrap_or_else(|| "lease lost or failed to initialize".into())
+                    ));
+                }
+                crate::lease::LeaseStatus::Pending | crate::lease::LeaseStatus::Fenced => {
+                    // Wait indefinitely until the target answers and the lease
+                    // is reclaimed without burning reconnect attempts.
+                    if !wait_for_lease(handle, &metrics, shutdown).await? {
+                        return Ok(());
+                    }
+                    failures = 0;
+                    continue;
+                }
+                crate::lease::LeaseStatus::Held => {}
+            }
         }
 
         let (error, streamed_for) = match outcome {
@@ -1314,6 +1411,77 @@ fn usable_checkpoint(stored: Option<Checkpoint>, expected: &StreamId) -> Option<
     Some(stored)
 }
 
+/// Run read-only preflight checks first so bad configuration refuses right
+/// away without starting lease acquisition or touching target metadata; start
+/// and acquire the lease only afterwards; run mutating source/target setup
+/// only once the lease is held.
+async fn preflight_then_lease_then_prepare<P, PFut, T, W, WFut>(
+    policy: ReconnectPolicy,
+    metrics: &SharedMetrics,
+    shutdown: &watch::Receiver<bool>,
+    sink: Arc<dyn Sink>,
+    deferred_lease: Option<crate::lease::DeferredLease>,
+    preflight: P,
+    prepare: W,
+) -> Result<Option<(T, Arc<dyn Sink>, Option<crate::lease::Holder>)>>
+where
+    P: FnMut() -> PFut,
+    PFut: std::future::Future<Output = Result<T>>,
+    W: FnMut(&T, Arc<dyn Sink>) -> WFut,
+    WFut: std::future::Future<Output = Result<()>>,
+{
+    let Some(ready) = setup_with_retry(policy, metrics, shutdown, preflight).await? else {
+        return Ok(None);
+    };
+    let (sink, holder) = match deferred_lease {
+        Some(deferred) => {
+            let holder = deferred.start();
+            let handle = holder.handle();
+            match wait_for_lease(&handle, metrics, shutdown).await {
+                Ok(true) => {
+                    let wrapped = holder.wrap(sink);
+                    (wrapped, Some(holder))
+                }
+                Ok(false) => {
+                    holder.release().await;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    holder.release().await;
+                    return Err(e);
+                }
+            }
+        }
+        None => (sink, None),
+    };
+    let mut prepare = prepare;
+    match setup_with_retry(policy, metrics, shutdown, || prepare(&ready, sink.clone())).await {
+        Ok(Some(())) => Ok(Some((ready, sink, holder))),
+        Ok(None) => {
+            if let Some(holder) = holder {
+                holder.release().await;
+            }
+            Ok(None)
+        }
+        Err(e) => {
+            if let Some(holder) = holder {
+                holder.release().await;
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn check_target_reachable(sink: &dyn Sink) -> Result<()> {
+    match sink.health().await? {
+        pg2osync_core::sink::Health::Up => Ok(()),
+        pg2osync_core::sink::Health::Down(why) => Err(pg2osync_core::CoreError::SinkTransient(
+            format!("target is not reachable: {why}"),
+        )
+        .into()),
+    }
+}
+
 // ------------------------------------------------------------------- PostgreSQL
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,6 +1492,7 @@ async fn run_postgres(
     sink: Arc<dyn Sink>,
     index_specs: Vec<IndexSpec>,
     rt: SourceRuntime,
+    deferred_lease: Option<crate::lease::DeferredLease>,
 ) -> Result<()> {
     use pg2osync_source::runner::{WalSource, WalSourceConfig};
 
@@ -1346,74 +1515,101 @@ async fn run_postgres(
     // and none of them outlives the setup, since each streaming attempt opens
     // the SQL connection it needs and holding this one would be a third doing
     // nothing.
-    let ready = setup_with_retry(setup_policy(&cfg, mode), &metrics, &shutdown_rx, || async {
-        let admin = pg2osync_source::tls::connect(&tls, &admin_url)
-            .await
-            .context("cannot connect to source PostgreSQL")?;
+    let policy = setup_policy(&cfg, mode);
+    let sink_for_preflight = sink.clone();
+    let ready = preflight_then_lease_then_prepare(
+        policy,
+        &metrics,
+        &shutdown_rx,
+        sink,
+        deferred_lease,
+        || async {
+            let admin = pg2osync_source::tls::connect(&tls, &admin_url)
+                .await
+                .context("cannot connect to source PostgreSQL")?;
 
-        let mut children = child_specs_for(&cfg)?;
-        resolve_child_order(&mut children, &admin).await?;
-        let aggregates = aggregate_specs_for(&cfg)?;
-        let mut tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
-        // Child tables must join the publication or their changes never reach
-        // us, and so must a junction: each of the two carries half of what a
-        // many-to-many collection is made of.
-        for tbl in cfg.sync.values() {
-            for table in embedded_tables(tbl) {
-                if !tables.contains(table) {
-                    tables.push(table.clone());
+            let mut children = child_specs_for(&cfg)?;
+            resolve_child_order(&mut children, &admin).await?;
+            let aggregates = aggregate_specs_for(&cfg)?;
+            let mut tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
+            // Child tables must join the publication or their changes never reach
+            // us, and so must a junction: each of the two carries half of what a
+            // many-to-many collection is made of.
+            for tbl in cfg.sync.values() {
+                for table in embedded_tables(tbl) {
+                    if !tables.contains(table) {
+                        tables.push(table.clone());
+                    }
                 }
             }
-        }
 
-        // an aggregated table must join the publication or its changes never
-        // reach us, exactly as a child table must
-        for table in aggregated_tables(&cfg) {
-            if !tables.contains(&table) {
-                tables.push(table);
+            // an aggregated table must join the publication or its changes never
+            // reach us, exactly as a child table must
+            for table in aggregated_tables(&cfg) {
+                if !tables.contains(&table) {
+                    tables.push(table);
+                }
             }
-        }
 
-        let key_columns = if polling {
-            HashMap::new()
-        } else {
-            key_columns_for(&cfg, &admin).await?
-        };
-        let admitted: Vec<(String, String)> = tables
-            .iter()
-            .map(|t| {
-                let (schema, table) = split_qualified(t);
-                (schema.to_string(), table.to_string())
-            })
-            .collect();
-        let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns))?;
-        let src_cfg: WalSourceConfig = wal_config(
-            &cfg,
-            &source_url,
-            &admin_url,
-            live.tables.clone(),
-            &children,
-            &aggregates,
-            &durable,
-            &tls,
-        )?;
-        let source = WalSource::new(src_cfg.clone());
-
-        if !polling {
-            source.bootstrap(&admin).await?;
-            warn_on_child_replica_identity(&cfg, &admin).await?;
-            check_derived_identity_requirements(&cfg, &admin).await?;
-        }
-        sink.ensure_ready(&index_specs).await?;
-        Ok((children, src_cfg, live))
-    })
+            let key_columns = if polling {
+                HashMap::new()
+            } else {
+                key_columns_for(&cfg, &admin).await?
+            };
+            let admitted: Vec<(String, String)> = tables
+                .iter()
+                .map(|t| {
+                    let (schema, table) = split_qualified(t);
+                    (schema.to_string(), table.to_string())
+                })
+                .collect();
+            let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns))?;
+            let src_cfg: WalSourceConfig = wal_config(
+                &cfg,
+                &source_url,
+                &admin_url,
+                live.tables.clone(),
+                &children,
+                &aggregates,
+                &durable,
+                &tls,
+            )?;
+            if !polling {
+                pg2osync_source::catalog::check_wal_level(&admin).await?;
+                warn_on_child_replica_identity(&cfg, &admin).await?;
+                check_derived_identity_requirements(&cfg, &admin).await?;
+            }
+            check_target_reachable(sink_for_preflight.as_ref()).await?;
+            Ok((children, src_cfg, live))
+        },
+        |(_, src_cfg, _), sink| {
+            let tls = tls.clone();
+            let admin_url = admin_url.clone();
+            let source = WalSource::new(src_cfg.clone());
+            let index_specs = index_specs.clone();
+            async move {
+                if !polling {
+                    let admin = pg2osync_source::tls::connect(&tls, &admin_url)
+                        .await
+                        .context("cannot connect to source PostgreSQL")?;
+                    source.bootstrap(&admin).await?;
+                }
+                sink.ensure_ready(&index_specs).await?;
+                Ok(())
+            }
+        },
+    )
     .await?;
-    let Some((children, src_cfg, live)) = ready else {
+    let Some(((children, src_cfg, live), sink, holder)) = ready else {
         metrics.set_state(SourceState::Stopped);
         return Ok(());
     };
+    let lease_handle = holder.as_ref().map(crate::lease::Holder::handle);
 
     if mode == Mode::Bootstrap {
+        if let Some(holder) = holder {
+            holder.release().await;
+        }
         println!("✓ source objects and target indices are ready");
         if !polling {
             println!(
@@ -1503,14 +1699,19 @@ async fn run_postgres(
     let admin_url: Arc<str> = Arc::from(admin_url);
     let children = Arc::new(children);
 
-    stream_with_reconnect(
+    let stream_result = stream_with_reconnect(
         cfg.source.reconnect_policy(),
         metrics.clone(),
         &shutdown_rx,
+        lease_handle.clone(),
         || {
             // Read per attempt, not captured once: a reload that added a
             // section has to reach the attempt after the next reconnect as
             // well as the one that is running.
+            let attempt_sink = match &lease_handle {
+                Some(handle) => handle.wrap_attempt(sink.clone()),
+                None => sink.clone(),
+            };
             Box::pin(attempt_postgres(
                 live.clone(),
                 source_url.clone(),
@@ -1518,7 +1719,7 @@ async fn run_postgres(
                 tls.clone(),
                 children.clone(),
                 src_cfg.clone(),
-                sink.clone(),
+                attempt_sink,
                 metrics.clone(),
                 ack_tx.clone(),
                 stream_id.clone(),
@@ -1530,7 +1731,11 @@ async fn run_postgres(
             ))
         },
     )
-    .await
+    .await;
+    if let Some(holder) = holder {
+        holder.release().await;
+    }
+    stream_result
 }
 
 /// Which position a reconnect may resume streaming from.
@@ -2173,6 +2378,7 @@ async fn run_mysql(
     sink: Arc<dyn Sink>,
     index_specs: Vec<IndexSpec>,
     rt: SourceRuntime,
+    deferred_lease: Option<crate::lease::DeferredLease>,
 ) -> Result<()> {
     use pg2osync_source_mysql::runner::MySqlSource;
 
@@ -2188,22 +2394,42 @@ async fn run_mysql(
     // Every attempt opens the connection it needs, because a server that was
     // not up yet left nothing behind for a second attempt to reuse.
     let policy = setup_policy(&cfg, mode);
-    let ready = setup_with_retry(policy, &metrics, &shutdown_rx, || async {
-        let src_cfg = mysql_config_for(&cfg, &source_url, None)?;
-        let tables = src_cfg.tables.clone();
-        let source = MySqlSource::new(src_cfg);
-        let mut admin = source.admin_connection().await?;
-        source.bootstrap(&mut admin).await?;
-        sink.ensure_ready(&index_specs).await?;
-        Ok(tables)
-    })
+    let sink_for_preflight = sink.clone();
+    let ready = preflight_then_lease_then_prepare(
+        policy,
+        &metrics,
+        &shutdown_rx,
+        sink,
+        deferred_lease,
+        || async {
+            let src_cfg = mysql_config_for(&cfg, &source_url, None)?;
+            let tables = src_cfg.tables.clone();
+            let source = MySqlSource::new(src_cfg);
+            let mut admin = source.admin_connection().await?;
+            // MySQL bootstrap only reads server variables and table schemas.
+            source.bootstrap(&mut admin).await?;
+            check_target_reachable(sink_for_preflight.as_ref()).await?;
+            Ok(tables)
+        },
+        |_, sink| {
+            let index_specs = index_specs.clone();
+            async move {
+                sink.ensure_ready(&index_specs).await?;
+                Ok(())
+            }
+        },
+    )
     .await?;
-    let Some(tables) = ready else {
+    let Some((tables, sink, holder)) = ready else {
         metrics.set_state(SourceState::Stopped);
         return Ok(());
     };
+    let lease_handle = holder.as_ref().map(crate::lease::Holder::handle);
 
     if mode == Mode::Bootstrap {
+        if let Some(holder) = holder {
+            holder.release().await;
+        }
         println!("✓ MySQL prerequisites met and target indices are ready");
         return Ok(());
     }
@@ -2282,19 +2508,24 @@ async fn run_mysql(
     // shared with every attempt rather than borrowed by it
     let source_url: Arc<str> = Arc::from(source_url);
 
-    stream_with_reconnect(
+    let stream_result = stream_with_reconnect(
         cfg.source.reconnect_policy(),
         metrics.clone(),
         &shutdown_rx,
+        lease_handle.clone(),
         || {
             // Read per attempt, not captured once: a reload that added a
             // section has to reach the attempt after the next reconnect as
             // well as the one that is running.
+            let attempt_sink = match &lease_handle {
+                Some(handle) => handle.wrap_attempt(sink.clone()),
+                None => sink.clone(),
+            };
             Box::pin(attempt_mysql(
                 live.clone(),
                 source_url.clone(),
                 AttemptWiring {
-                    sink: sink.clone(),
+                    sink: attempt_sink,
                     metrics: metrics.clone(),
                     ack_tx: ack_tx.clone(),
                     stream_id: stream_id.clone(),
@@ -2306,7 +2537,11 @@ async fn run_mysql(
             ))
         },
     )
-    .await
+    .await;
+    if let Some(holder) = holder {
+        holder.release().await;
+    }
+    stream_result
 }
 
 /// One MySQL streaming attempt.
@@ -4495,5 +4730,213 @@ parent = "{element}"
                 .expect("a drain is not a failure");
         assert!(ready.is_none(), "the source stopped instead of starting");
         stopping.await.expect("the signal task");
+    }
+
+    #[tokio::test]
+    async fn stream_with_reconnect_stops_without_retrying_when_lease_is_taken_over() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let sink = Arc::new(crate::lease::tests_support::MockLeaseSink::new());
+        let holder = crate::lease::hold_with_metrics(
+            sink.clone(),
+            pg2osync_core::checkpoint::StreamId {
+                source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+                stream: "s".into(),
+                publication: "p".into(),
+            },
+            std::time::Duration::from_millis(50),
+            Some(metrics.clone()),
+        );
+        let handle = holder.handle();
+        handle.wait_held_or_lost().await.expect("initial lease");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let sink_ref = sink.clone();
+        let policy = ReconnectPolicy {
+            max_attempts: 10,
+            base_backoff_ms: 1,
+        };
+        let err = stream_with_reconnect(policy, metrics, &shutdown, Some(handle), move || {
+            let calls_ref = calls_ref.clone();
+            let sink_ref = sink_ref.clone();
+            Box::pin(async move {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sink_ref.set_hang(true);
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                sink_ref.take_over("other-owner");
+                sink_ref.set_hang(false);
+                Err(anyhow::anyhow!("lease fenced"))
+            })
+        })
+        .await
+        .expect_err("taken-over lease must stop the run loop");
+        assert!(err.to_string().contains("other-owner"), "{err:#}");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "run loop must not reconnect after another owner took the lease"
+        );
+        holder.release().await;
+    }
+
+    #[tokio::test]
+    async fn stream_with_reconnect_waits_for_reclaim_without_burning_retries() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let sink = Arc::new(crate::lease::tests_support::MockLeaseSink::new());
+        let holder = crate::lease::hold_with_metrics(
+            sink.clone(),
+            pg2osync_core::checkpoint::StreamId {
+                source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+                stream: "s".into(),
+                publication: "p".into(),
+            },
+            std::time::Duration::from_millis(50),
+            Some(metrics.clone()),
+        );
+        let handle = holder.handle();
+        handle.wait_held_or_lost().await.expect("initial lease");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let sink_ref = sink.clone();
+        // Only 0 retries allowed: recovery from a fence must not burn this budget.
+        let policy = ReconnectPolicy {
+            max_attempts: 0,
+            base_backoff_ms: 1,
+        };
+        let res = stream_with_reconnect(policy, metrics, &shutdown, Some(handle), move || {
+            let calls_ref = calls_ref.clone();
+            let sink_ref = sink_ref.clone();
+            Box::pin(async move {
+                let n = calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    sink_ref.set_hang(true);
+                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                    sink_ref.set_hang(false);
+                    Err(anyhow::anyhow!("lease fenced"))
+                } else {
+                    Ok(AttemptEnd::Shutdown)
+                }
+            })
+        })
+        .await;
+        res.expect("run loop must wait for reclaim and resume automatically");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        holder.release().await;
+    }
+
+    #[tokio::test]
+    async fn stream_with_reconnect_exits_immediately_when_idle_and_lease_is_taken_over() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let sink = Arc::new(crate::lease::tests_support::MockLeaseSink::new());
+        let holder = crate::lease::hold_with_metrics(
+            sink.clone(),
+            pg2osync_core::checkpoint::StreamId {
+                source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+                stream: "s".into(),
+                publication: "p".into(),
+            },
+            std::time::Duration::from_millis(50),
+            Some(metrics.clone()),
+        );
+        let handle = holder.handle();
+        handle.wait_held_or_lost().await.expect("initial lease");
+        let sink_ref = sink.clone();
+        tokio::spawn(async move {
+            sink_ref.set_hang(true);
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+            sink_ref.take_over("idle-other");
+            sink_ref.set_hang(false);
+        });
+        let policy = ReconnectPolicy {
+            max_attempts: 10,
+            base_backoff_ms: 1,
+        };
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream_with_reconnect(policy, metrics, &shutdown, Some(handle), || {
+                Box::pin(async { std::future::pending().await })
+            }),
+        )
+        .await
+        .expect("idle run loop must exit promptly when lease is taken over")
+        .expect_err("must return takeover error");
+        assert!(err.to_string().contains("idle-other"), "{err:#}");
+        holder.release().await;
+    }
+
+    #[tokio::test]
+    async fn configuration_error_never_starts_lease_acquisition() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "slot".into(),
+            publication: "pub".into(),
+        };
+        let sink = Arc::new(crate::lease::tests_support::MockLeaseSink::new());
+        sink.write_lease(&pg2osync_core::checkpoint::Lease {
+            stream: stream.clone(),
+            run: "foreign-run".into(),
+            counter: 7,
+            interval_ms: 5000,
+            holder: "other-pod".into(),
+            refreshed_at_epoch: 1_764_000_000,
+            released: false,
+        })
+        .await
+        .expect("seed foreign lease");
+        let reads_before = sink.lease_reads();
+        let deferred = crate::lease::DeferredLease::new(
+            sink.clone(),
+            stream,
+            std::time::Duration::from_secs(5),
+            Some(metrics.clone()),
+            crate::lease::StreamStateProbe::default(),
+            crate::lease::WaitMode::WaitForever,
+        );
+
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prepared_flag = prepared.clone();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            preflight_then_lease_then_prepare(
+                ReconnectPolicy {
+                    max_attempts: 3,
+                    base_backoff_ms: 100,
+                },
+                &metrics,
+                &shutdown,
+                sink.clone(),
+                Some(deferred),
+                || async {
+                    Err::<(), _>(anyhow::anyhow!(
+                        "table requires ALTER TABLE tenanted REPLICA IDENTITY FULL"
+                    ))
+                },
+                |_, _| {
+                    prepared_flag.store(true, Ordering::SeqCst);
+                    async { panic!("mutating setup must not run when preflight fails") }
+                },
+            ),
+        )
+        .await
+        .expect("preflight must not wait for the foreign lease")
+        .err()
+        .expect("preflight must refuse immediately");
+        assert!(
+            err.to_string().contains("REPLICA IDENTITY FULL"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            sink.lease_reads(),
+            reads_before,
+            "lease task must not start or read metadata when preflight fails"
+        );
+        assert!(
+            !prepared.load(Ordering::SeqCst),
+            "mutating setup must not have started"
+        );
     }
 }

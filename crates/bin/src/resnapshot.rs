@@ -28,6 +28,142 @@ use tokio::sync::{mpsc, watch};
 use crate::config::AppConfig;
 use crate::run;
 
+pub(crate) const PAGE_EXPIRED_MARKER: &str = "resnapshot page expired before gc_deletes window";
+
+/// Per-wave monotonic deadline installed as a `WriteGuard` while a versioned
+/// non-templated resnapshot runs beside a live stream. If a wave exceeds half of
+/// `index.gc_deletes`, the command stops: a write that lands later can bring back
+/// a deleted row, and only a rebuilt index is certain to be free of it.
+#[derive(Clone)]
+pub(crate) struct PageGuard {
+    max_age: std::time::Duration,
+    deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    range: Arc<std::sync::Mutex<String>>,
+    changed: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+}
+
+impl PageGuard {
+    pub(crate) fn new(max_age: std::time::Duration) -> Self {
+        let (changed, _) = tokio::sync::watch::channel(None);
+        Self {
+            max_age,
+            deadline: Arc::new(std::sync::Mutex::new(None)),
+            range: Arc::new(std::sync::Mutex::new("whole table".into())),
+            changed,
+        }
+    }
+
+    pub(crate) fn arm_range(&self, range: &str) {
+        let until = tokio::time::Instant::now() + self.max_age;
+        *self.range.lock().expect("not poisoned") = range.to_string();
+        *self.deadline.lock().expect("not poisoned") = Some(until);
+        self.changed.send_replace(Some(until));
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.deadline.lock().expect("not poisoned") = None;
+        self.changed.send_replace(None);
+    }
+
+    fn current_range(&self) -> String {
+        self.range.lock().expect("not poisoned").clone()
+    }
+
+    pub(crate) fn write_guard(&self) -> pg2osync_core::sink::WriteGuard {
+        let deadline = self.deadline.clone();
+        let changed = self.changed.clone();
+        pg2osync_core::sink::WriteGuard::new(
+            move || {
+                if let Some(until) = *deadline.lock().expect("not poisoned")
+                    && tokio::time::Instant::now() >= until
+                {
+                    return Err(pg2osync_core::CoreError::Sink(PAGE_EXPIRED_MARKER.into()));
+                }
+                Ok(())
+            },
+            move || {
+                let mut rx = changed.subscribe();
+                Box::pin(async move {
+                    loop {
+                        let current = *rx.borrow_and_update();
+                        match current {
+                            Some(until) => {
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(until) => {
+                                        return pg2osync_core::CoreError::Sink(
+                                            PAGE_EXPIRED_MARKER.into(),
+                                        );
+                                    }
+                                    res = rx.changed() => {
+                                        if res.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                if rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                    }
+                })
+            },
+        )
+    }
+}
+
+fn is_page_expired(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|c| c.to_string().contains(PAGE_EXPIRED_MARKER))
+}
+
+/// Decide the safe page age for a lease-free concurrent resnapshot, or `None`
+/// when the command must hold the stream lease.
+///
+/// Templated tables take the lease because indices created during the run can
+/// carry a different `index.gc_deletes` than any index known beforehand.
+fn resnapshot_safe_page_age(
+    orders_by_version: bool,
+    is_templated: bool,
+    gc_deletes: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    if !orders_by_version || is_templated {
+        return None;
+    }
+    gc_deletes
+        .map(|d| d / 2)
+        .filter(|d| *d >= std::time::Duration::from_secs(1))
+}
+
+fn format_page_expiry_error(table: &str, range: &str) -> String {
+    format!(
+        "resnapshot of {table} stopped on key range [{range}]: the page exceeded half of \
+         index.gc_deletes, so a late write may have brought back rows deleted meanwhile, and \
+         running resnapshot again does not remove them. Stop the pipeline and rebuild the \
+         index with `pg2osync reindex --table {table} --alias <alias>`, and use a smaller \
+         load_chunk_rows for the next resnapshot"
+    )
+}
+
+/// Join reader and engine results, preferring the engine's error so a
+/// `PageGuard` expiry is never masked by `"engine closed during backfill"`.
+async fn join_read_and_engine(
+    read_res: Result<()>,
+    engine: tokio::task::JoinHandle<Result<(), pg2osync_core::CoreError>>,
+) -> Result<()> {
+    let engine_res = engine
+        .await
+        .context("engine task failed")
+        .and_then(|r| r.context("engine stopped before the read finished"));
+    match (read_res, engine_res) {
+        (_, Err(engine_err)) => Err(engine_err),
+        (Err(read_err), Ok(())) => Err(read_err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 /// Re-read `qualified_table`, optionally narrowed by `filter`.
 pub async fn run_for(
     cfg: &AppConfig,
@@ -48,6 +184,7 @@ pub async fn run_for(
                 .join(", ")
         );
     };
+    let is_templated = tbl.is_templated();
     // The spec as written is what the operator sees; the glob is what the
     // target is asked about, and for a fixed index the two are the same name.
     let index = tbl.index_name(key);
@@ -67,50 +204,98 @@ pub async fn run_for(
         );
     }
 
-    let sink = run::build_sink(cfg, target_password)?;
-    // The load asks the same question later; asked here, a refusal comes before
-    // the command has created a mapping or said it is re-reading anything.
-    if cfg.source.flavor == "mysql" {
-        mysql_version_base(sink.as_ref(), &cfg.stream_id()).await?;
-    }
-    // So a config pointed at a *new* index name gets its mapping first, which is
-    // what the re-index recipe does before switching an alias onto it. The
-    // mapping may belong to a different section feeding this index, so the
-    // spec comes from the same place the pipeline's does.
+    let sink = run::build_sink(cfg, target_password.clone())?;
     let specs: Vec<IndexSpec> = run::index_specs(cfg)?
         .into_iter()
         .filter(|spec| spec.name == pattern)
         .collect();
-    sink.ensure_ready(&specs).await?;
+    let pattern_for_run = pattern.clone();
+    let do_resnapshot = |sink: Arc<dyn pg2osync_core::sink::Sink>,
+                         page_guard: Option<PageGuard>| async move {
+        // The load asks the same question later; asked here, a refusal comes before
+        // the command has created a mapping or said it is re-reading anything.
+        if cfg.source.flavor == "mysql" {
+            mysql_version_base(sink.as_ref(), &cfg.stream_id()).await?;
+        }
+        // So a config pointed at a *new* index name gets its mapping first, which is
+        // what the re-index recipe does before switching an alias onto it. The
+        // mapping may belong to a different section feeding this index, so the
+        // spec comes from the same place the pipeline's does.
+        sink.ensure_ready(&specs).await?;
 
-    let scope =
-        LoadScope::resnapshot(qualified_table, filter).with_table_filters(run::table_filters(cfg)?);
-    println!(
-        "re-reading {qualified_table} into {index}{}",
-        scope
-            .filter
-            .as_deref()
-            .map(|f| format!(" where {f}"))
-            .unwrap_or_default()
-    );
-    let started = std::time::Instant::now();
-    load_one(cfg, source_url, admin_url, sink.clone(), &scope).await?;
+        let scope = LoadScope::resnapshot(qualified_table, filter)
+            .with_table_filters(run::table_filters(cfg)?);
+        println!(
+            "re-reading {qualified_table} into {index}{}",
+            scope
+                .filter
+                .as_deref()
+                .map(|f| format!(" where {f}"))
+                .unwrap_or_default()
+        );
+        let started = std::time::Instant::now();
+        if let Some(guard) = page_guard {
+            sink.set_write_guard(guard.write_guard());
+            let res = load_one_guarded(
+                cfg,
+                source_url,
+                admin_url,
+                sink.clone(),
+                &scope,
+                Some(&guard),
+            )
+            .await;
+            let range = guard.current_range();
+            guard.clear();
+            if let Err(e) = res {
+                if is_page_expired(&e) {
+                    bail!(format_page_expiry_error(qualified_table, &range));
+                }
+                return Err(e);
+            }
+        } else {
+            load_one(cfg, source_url, admin_url, sink.clone(), &scope).await?;
+        }
 
-    // `refresh_interval` is left alone throughout, unlike an initial load's:
-    // this repairs an index that is in use, and hiding its ordinary writes for
-    // the duration would be the wrong trade. One refresh at the end so whoever
-    // ran the command can see the result immediately. A templated table's rows
-    // landed wherever they rendered, so the glob is what gets refreshed.
-    if let Err(e) = sink.refresh(&[pattern]).await {
-        tracing::warn!(target: "pg2osync::resnapshot",
-            "the re-snapshot is written, but the index could not be refreshed, so it \
-             may not be searchable yet: {e}");
+        // `refresh_interval` is left alone throughout, unlike an initial load's:
+        // this repairs an index that is in use, and hiding its ordinary writes for
+        // the duration would be the wrong trade. One refresh at the end so whoever
+        // ran the command can see the result immediately. A templated table's rows
+        // landed wherever they rendered, so the glob is what gets refreshed.
+        if let Err(e) = sink.refresh(&[pattern_for_run]).await {
+            tracing::warn!(target: "pg2osync::resnapshot",
+                "the re-snapshot is written, but the index could not be refreshed, so it \
+                 may not be searchable yet: {e}");
+        }
+        println!(
+            "re-snapshot of {qualified_table} finished in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    };
+    let gc_deletes = if sink.orders_by_version() && !is_templated {
+        sink.index_gc_deletes(&pattern).await?
+    } else {
+        None
+    };
+    if let Some(safe_age) =
+        resnapshot_safe_page_age(sink.orders_by_version(), is_templated, gc_deletes)
+    {
+        do_resnapshot(sink, Some(PageGuard::new(safe_age))).await
+    } else {
+        // Targets without delete tombstones (PostgreSQL, Meilisearch, Qdrant),
+        // templated tables, missing indices, or indices whose `index.gc_deletes`
+        // is unknown or shorter than 2s hold the stream lease.
+        let lease_sink = run::build_sink(cfg, target_password)?;
+        crate::lease::with_lease(
+            sink,
+            lease_sink,
+            cfg.stream_id(),
+            crate::lease::interval(),
+            |guarded| do_resnapshot(guarded, None),
+        )
+        .await
     }
-    println!(
-        "re-snapshot of {qualified_table} finished in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 /// Read one table through the ordinary write path, into whatever indices the
@@ -127,6 +312,17 @@ pub(crate) async fn load_one(
     admin_url: &str,
     sink: Arc<dyn pg2osync_core::sink::Sink>,
     scope: &LoadScope,
+) -> Result<()> {
+    load_one_guarded(cfg, source_url, admin_url, sink, scope, None).await
+}
+
+async fn load_one_guarded(
+    cfg: &AppConfig,
+    source_url: &str,
+    admin_url: &str,
+    sink: Arc<dyn pg2osync_core::sink::Sink>,
+    scope: &LoadScope,
+    page_guard: Option<&PageGuard>,
 ) -> Result<()> {
     let stream_id = cfg.stream_id();
     let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(1);
@@ -180,6 +376,7 @@ pub(crate) async fn load_one(
                     &stream_id,
                     load_done_rx,
                     scope,
+                    page_guard,
                 )
                 .await
             }
@@ -193,16 +390,17 @@ pub(crate) async fn load_one(
                     &stream_id,
                     load_done_rx,
                     scope,
+                    page_guard,
                 )
                 .await
             }
         }
     };
-    read.await?;
-    engine
-        .await
-        .context("engine task failed")?
-        .context("engine stopped before the read finished")
+    let read_res = read.await;
+    // `read.await` consumes `read` (and drops `copy_tx` captured inside it),
+    // so the engine closes promptly and we preserve its error (e.g.
+    // `PAGE_EXPIRED_MARKER`) instead of `"engine closed during backfill"`.
+    join_read_and_engine(read_res, engine).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,6 +413,7 @@ async fn postgres(
     stream_id: &pg2osync_core::checkpoint::StreamId,
     load_done: watch::Receiver<u64>,
     scope: &LoadScope,
+    page_guard: Option<&PageGuard>,
 ) -> Result<()> {
     let tls = cfg.tls_settings(source_url)?;
     let admin = pg2osync_source::tls::connect(&tls, admin_url)
@@ -223,7 +422,7 @@ async fn postgres(
     let mut children = run::child_specs_for(cfg)?;
     run::resolve_child_order(&mut children, &admin).await?;
     let aggregates = run::aggregate_specs_for(cfg)?;
-    crate::backfill::run(
+    crate::backfill::run_guarded(
         cfg,
         source_url,
         &tls,
@@ -235,6 +434,7 @@ async fn postgres(
         stream_id,
         load_done,
         scope,
+        page_guard,
     )
     .await
 }
@@ -248,6 +448,7 @@ async fn mysql(
     stream_id: &pg2osync_core::checkpoint::StreamId,
     load_done: watch::Receiver<u64>,
     scope: &LoadScope,
+    page_guard: Option<&PageGuard>,
 ) -> Result<()> {
     let src_cfg = run::mysql_config_for(cfg, source_url, None)?;
     let admitted = src_cfg.tables.snapshot();
@@ -257,7 +458,17 @@ async fn mysql(
     let mut conn = source.admin_connection().await?;
     run::resolve_mysql_child_order(&mut children, &mut conn).await?;
     let version_base = mysql_version_base(sink, stream_id).await?;
-    Ok(pg2osync_source_mysql::load::run(
+    let on_start = |range: &str| {
+        if let Some(g) = page_guard {
+            g.arm_range(range);
+        }
+    };
+    let on_done = || {
+        if let Some(g) = page_guard {
+            g.clear();
+        }
+    };
+    Ok(pg2osync_source_mysql::load::run_with_hooks(
         &mut conn,
         &admitted.tables,
         cfg.source.load_chunk_rows.max(1) as u64,
@@ -271,6 +482,8 @@ async fn mysql(
         version_base,
         &admitted.append_only,
         cfg.engine.load_max_rows_per_sec,
+        &on_start,
+        &on_done,
     )
     .await?)
 }
@@ -331,6 +544,7 @@ fn version_base(current: Option<&str>, legacy: Option<&str>) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     const MARGIN: u64 = run::GENERATION_MARGIN;
 
@@ -355,5 +569,76 @@ mod tests {
         // settle different ones and the run's would be refused by the target
         let err = version_base(None, Some("binlog.000300:4;base=7")).unwrap_err();
         assert!(err.to_string().contains("pg2osync run"), "{err}");
+    }
+
+    #[test]
+    fn resnapshot_takes_lease_for_templated_and_unknown_or_short_gc_deletes() {
+        assert_eq!(
+            resnapshot_safe_page_age(true, false, Some(Duration::from_secs(60))),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resnapshot_safe_page_age(true, true, Some(Duration::from_secs(60))),
+            None,
+            "templated tables must always hold the lease"
+        );
+        assert_eq!(resnapshot_safe_page_age(true, false, None), None);
+        assert_eq!(
+            resnapshot_safe_page_age(true, false, Some(Duration::from_secs(1))),
+            None
+        );
+        assert_eq!(
+            resnapshot_safe_page_age(false, false, Some(Duration::from_secs(60))),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_page_stops_immediately_with_table_range_and_recovery_hints() {
+        let guard = PageGuard::new(Duration::from_secs(10));
+        let wg = guard.write_guard();
+        guard.arm_range("'100'..'200'");
+        let started = tokio::time::Instant::now();
+        let err = tokio::select! {
+            biased;
+            e = wg.wait_lost() => e,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("expected PageGuard expiry"),
+        };
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let range = guard.current_range();
+        guard.clear();
+        assert!(err.to_string().contains(PAGE_EXPIRED_MARKER), "{err}");
+        let msg = format_page_expiry_error("public.orders", &range);
+        assert!(msg.contains("public.orders"), "{msg}");
+        assert!(msg.contains("'100'..'200'"), "{msg}");
+        assert!(
+            msg.contains("pg2osync reindex --table public.orders"),
+            "{msg}"
+        );
+        assert!(msg.contains("load_chunk_rows"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn join_read_and_engine_preserves_engine_expiry_error() {
+        let engine =
+            tokio::spawn(async { Err(pg2osync_core::CoreError::Sink(PAGE_EXPIRED_MARKER.into())) });
+        let read_res = Err(anyhow::anyhow!("engine closed during backfill"));
+        let err = join_read_and_engine(read_res, engine)
+            .await
+            .expect_err("must propagate engine's expiry error instead of reader's channel closed");
+        assert!(
+            is_page_expired(&err),
+            "expected PAGE_EXPIRED_MARKER, got: {err}"
+        );
+    }
+
+    #[test]
+    fn postgres_sink_does_not_order_by_version_for_resnapshot() {
+        let cfg = pg2osync_sink::postgres::PostgresSinkConfig {
+            url: "postgres://u:p@127.0.0.1:5432/db".into(),
+            retry: pg2osync_sink::RetryPolicy::new(1, 1, None),
+        };
+        let sink = pg2osync_sink::postgres::PostgresSink::new(cfg).expect("construct");
+        assert!(!pg2osync_core::sink::Sink::orders_by_version(&sink));
     }
 }
