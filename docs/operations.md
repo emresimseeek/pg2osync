@@ -449,15 +449,21 @@ moving is the signal to alert on: it means data is in the quarantine store and n
 in the index.
 
 ```sh
-pg2osync rejects -c pg2osync.toml            # what was refused, where, and why
-pg2osync rejects -c pg2osync.toml --replay   # after fixing the mapping
+pg2osync rejects -c pg2osync.toml                         # what was refused, where, and why
+pg2osync rejects -c pg2osync.toml --replay                # after fixing the mapping
+pg2osync rejects -c pg2osync.toml --replay --table s.t    # pick table for legacy shared-index reject
 ```
 
-A replay submits each document again with the version it was refused with, which
-the record keeps beside its position, so a row the source has changed since loses
-to the newer value, and a record is
-cleared only once the target has accepted it. Anything still refused is reported
-and left in place.
+A replay reads each refused row's current state from the source through the same
+key-scoped load path as `resnapshot` (mapping, projections, transforms,
+children, aggregates, index template, and routing), instead of resubmitting the
+old stored payload or version. If the row now maps to a different routing or
+index than the reject recorded, or if it is gone from the source, the stale
+location is deleted with version protection. A reject is cleared only once the
+target confirms the write (and any old-location delete). New rejects store their
+source table; if an older reject without one lives in an index fed by more than
+one table, replay refuses until you pass `--table <schema.table>`. Anything
+still refused is reported and left in place.
 
 Two things this deliberately does not do. It does not acknowledge a position
 before the document behind it is either written or recorded — if the quarantine
@@ -585,10 +591,31 @@ pg2osync resnapshot -c pg2osync.toml --table public.users
 pg2osync resnapshot -c pg2osync.toml --table public.users --where "tenant_id = 42"
 ```
 
-Safe to run while the pipeline is streaming, and it never moves the checkpoint —
-its rows carry the version of the position they were read at, so a change
-committed after that wins as it always does. Use it after a mapping change, or after fixing something
-that wrote a wrong value.
+On non-templated versioned targets that keep delete tombstones (OpenSearch,
+Elasticsearch, Quorix), `resnapshot` can run while the pipeline is streaming,
+and it never moves the checkpoint: its rows carry the version of the position
+they were read at, so a change committed after that wins. It reads
+`index.gc_deletes` from the index settings and enforces a per-page deadline of
+half that window; if a page expires, `resnapshot` stops immediately with a
+non-zero exit naming the table and key range, warning that a late write may
+have brought back rows deleted meanwhile. Running `resnapshot` again does not
+remove such a document. Stop the pipeline and rebuild the index with
+`pg2osync reindex --table … --alias …`, which works for PostgreSQL and MySQL,
+and use a smaller `load_chunk_rows` for the next `resnapshot`.
+
+`resnapshot` holds the stream lease, so the pipeline has to be stopped, for
+templated tables, when `index.gc_deletes` is unknown or shorter than two seconds,
+and on targets without delete tombstones such as PostgreSQL, Meilisearch, and
+Qdrant.
+
+One limit is shared by every writer that uses external versions: a bulk request
+that lost its connection, was repeated with success, and stayed queued inside the
+target for longer than `index.gc_deletes` (60 seconds by default) can still bring
+back a row that was deleted in between. On a target that stalls that long, raise
+`index.gc_deletes` on the index.
+
+Use `resnapshot` after a mapping change, or after fixing something that wrote a
+wrong value.
 
 Three things it does not do:
 
@@ -721,6 +748,12 @@ generation 0, which only costs time while the checkpoint's `position` has no
 `;base=` part. With one, every write 1.x makes is versioned below what the
 target holds and refused without an error, so the index goes stale; going back
 then needs fresh index names under `[sync]`. See
+[Upgrades and rollbacks](deployment.md#upgrades-and-rollbacks).
+
+Upgrading from or rolling back to `2.0.1` must stop the old version first
+(scale to `0` replicas before starting the new version): no `2.0.1` instance
+may run alongside a newer instance, because `2.0.1` writes its lease
+unconditionally without compare-and-swap. See
 [Upgrades and rollbacks](deployment.md#upgrades-and-rollbacks).
 
 ## Performance

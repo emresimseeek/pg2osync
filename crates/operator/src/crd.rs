@@ -148,12 +148,84 @@ fn valid_file_stem(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn url_has_userinfo(url: &str) -> bool {
+    let after_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    authority.contains('@')
+}
+
+pub(crate) fn check_toml_credentials(file: &str, value: &toml::Value) -> Result<(), Invalid> {
+    walk_toml_credentials(file, "", value)
+}
+
+fn walk_toml_credentials(file: &str, section: &str, value: &toml::Value) -> Result<(), Invalid> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, entry) in table {
+                let path = if section.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{section}.{key}")
+                };
+                if CREDENTIAL_KEYS.contains(&key.as_str()) {
+                    return Err(Invalid(format!(
+                        "{file}: [{section}] sets {key} inline. Put it in a Secret listed under \
+                         spec.secretRefs and name the variable with {key}_env instead"
+                    )));
+                }
+                if key == "url" {
+                    if section == "source" {
+                        return Err(Invalid(format!(
+                            "{file}: [source] url carries the password. Put the connection string \
+                             in a Secret listed under spec.secretRefs and name it with url_env"
+                        )));
+                    }
+                    if let Some(url) = entry.as_str()
+                        && url_has_userinfo(url)
+                    {
+                        return Err(Invalid(format!(
+                            "{file}: {path} contains credentials in the URL. Put the URL in a \
+                             Secret listed under spec.secretRefs and name it with url_env, or use \
+                             username with password_env"
+                        )));
+                    }
+                }
+                walk_toml_credentials(file, &path, entry)?;
+            }
+            Ok(())
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                walk_toml_credentials(file, section, item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_credentials(file: &str, section: &str, table: &Table) -> Result<(), Invalid> {
-    for key in table.keys() {
+    for (key, value) in table {
         if CREDENTIAL_KEYS.contains(&key.as_str()) {
             return Err(Invalid(format!(
                 "{file}: [{section}] {key} is a credential. Put it in a Secret listed under \
                  spec.secretRefs and name the variable with {key}_env"
+            )));
+        }
+        if key == "url"
+            && let Some(url) = value.as_str()
+            && url_has_userinfo(url)
+        {
+            return Err(Invalid(format!(
+                "{file}: [{section}] url contains credentials in the URL. Put the URL in a Secret \
+                 listed under spec.secretRefs and name it with url_env, or use username with \
+                 password_env"
             )));
         }
     }
@@ -193,22 +265,12 @@ impl ConfigTree {
                  listed under spec.secretRefs and name it with url_env"
             )));
         }
-        // extraConfig is raw TOML the operator never parses, so this is a
-        // textual check: it catches the obvious mistake without pretending the
-        // operator understands the block.
+        // Parse extraConfig as TOML so quoted keys, escaped names, dotted
+        // paths, and inline tables cannot bypass the credential checks.
         if let Some(extra) = &self.extra_config {
-            for line in extra.lines() {
-                let Some((key, _)) = line.split_once('=') else {
-                    continue;
-                };
-                let key = key.trim();
-                if CREDENTIAL_KEYS.contains(&key) {
-                    return Err(Invalid(format!(
-                        "{file}: extraConfig sets {key} inline. Name the environment variable \
-                         with {key}_env instead"
-                    )));
-                }
-            }
+            let parsed: toml::Value = toml::from_str(extra)
+                .map_err(|e| Invalid(format!("{file}: extraConfig is not valid TOML: {e}")))?;
+            check_toml_credentials(file, &parsed)?;
         }
         Ok(())
     }
@@ -299,6 +361,42 @@ mod tests {
         }));
         let err = spec.files().expect_err("extraConfig is scanned too");
         assert!(err.0.contains("api_key_env"), "{err}");
+    }
+
+    #[test]
+    fn userinfo_in_target_url_is_refused_while_at_in_path_is_allowed() {
+        for bad in [
+            "http://user:pass@os:9200",
+            "https://token@os:9200/search",
+            "http://user:p@ss@os:9200",
+        ] {
+            let s = spec(serde_json::json!({
+                "orders": { "target": { "url": bad } }
+            }));
+            assert!(s.files().is_err(), "{bad} must be refused");
+        }
+        let ok = spec(serde_json::json!({
+            "orders": { "target": { "url": "http://os:9200/idx?contact=a@b.com" } }
+        }));
+        assert!(ok.files().is_ok());
+    }
+
+    #[test]
+    fn quoted_dotted_inline_and_invalid_toml_in_extra_config_are_refused() {
+        let cases = [
+            "[target]\n\"password\" = \"hunter2\"\n",
+            "[target]\n'api_key' = \"live\"\n",
+            "target.password = \"hunter2\"\n",
+            "target = { url = \"http://u:p@os:9200\" }\n",
+            "[source]\nurl = \"postgres://u:p@db/appdb\"\n",
+            "[target\nunclosed = 1\n",
+        ];
+        for extra in cases {
+            let s = spec(serde_json::json!({
+                "orders": { "extraConfig": extra }
+            }));
+            assert!(s.files().is_err(), "extraConfig must be refused: {extra}");
+        }
     }
 
     #[test]

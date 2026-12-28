@@ -20,6 +20,17 @@ pub struct Metrics {
     /// the pipeline, so it is worth being able to see how many there are.
     pub toast_readbacks_total: AtomicU64,
     pub sink_errors_total: AtomicU64,
+    /// HTTP 401/403 failures returned by the target sink.
+    pub sink_auth_errors_total: AtomicU64,
+    /// 1 while the sink is failing authentication/authorization, which makes
+    /// `/healthz/<name>` return 503 so probes reflect a bad credential.
+    sink_auth_failed: AtomicBool,
+    /// True once a stream runs with a lease holder; gates `pg2osync_lease_state`.
+    lease_tracked: AtomicBool,
+    /// Current lease state (`LeaseState` code).
+    lease_state: AtomicU8,
+    /// Holder name this pipeline is waiting on before taking the lease.
+    lease_waiting_for: Mutex<Option<String>>,
     /// Documents the target refused and that were recorded rather than written.
     /// Non-zero means data is in the quarantine store and not in the index.
     pub rejected_total: AtomicU64,
@@ -114,7 +125,34 @@ impl SourceState {
         Self::Halted,
         Self::Stopped,
     ];
+}
 
+/// Lease ownership state exported as `pg2osync_lease_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LeaseState {
+    /// Initial lease write has not succeeded yet.
+    Pending = 0,
+    /// Lease is renewed inside its deadline and writes are allowed.
+    Held = 1,
+    /// Renewal missed its deadline; writes are stopped until reclaimed.
+    Fenced = 2,
+    /// Another pipeline took over the lease; this pipeline must stop.
+    Lost = 3,
+}
+
+impl LeaseState {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Held,
+            2 => Self::Fenced,
+            3 => Self::Lost,
+            _ => Self::Pending,
+        }
+    }
+}
+
+impl SourceState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Starting => "starting",
@@ -221,6 +259,43 @@ impl Metrics {
         self.state.store(state.code(), Ordering::Relaxed);
     }
 
+    pub fn set_sink_auth_failed(&self, failed: bool) {
+        self.sink_auth_failed.store(failed, Ordering::Relaxed);
+    }
+
+    pub fn sink_auth_failed(&self) -> bool {
+        self.sink_auth_failed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_lease_state(&self, state: LeaseState) {
+        self.lease_tracked.store(true, Ordering::Relaxed);
+        self.lease_state.store(state as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_lease_waiting(&self, waiting_for: Option<&str>) {
+        *self
+            .lease_waiting_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = waiting_for.map(str::to_string);
+    }
+
+    pub fn lease_waiting_for(&self) -> Option<String> {
+        self.lease_waiting_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn lease_state(&self) -> Option<LeaseState> {
+        if self.lease_tracked.load(Ordering::Relaxed) {
+            Some(LeaseState::from_code(
+                self.lease_state.load(Ordering::Relaxed),
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn state(&self) -> SourceState {
         SourceState::from_code(self.state.load(Ordering::Relaxed))
     }
@@ -271,6 +346,51 @@ impl Metrics {
             &src,
             self.sink_errors_total.load(Ordering::Relaxed),
         );
+        out.push(
+            "pg2osync_sink_auth_errors_total",
+            "Sink authentication or authorization failures (HTTP 401/403)",
+            "counter",
+            &src,
+            self.sink_auth_errors_total.load(Ordering::Relaxed),
+        );
+        out.push(
+            "pg2osync_sink_auth_failed",
+            "1 while the sink is failing authentication or authorization, 0 otherwise",
+            "gauge",
+            &src,
+            u8::from(self.sink_auth_failed.load(Ordering::Relaxed)),
+        );
+        if self.lease_tracked.load(Ordering::Relaxed) {
+            out.push(
+                "pg2osync_lease_state",
+                "Lease state: 0=pending, 1=held, 2=fenced, 3=lost",
+                "gauge",
+                &src,
+                self.lease_state.load(Ordering::Relaxed),
+            );
+            let waiting = self.lease_waiting_for();
+            match waiting {
+                Some(holder) => {
+                    let escaped = holder.replace('\\', "\\\\").replace('"', "\\\"");
+                    out.push(
+                        "pg2osync_lease_waiting",
+                        "1 while waiting for another pipeline's lease to stop moving, 0 otherwise",
+                        "gauge",
+                        &format!("{src},holder=\"{escaped}\""),
+                        1,
+                    );
+                }
+                None => {
+                    out.push(
+                        "pg2osync_lease_waiting",
+                        "1 while waiting for another pipeline's lease to stop moving, 0 otherwise",
+                        "gauge",
+                        &src,
+                        0,
+                    );
+                }
+            }
+        }
         out.push(
             "pg2osync_rejected_total",
             "Documents the target refused that were quarantined instead of written",
@@ -547,6 +667,36 @@ impl Registry {
             .map(|(_, metrics)| metrics.state())
     }
 
+    /// Whether one source is currently reporting a sink authentication failure.
+    pub fn auth_failed_of(&self, name: &str) -> Option<bool> {
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, metrics)| metrics.sink_auth_failed())
+    }
+
+    /// Current lease state of one source, when tracked.
+    pub fn lease_state_of(&self, name: &str) -> Option<LeaseState> {
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, _)| known == name)
+            .and_then(|(_, metrics)| metrics.lease_state())
+    }
+
+    /// Holder name one source is waiting on before taking the lease.
+    pub fn lease_waiting_of(&self, name: &str) -> Option<String> {
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, _)| known == name)
+            .and_then(|(_, metrics)| metrics.lease_waiting_for())
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.sources
             .lock()
@@ -577,6 +727,21 @@ fn respond(request: &str, token: Option<&str>, registry: &Registry) -> Response 
         return Response::text("200 OK", "ok");
     }
     if let Some(name) = path.strip_prefix("/healthz/") {
+        if registry.auth_failed_of(name) == Some(true) {
+            return Response::text("503 Service Unavailable", "sink_auth_failed");
+        }
+        match registry.lease_state_of(name) {
+            Some(LeaseState::Fenced) => {
+                return Response::text("503 Service Unavailable", "lease_fenced");
+            }
+            Some(LeaseState::Lost) => {
+                return Response::text("503 Service Unavailable", "lease_lost");
+            }
+            Some(LeaseState::Pending) if registry.lease_waiting_of(name).is_some() => {
+                return Response::text("503 Service Unavailable", "lease_waiting");
+            }
+            Some(LeaseState::Pending | LeaseState::Held) | None => {}
+        }
         return match registry.state_of(name) {
             Some(state) if state.is_live() => Response::text("200 OK", state.as_str()),
             Some(state) => Response::text("503 Service Unavailable", state.as_str()),
@@ -641,7 +806,6 @@ impl Response {
 /// `/healthz/<name>` is ever authenticated: a probe has nowhere to keep a
 /// token, and a health check that fails closed restarts a healthy pipeline.
 pub async fn serve(bind: &str, registry: Arc<Registry>, token: Option<String>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -659,25 +823,56 @@ pub async fn serve(bind: &str, registry: Arc<Registry>, token: Option<String>) {
              keep the port on an internal network.");
     }
     tracing::info!(target: "pg2osync::metrics", "metrics listening on http://{bind}/metrics");
+    serve_listener(
+        listener,
+        registry,
+        token,
+        crate::http::MAX_CONNECTIONS,
+        crate::http::READ_TIMEOUT,
+        crate::http::WRITE_TIMEOUT,
+    )
+    .await;
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    registry: Arc<Registry>,
+    token: Option<String>,
+    max_connections: usize,
+    read_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let token = token.map(std::sync::Arc::new);
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(sock);
             continue;
         };
         let registry = registry.clone();
         let token = token.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut buf = [0u8; 2048];
-            let Ok(read) = sock.read(&mut buf).await else {
+            let Ok(Ok(read)) = tokio::time::timeout(read_timeout, sock.read(&mut buf)).await else {
                 return;
             };
+            if read == 0 {
+                return;
+            }
             let request = String::from_utf8_lossy(&buf[..read]);
             let response = respond(
                 &request,
                 token.as_deref().map(String::as_str),
                 registry.as_ref(),
             );
-            let _ = sock.write_all(response.render().as_bytes()).await;
+            let _ =
+                tokio::time::timeout(write_timeout, sock.write_all(response.render().as_bytes()))
+                    .await;
         });
     }
 }
@@ -934,5 +1129,117 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn sink_auth_failure_turns_readiness_503_until_recovered() {
+        let registry = Registry::default();
+        let metrics = registry.register("orders");
+        metrics.set_state(SourceState::Streaming);
+        assert_eq!(
+            respond(&get("/healthz/orders", ""), None, &registry).status,
+            "200 OK"
+        );
+        metrics
+            .sink_auth_errors_total
+            .fetch_add(1, Ordering::Relaxed);
+        metrics.set_sink_auth_failed(true);
+        let resp = respond(&get("/healthz/orders", ""), None, &registry);
+        assert_eq!(resp.status, "503 Service Unavailable");
+        assert!(resp.body.contains("sink_auth_failed"), "{}", resp.body);
+        let out = metrics.render("orders");
+        assert!(out.contains("pg2osync_sink_auth_errors_total{source=\"orders\"} 1"));
+        assert!(out.contains("pg2osync_sink_auth_failed{source=\"orders\"} 1"));
+
+        metrics.set_sink_auth_failed(false);
+        assert_eq!(
+            respond(&get("/healthz/orders", ""), None, &registry).status,
+            "200 OK"
+        );
+    }
+
+    #[test]
+    fn lease_fenced_and_lost_turn_readiness_503_and_export_state() {
+        let registry = Registry::default();
+        let metrics = registry.register("orders");
+        metrics.set_state(SourceState::Streaming);
+        metrics.set_lease_state(LeaseState::Held);
+        assert_eq!(
+            respond(&get("/healthz/orders", ""), None, &registry).status,
+            "200 OK"
+        );
+        assert!(
+            metrics
+                .render("orders")
+                .contains("pg2osync_lease_state{source=\"orders\"} 1")
+        );
+
+        metrics.set_lease_state(LeaseState::Fenced);
+        let resp = respond(&get("/healthz/orders", ""), None, &registry);
+        assert_eq!(resp.status, "503 Service Unavailable");
+        assert!(resp.body.contains("lease_fenced"), "{}", resp.body);
+        assert!(
+            metrics
+                .render("orders")
+                .contains("pg2osync_lease_state{source=\"orders\"} 2")
+        );
+
+        metrics.set_lease_state(LeaseState::Lost);
+        let resp = respond(&get("/healthz/orders", ""), None, &registry);
+        assert_eq!(resp.status, "503 Service Unavailable");
+        assert!(resp.body.contains("lease_lost"), "{}", resp.body);
+
+        metrics.set_lease_state(LeaseState::Held);
+        assert_eq!(
+            respond(&get("/healthz/orders", ""), None, &registry).status,
+            "200 OK"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_listener_limits_connections_and_times_out_idle_clients() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(
+            listener,
+            Arc::new(Registry::default()),
+            None,
+            1,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        ));
+
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        // Dropping an accepted socket with unread data sends EOF or RST.
+        let closed = match second.read(&mut buf).await {
+            Ok(0) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        };
+        assert!(closed, "connection over max_connections must be closed");
+
+        let n = tokio::time::timeout(Duration::from_secs(1), idle.read(&mut buf))
+            .await
+            .expect("idle client must time out")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok.write_all(b"GET /healthz HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        ok.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+
+        server.abort();
     }
 }

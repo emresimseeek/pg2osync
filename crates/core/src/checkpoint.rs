@@ -57,17 +57,23 @@ pub struct Lease {
     /// When it was last refreshed, epoch seconds by the holder's clock. Shown,
     /// never compared.
     pub refreshed_at_epoch: u64,
+    /// True once the holder released this lease on a clean shutdown, so a
+    /// restart can acquire immediately while a missing lease document on an
+    /// existing stream still waits out the fence window.
+    pub released: bool,
 }
 
 impl Lease {
     /// Whether `later` shows a pipeline alive since `earlier` was read.
     ///
-    /// One that cleared its lease in between stopped cleanly, so only a lease
-    /// that is there now and differs is evidence.
+    /// One that released or cleared its lease in between stopped cleanly, so
+    /// only an unreleased lease that is there now and differs is evidence.
     pub fn moved(earlier: Option<&Lease>, later: Option<&Lease>) -> bool {
         match (earlier, later) {
             (_, None) => false,
+            (_, Some(l)) if l.released => false,
             (None, Some(_)) => true,
+            (Some(a), Some(_)) if a.released => true,
             (Some(a), Some(b)) => a.run != b.run || a.counter != b.counter,
         }
     }
@@ -89,6 +95,7 @@ mod tests {
             interval_ms: 5_000,
             holder: "a".into(),
             refreshed_at_epoch: 1,
+            released: false,
         }
     }
 

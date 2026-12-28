@@ -206,8 +206,14 @@ a projection must not be able to move a document to another shard — and NULL,
 missing or empty halts, since the target rejects an empty routing and a silent
 fallback to the default shard would hide the document from every routed query.
 A routing column can change, which makes it identity's twin: the document is
-written under the new routing and deleted under the old, through the same
-comparison a changed `id` or a changed index template goes through, and a
+deleted under the old routing and written under the new inside the same bulk
+request, checkpointed only after both. When both routings fall on the same
+shard (always with one primary shard), writing first and deleting second with
+the same `external_gte` version deletes the new document. A crash between the
+two leaves the batch uncheckpointed, so replay writes the new document again.
+Changed `id`s and changed indices target different documents, so they keep
+write-first, delete-second. Concurrent batches with `write_concurrency > 1`
+drain before starting another batch that touches the same `(index, id)`. A
 non-key routing column therefore needs `REPLICA IDENTITY FULL` for the same
 reason a non-key `id` does. Refused together with `join`, which already owns
 the child's shard; refused on Meilisearch, which ignores routing. `reconcile`
@@ -267,9 +273,11 @@ is reported and left; removing an index is a decision about the cluster. A
 live row that cannot render a name is where the stream halts, and reconcile
 stops there too rather than guess where its document belongs. `--delete`
 removes nothing until every matching index has been walked, so a walk that
-stops partway deletes nothing at all; what it found then goes out as one bulk
-request, which the target can still apply only in part. The deletes are
-unversioned and idempotent, so running reconcile again finishes the job.
+stops partway deletes nothing at all. Right before deleting, it queries the
+source once more for the candidate keys to spare rows that became live while
+the scan ran, and deletes the remaining candidates with `if_seq_no` and
+`if_primary_term` from the scan so a document updated or re-inserted in the
+meantime is left alone. Any permanent refusal exits with an error.
 
 Every index, fixed or templated, is paged with `search_after`, which resumes
 strictly after a key, and the key column need not be unique within an index:
@@ -929,11 +937,45 @@ that is running does. A clean shutdown clears it, which makes the wait the only
 cost of a stopped one. The refresh runs on a sink of its own, beside the
 replication path rather than in it: one mutex-guarded connection shared with the
 writes would queue the refresh behind a long batch and make a busy pipeline look
-stopped. A refresh that fails is logged and retried and never stops the
-pipeline, since the lease is only evidence for another command. An expiry time
-instead of a counter was rejected because it compares two hosts' clocks, and a
-lock that refuses to start a second pipeline because the lease is only a
-signal, not a mutual exclusion the target could enforce. Meilisearch keeps its
+stopped. A writer acquires, renews, and releases its lease conditionally rather than
+with unconditional overwrites or deletes: `op_type=create` and
+`if_seq_no` / `if_primary_term` on OpenSearch, Quorix, and Elasticsearch;
+`INSERT ... ON CONFLICT DO NOTHING` and `UPDATE`/`DELETE ... WHERE` on
+PostgreSQL. If another run already holds the lease, a starting instance stays
+not-ready (`503 lease_waiting`, `pg2osync_lease_waiting = 1`) and writes
+nothing until that run's counter has not moved for `wait_for(interval)` (`18s`
+at the `5s` default), measured on its own monotonic clock. Because Qdrant
+v1.15.1 lacks `update_filter` (v1.16) and `update_mode` (v1.17), and
+Meilisearch has no REST CAS over its local lease file, those two targets use
+exclusive create on absence (Meilisearch) and read-check-write with a 50ms
+delayed second read on updates, leaving a narrow non-atomic window. A writer
+stops mutating the target if its lease cannot be renewed within three
+intervals (`15s` at the `5s` default, with attempts capped at `2s` and `1s`
+retry delay so several attempts fit before fencing), strictly shorter than the
+reader's `18s` wait (`3.6 * interval`). Every mutating sink call checks the
+monotonic elapsed time since the last successful renewal so a process that wakes
+from a pause refuses to write even before the refresher task is scheduled.
+Fencing is a recoverable state, not a terminal exit: while fenced,
+`pg2osync_lease_state` reports `2`, `/healthz/<name>` returns `503`
+(`lease_fenced`), and the run loop waits without burning reconnect retries. As
+soon as the target answers again, the holder reads the lease with its
+concurrency token (`if_seq_no` / `if_primary_term`, or `op_type=create` when
+absent). If it is still ours or absent, it reclaims conditionally, bumps the
+attempt generation so in-flight work is discarded, logs recovery once, and
+resumes from the durable checkpoint without restarting the process. If another
+owner holds the lease, it marks `pg2osync_lease_state` as `3` (`lease_lost`),
+logs once, never deletes the new owner's lease, and stops with a non-zero exit
+and no reconnect loop. On targets without external versions
+(`!orders_by_version()`), `resnapshot` checks the lease before writing so it
+cannot overwrite newer streamed documents. Earlier versions either logged failed
+renewals without stopping writes or fenced permanently after a single slow
+attempt. Remaining limits: an HTTP request already dispatched before a pause
+can still land after the lease window passes because search targets do not
+offer atomic server-side fencing tokens; a VM suspend that freezes the
+monotonic clock is outside what a process can detect; and an expiry time
+compared across hosts' clocks is still rejected because clock skew would make
+live pipelines look dead or dead ones look live. A lock that refuses to start
+a second pipeline is also not enforced by the target. Meilisearch keeps its
 lease in a file beside its checkpoint file, so there it is visible only to a
 command run against the same state directory, which is the reach that target's
 checkpoint already has.
@@ -1929,3 +1971,9 @@ dependencies move, and every entry in [`.cargo/audit.toml`](https://github.com/e
 carries the argument for why the advisory does not reach this binary — for the
 `rsa` sidechannel, that the process holds no private key to leak. An advisory
 with no such argument is a bug to fix, not a line to add there.
+
+**`reconcile --delete` runs without the stream lease.** It re-checks every
+candidate against PostgreSQL immediately before deleting and uses conditional
+deletion (`if_seq_no` and `if_primary_term`), refusing targets that do not
+supply them, so a row re-inserted or updated while reconciling survives beside
+a running pipeline.

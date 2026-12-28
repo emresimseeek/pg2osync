@@ -278,7 +278,7 @@ CLEANUP_CONTAINERS=""
 cleanup_containers() {
   [ -n "$CLEANUP_CONTAINERS" ] || return 0
   # shellcheck disable=SC2086
-  docker rm -f $CLEANUP_CONTAINERS > /dev/null 2>&1 || true
+  docker rm -fv $CLEANUP_CONTAINERS > /dev/null 2>&1 || true
   CLEANUP_CONTAINERS=""
 }
 
@@ -291,7 +291,7 @@ cleanup_cell() {
   ids=$(docker ps -aq --filter "name=^$1-" 2> /dev/null || true)
   [ -n "$ids" ] || return 0
   # shellcheck disable=SC2086
-  docker rm -f $ids > /dev/null 2>&1 || true
+  docker rm -fv $ids > /dev/null 2>&1 || true
 }
 
 cleanup_run() {
@@ -585,7 +585,7 @@ mysql_stack_up() {
   image=$(container_image mysql-test)
   if [ -n "$state" ] && [ "$image" != "$MYSQL_IMAGE" ]; then
     echo "the container 'mysql-test' runs $image, but ci.yml runs $MYSQL_IMAGE."
-    echo "Remove it and run again:  docker rm -f mysql-test"
+    echo "Remove it and run again:  docker rm -fv mysql-test"
     return 1
   fi
   case "$state" in

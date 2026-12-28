@@ -69,11 +69,18 @@ pub fn render_tree(tree: &ConfigTree) -> String {
 /// Every file the spec renders to, keyed by the ConfigMap key that carries it
 /// — which is also the file name `run --config-dir` reads.
 pub fn render_files(spec: &Pg2osyncSpec) -> Result<BTreeMap<String, String>, Invalid> {
-    Ok(spec
-        .files()?
-        .into_iter()
-        .map(|(name, tree)| (format!("{name}.toml"), render_tree(tree)))
-        .collect())
+    let mut rendered = BTreeMap::new();
+    for (name, tree) in spec.files()? {
+        let body = render_tree(tree);
+        // Re-check the assembled TOML so quoted keys in the tree or an
+        // extraConfig fragment continuing an earlier section cannot smuggle a
+        // credential into the ConfigMap.
+        let parsed: toml::Value = toml::from_str(&body)
+            .map_err(|e| Invalid(format!("{name}: rendered config is not valid TOML: {e}")))?;
+        crate::crd::check_toml_credentials(&name, &parsed)?;
+        rendered.insert(format!("{name}.toml"), body);
+    }
+    Ok(rendered)
 }
 
 #[cfg(test)]

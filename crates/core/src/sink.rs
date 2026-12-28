@@ -116,6 +116,10 @@ pub struct Rejection {
     /// position at all. Recorded so a quarantined document can still be
     /// accounted for against one.
     pub position: Option<Position>,
+    /// Source table (`schema.table`) that produced this operation, when known.
+    /// Used by `rejects --replay` to pick the right table in a shared index
+    /// without guessing.
+    pub source_table: Option<String>,
     /// The operation itself, which is what makes a replay possible at all.
     pub op: DocumentOp,
 }
@@ -202,10 +206,93 @@ fn head_and_tail(pattern: &str) -> Option<(&str, &str)> {
     Some((pattern.split_once('*')?.0, pattern.rsplit_once('*')?.1))
 }
 
+/// One document returned by `scan_keys_guarded`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannedKey {
+    pub id: String,
+    pub key: Value,
+    pub routing: Option<String>,
+    /// `(seq_no, primary_term)` when the target supplies optimistic concurrency
+    /// tokens so a later delete cannot remove a modified or re-inserted doc.
+    pub concurrency: Option<(u64, u64)>,
+}
+
+/// A delete guarded by the target's `_seq_no` and `_primary_term`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalDelete {
+    pub index: String,
+    pub id: String,
+    pub routing: Option<String>,
+    pub if_seq_no: u64,
+    pub if_primary_term: u64,
+}
+
+/// Outcome of `delete_if_unchanged`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionalDeleteOutcome {
+    pub deleted: usize,
+    /// Documents left untouched because `_seq_no`/`_primary_term` changed.
+    pub conflicts: usize,
+    /// `(index, id, reason)` for deletes refused permanently.
+    pub rejected: Vec<(String, String, String)>,
+}
+
 /// Index settings put aside while an initial load runs, so they can be put
 /// back afterwards. Opaque to the engine: only the sink knows what it saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkLoadSettings(pub Vec<(String, Option<String>, Option<String>)>);
+
+/// Callback fired on sink auth failures (`Some(reason)`) and recovery (`None`).
+pub type AuthErrorObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+/// Boxed future resolving when the lease stops being valid for an in-flight write.
+pub type LostFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = CoreError> + Send + 'static>>;
+
+/// Guard checked before every mutating request and awaited alongside it so
+/// healthy long requests survive renewals while fenced or lost leases cancel
+/// immediately.
+#[derive(Clone)]
+pub struct WriteGuard {
+    check: std::sync::Arc<dyn Fn() -> Result<(), CoreError> + Send + Sync>,
+    wait_lost: std::sync::Arc<dyn Fn() -> LostFuture + Send + Sync>,
+}
+
+impl WriteGuard {
+    pub fn new(
+        check: impl Fn() -> Result<(), CoreError> + Send + Sync + 'static,
+        wait_lost: impl Fn() -> LostFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            check: std::sync::Arc::new(check),
+            wait_lost: std::sync::Arc::new(wait_lost),
+        }
+    }
+
+    pub fn from_check(check: impl Fn() -> Result<(), CoreError> + Send + Sync + 'static) -> Self {
+        Self::new(check, || Box::pin(std::future::pending()))
+    }
+
+    pub fn check(&self) -> Result<(), CoreError> {
+        (self.check)()
+    }
+
+    pub fn wait_lost(&self) -> LostFuture {
+        (self.wait_lost)()
+    }
+}
+
+/// Optimistic concurrency token returned with a guarded lease read or write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseToken {
+    /// Lucene document version pair (`_seq_no`, `_primary_term`).
+    SeqNo { seq_no: u64, primary_term: u64 },
+    /// SQL row match `(lease_run, lease_counter)`.
+    Sql { run: String, counter: u64 },
+    /// Non-atomic snapshot `(lease_run, lease_counter)` for targets without
+    /// conditional writes (Qdrant v1.15.1, local Meilisearch lease file).
+    Snapshot { run: String, counter: u64 },
+}
 
 #[async_trait::async_trait]
 pub trait Sink: Send + Sync {
@@ -264,6 +351,16 @@ pub trait Sink: Send + Sync {
     ) {
     }
 
+    /// Notify the engine immediately when the sink hits or recovers from an
+    /// HTTP 401/403 error during retries, so readiness turns 503 before the
+    /// retry budget runs out.
+    fn set_auth_error_observer(&self, _observer: AuthErrorObserver) {}
+
+    /// Install a lease guard checked before every mutating request (including
+    /// retry attempts and split halves), capping each request timeout to the
+    /// remaining lease window.
+    fn set_write_guard(&self, _guard: WriteGuard) {}
+
     /// Make everything written so far visible to search.
     ///
     /// A write that the sink has accepted is not necessarily searchable yet;
@@ -307,6 +404,41 @@ pub trait Sink: Send + Sync {
     ) -> Result<Vec<(String, Value, Option<String>)>, CoreError> {
         Err(CoreError::Sink(
             "this target cannot page an index in key order".into(),
+        ))
+    }
+
+    /// Like `scan_keys`, also returning each document's `(seq_no, primary_term)`
+    /// when the target supports optimistic concurrency control.
+    async fn scan_keys_guarded(
+        &self,
+        index: &str,
+        key_field: &str,
+        only: Option<(&str, &str)>,
+        after: Option<&Value>,
+        size: usize,
+    ) -> Result<Vec<ScannedKey>, CoreError> {
+        self.scan_keys(index, key_field, only, after, size)
+            .await
+            .map(|page| {
+                page.into_iter()
+                    .map(|(id, key, routing)| ScannedKey {
+                        id,
+                        key,
+                        routing,
+                        concurrency: None,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Delete documents only if their `_seq_no` and `_primary_term` still match
+    /// the scan. A conflict leaves the newer document in place.
+    async fn delete_if_unchanged(
+        &self,
+        _deletes: Vec<ConditionalDelete>,
+    ) -> Result<ConditionalDeleteOutcome, CoreError> {
+        Err(CoreError::Sink(
+            "this target cannot guard deletes with seq_no and primary_term".into(),
         ))
     }
 
@@ -406,6 +538,16 @@ pub trait Sink: Send + Sync {
         ))
     }
 
+    /// The index's `index.gc_deletes` setting (how long a delete tombstone
+    /// protects against an older `external_gte` upsert), or `None` when the
+    /// target does not expose or report one.
+    async fn index_gc_deletes(
+        &self,
+        _index: &str,
+    ) -> Result<Option<std::time::Duration>, CoreError> {
+        Ok(None)
+    }
+
     /// Whether this target decides between two writes of one document by the
     /// version they carry rather than by which arrived last.
     ///
@@ -416,6 +558,14 @@ pub trait Sink: Send + Sync {
     /// second, so concurrency is refused there at startup instead of quietly
     /// reordering writes.
     fn orders_by_version(&self) -> bool {
+        true
+    }
+
+    /// Whether this target provides atomic compare-and-swap for the stream
+    /// lease document (true on OpenSearch, Quorix, Elasticsearch and
+    /// PostgreSQL; false on Qdrant and Meilisearch, which support a single
+    /// instance per stream only).
+    fn supports_atomic_lease(&self) -> bool {
         true
     }
 
@@ -433,43 +583,22 @@ pub trait Sink: Send + Sync {
 
     /// Whether this target can durably record a rejected document.
     ///
-    /// Checked at startup so a pipeline configured to quarantine against a
-    /// target that cannot fails immediately rather than at the first bad
-    /// document.
-    fn can_quarantine(&self) -> bool {
-        false
-    }
+    /// Required (no default) so wrapper sinks cannot silently report the wrong
+    /// capability.
+    fn can_quarantine(&self) -> bool;
 
     /// Record documents the target refused, durably, before their position is
-    /// acknowledged.
-    ///
-    /// The default is an error and not success on purpose: a silent no-op here
-    /// is indistinguishable from losing the document, which is the whole failure
-    /// this exists to prevent.
-    async fn quarantine(&self, _rejected: &[Rejection]) -> Result<(), CoreError> {
-        Err(CoreError::Sink(
-            "this target cannot record a rejected document; \
-             set on_permanent_rejection = \"halt\""
-                .into(),
-        ))
-    }
+    /// acknowledged. Required (no default) so wrapper sinks cannot silently
+    /// refuse or drop quarantine writes.
+    async fn quarantine(&self, rejected: &[Rejection]) -> Result<(), CoreError>;
 
-    /// Quarantined documents, newest first, with the total held.
-    ///
-    /// The total comes back with the page so a caller can bound itself against
-    /// the whole store without asking twice.
-    async fn list_rejects(&self, _limit: usize) -> Result<(Vec<StoredReject>, u64), CoreError> {
-        Err(CoreError::Sink(
-            "this target holds no quarantined documents".into(),
-        ))
-    }
+    /// Quarantined documents, newest first, with the total held. Required (no
+    /// default) so wrapper sinks cannot silently claim the target holds none.
+    async fn list_rejects(&self, limit: usize) -> Result<(Vec<StoredReject>, u64), CoreError>;
 
-    /// Forget one quarantined document, once it has been dealt with.
-    async fn clear_reject(&self, _id: &str) -> Result<(), CoreError> {
-        Err(CoreError::Sink(
-            "this target holds no quarantined documents".into(),
-        ))
-    }
+    /// Forget one quarantined document, once it has been dealt with. Required
+    /// (no default) so wrapper sinks must explicitly forward it.
+    async fn clear_reject(&self, id: &str) -> Result<(), CoreError>;
 
     /// Read a small named state document from the target.
     ///
@@ -520,6 +649,32 @@ pub trait Sink: Send + Sync {
     /// Remove `stream`'s lease, on a clean shutdown; absent is success.
     async fn clear_lease(&self, stream: &crate::checkpoint::StreamId) -> Result<(), CoreError>;
 
+    /// Read `stream`'s lease together with an optimistic concurrency token
+    /// when the target offers one. Required (no default) so wrapper sinks cannot
+    /// silently downgrade CAS reads to non-atomic reads.
+    async fn read_lease_guarded(
+        &self,
+        stream: &crate::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError>;
+
+    /// Conditionally write `lease` if it still matches `expected`.
+    /// Required (no default) so wrapper sinks cannot silently downgrade CAS
+    /// writes to unconditional overwrites.
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError>;
+
+    /// Clear `stream`'s lease only if it is currently owned by `run`.
+    /// Required (no default) so wrapper sinks cannot silently downgrade
+    /// conditional deletes to unconditional deletes.
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &crate::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError>;
+
     /// The raw position text of a checkpoint 1.x left for `stream`, wherever
     /// 1.x kept it; `None` when there is none, or only a current one.
     ///
@@ -558,6 +713,62 @@ pub trait Sink: Send + Sync {
     /// it is never asked.
     async fn is_alias(&self, _name: &str) -> Result<bool, CoreError> {
         Ok(true)
+    }
+}
+
+/// Non-atomic snapshot fallback for sinks that lack native lease CAS
+/// (Qdrant v1.15.1, Meilisearch file store, and unit-test fakes).
+pub async fn read_lease_guarded_snapshot<S: Sink + ?Sized>(
+    sink: &S,
+    stream: &crate::checkpoint::StreamId,
+) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+    let lease = sink.read_lease(stream).await?;
+    let token = lease.as_ref().map(|l| LeaseToken::Snapshot {
+        run: l.run.clone(),
+        counter: l.counter,
+    });
+    Ok((lease, token))
+}
+
+/// Non-atomic check-then-write fallback for unit-test fakes without native CAS.
+pub async fn write_lease_if_unchanged_snapshot<S: Sink + ?Sized>(
+    sink: &S,
+    lease: &Lease,
+    expected: Option<&LeaseToken>,
+) -> Result<Option<LeaseToken>, CoreError> {
+    let current = sink.read_lease(&lease.stream).await?;
+    let matches = match (current.as_ref(), expected) {
+        (None, None) => true,
+        (
+            Some(cur),
+            Some(LeaseToken::Snapshot { run, counter } | LeaseToken::Sql { run, counter }),
+        ) => cur.run == *run && cur.counter == *counter,
+        _ => false,
+    };
+    if !matches {
+        return Ok(None);
+    }
+    sink.write_lease(lease).await?;
+    Ok(Some(LeaseToken::Snapshot {
+        run: lease.run.clone(),
+        counter: lease.counter,
+    }))
+}
+
+/// Non-atomic check-then-clear fallback for sinks and test fakes without native
+/// conditional lease delete.
+pub async fn clear_lease_if_owner_snapshot<S: Sink + ?Sized>(
+    sink: &S,
+    stream: &crate::checkpoint::StreamId,
+    run: &str,
+) -> Result<bool, CoreError> {
+    match sink.read_lease(stream).await? {
+        None => Ok(true),
+        Some(existing) if existing.run == run => {
+            sink.clear_lease(stream).await?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
     }
 }
 

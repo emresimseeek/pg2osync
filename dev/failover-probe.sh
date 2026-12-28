@@ -69,7 +69,7 @@ start_sync() {
 cleanup() {
   stop_sync
   # shellcheck disable=SC2086
-  docker rm -f "$PRIMARY" "$REPLICA" $OWN_OS > /dev/null 2>&1 || true
+  docker rm -fv "$PRIMARY" "$REPLICA" $OWN_OS > /dev/null 2>&1 || true
   rm -f "$CONFIG"
 }
 trap cleanup EXIT

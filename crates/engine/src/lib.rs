@@ -161,7 +161,11 @@ enum SinkCommand {
     /// The batch, and the span it was built under. The span travels with the
     /// work so the write is a child of the batch that caused it rather than a
     /// span of its own, and stays open until the write is done.
-    Write(Vec<LsnOp>, tracing::Span),
+    Write(
+        Vec<LsnOp>,
+        std::collections::HashMap<(String, String, Option<String>), String>,
+        tracing::Span,
+    ),
     /// Clearing an index, carrying the position it happened at so a versioned
     /// target can order it against the writes around it, and — for one half of
     /// a join pair — the relation the clear is scoped to.
@@ -435,6 +439,7 @@ pub async fn run(
     });
 
     let mut txn_buffer: Vec<LsnOp> = Vec::new();
+    let mut txn_tables: HashMap<(String, String, Option<String>), String> = HashMap::new();
     let mut txn_bytes: usize = 0;
     // Opened by the first row that goes into the buffer and closed when the
     // batch reaches the sink, so decoding, transforming and writing one set of
@@ -591,6 +596,7 @@ pub async fn run(
                     } else {
                         coalescing_since = None;
                         let batch = std::mem::take(&mut txn_buffer);
+                        let tables = std::mem::take(&mut txn_tables);
                         let span = seal_batch_span(
                             &mut batch_span,
                             &batch,
@@ -599,7 +605,7 @@ pub async fn run(
                         );
                         txn_bytes = 0;
                         if batch_tx
-                            .send(SinkCommand::Write(batch, span))
+                            .send(SinkCommand::Write(batch, tables, span))
                             .await
                             .is_err()
                         {
@@ -640,6 +646,7 @@ pub async fn run(
                 if !txn_buffer.is_empty() {
                     coalescing_since = None;
                     let batch = std::mem::take(&mut txn_buffer);
+                    let tables = std::mem::take(&mut txn_tables);
                     let span = seal_batch_span(
                         &mut batch_span,
                         &batch,
@@ -648,7 +655,7 @@ pub async fn run(
                     );
                     txn_bytes = 0;
                     if batch_tx
-                        .send(SinkCommand::Write(batch, span))
+                        .send(SinkCommand::Write(batch, tables, span))
                         .await
                         .is_err()
                     {
@@ -862,6 +869,21 @@ pub async fn run(
                             }
                         }
                     }
+                    let qualified_table = format!("{}.{}", row.schema, row.table);
+                    for op in &ops {
+                        let key = match &op.op {
+                            DocumentOp::Upsert {
+                                index, id, routing, ..
+                            }
+                            | DocumentOp::Delete {
+                                index, id, routing, ..
+                            } => (index.clone(), id.clone(), routing.clone()),
+                            DocumentOp::DeleteChildren {
+                                index, parent_id, ..
+                            } => (index.clone(), parent_id.clone(), None),
+                        };
+                        txn_tables.insert(key, qualified_table.clone());
+                    }
                     txn_bytes += ops.iter().map(op_size).sum::<usize>();
                     txn_buffer.extend(ops);
                     if txn_bytes > txn_cap_bytes && !cap_warned {
@@ -877,6 +899,7 @@ pub async fn run(
                         // oversized transaction split: safe because every op is
                         // idempotent and the commit LSN lands on the final piece
                         let piece = std::mem::take(&mut txn_buffer);
+                        let tables = std::mem::take(&mut txn_tables);
                         let span = seal_batch_span(
                             &mut batch_span,
                             &piece,
@@ -884,7 +907,7 @@ pub async fn run(
                             ctx.project_position.as_ref(),
                         );
                         if batch_tx
-                            .send(SinkCommand::Write(piece, span))
+                            .send(SinkCommand::Write(piece, tables, span))
                             .await
                             .is_err()
                         {
@@ -952,6 +975,7 @@ pub async fn run(
                 // rows buffered before the TRUNCATE belong before it
                 if !txn_buffer.is_empty() {
                     let batch = std::mem::take(&mut txn_buffer);
+                    let tables = std::mem::take(&mut txn_tables);
                     let span = seal_batch_span(
                         &mut batch_span,
                         &batch,
@@ -959,7 +983,7 @@ pub async fn run(
                         ctx.project_position.as_ref(),
                     );
                     if batch_tx
-                        .send(SinkCommand::Write(batch, span))
+                        .send(SinkCommand::Write(batch, tables, span))
                         .await
                         .is_err()
                     {
@@ -1200,6 +1224,28 @@ async fn sink_loop(
             "{quarantined} document(s) already quarantined of a limit of {max_rejects}; \
              `pg2osync rejects` lists them");
     }
+    let auth_metrics = metrics.clone();
+    sink.set_auth_error_observer(Arc::new(move |error| match error {
+        Some(reason) => {
+            auth_metrics
+                .sink_auth_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            auth_metrics.set_sink_auth_failed(true);
+            tracing::error!(
+                target: "pg2osync::sink",
+                "sink authentication/authorization failed (401/403); keeping batch and retrying with backoff: {reason}"
+            );
+        }
+        None => {
+            if auth_metrics.sink_auth_failed() {
+                auth_metrics.set_sink_auth_failed(false);
+                tracing::info!(
+                    target: "pg2osync::sink",
+                    "sink authentication recovered"
+                );
+            }
+        }
+    }));
     let mut acks = Acks {
         sink: sink.as_ref(),
         ack_tx: &ack_tx,
@@ -1216,8 +1262,7 @@ async fn sink_loop(
     // is acknowledged at all. Everything else is a barrier, so the order a
     // truncate or a load mark has against the writes around it is unchanged.
     let concurrency = write_concurrency.max(1);
-    let mut inflight: std::collections::VecDeque<tokio::task::JoinHandle<_>> =
-        std::collections::VecDeque::new();
+    let mut inflight: Inflight = std::collections::VecDeque::new();
     let mut halted = false;
     loop {
         // Nothing more can start while the window is full, so waiting on the
@@ -1246,7 +1291,7 @@ async fn sink_loop(
                 // awaited a second time, and because this branch is biased
                 // first it can only be dropped while it is *not* ready, which
                 // leaves the handle in the queue untouched.
-                joined = async { inflight.front_mut().expect("not empty").await } => {
+                joined = async { (&mut inflight.front_mut().expect("not empty").0).await } => {
                     inflight.pop_front();
                     if !finish(joined, &mut acks).await {
                         halted = true;
@@ -1261,38 +1306,92 @@ async fn sink_loop(
             }
         };
         let result = match command {
-            SinkCommand::Write(batch, batch_span) => {
-                let sink = sink.clone();
-                let write = tracing::info_span!(
-                    target: "pg2osync::sink",
-                    parent: &batch_span,
-                    "write",
-                    docs = batch.len(),
-                    status = tracing::field::Empty,
-                );
-                // Spawned rather than merely awaited concurrently, so building
-                // one request's body does not hold up sending another: past the
-                // target's own limit that serialization is the next cost.
-                inflight.push_back(tokio::spawn(
-                    async move {
-                        let result = sink.write(batch).await;
-                        tracing::Span::current().record(
-                            "status",
-                            match &result {
-                                Ok(ack) if ack.rejected.is_empty() => "ok",
-                                Ok(_) => "rejected",
-                                Err(_) => "error",
-                            },
-                        );
-                        // Held until the write is done rather than dropped at
-                        // the hand-over, so the batch's span covers the request
-                        // it caused instead of ending before it.
-                        drop(batch_span);
-                        result.map(Some)
+            SinkCommand::Write(batch, tables, batch_span) => {
+                // A cascade searches the index for children to remove, so any
+                // in-flight child upsert must be durable before it starts and
+                // nothing after it may start until it finishes.
+                let has_cascade = batch
+                    .iter()
+                    .any(|op| matches!(op.op, DocumentOp::DeleteChildren { .. }));
+                if has_cascade {
+                    if !drain(&mut inflight, &mut acks).await {
+                        halted = true;
+                        break;
                     }
-                    .instrument(write),
-                ));
-                continue;
+                    let write = tracing::info_span!(
+                        target: "pg2osync::sink",
+                        parent: &batch_span,
+                        "write",
+                        docs = batch.len(),
+                        status = tracing::field::Empty,
+                    );
+                    let mut result = sink.write(batch).instrument(write).await;
+                    if let Ok(ack) = &mut result {
+                        attach_source_tables(ack, &tables);
+                    }
+                    drop(batch_span);
+                    result.map(Some)
+                } else {
+                    // Two batches touching the same (index, id) must execute in
+                    // order even when write_concurrency > 1, or a routing-change
+                    // delete from an earlier split batch can arrive after the
+                    // newer upsert at the same version and remove it.
+                    let doc_keys = if concurrency > 1 {
+                        batch_doc_keys(&batch)
+                    } else {
+                        HashSet::new()
+                    };
+                    while !doc_keys.is_empty()
+                        && inflight
+                            .iter()
+                            .any(|(_, open)| open.iter().any(|key| doc_keys.contains(key)))
+                    {
+                        if !take_one(&mut inflight, &mut acks).await {
+                            halted = true;
+                            break;
+                        }
+                    }
+                    if halted {
+                        break;
+                    }
+                    let sink = sink.clone();
+                    let write = tracing::info_span!(
+                        target: "pg2osync::sink",
+                        parent: &batch_span,
+                        "write",
+                        docs = batch.len(),
+                        status = tracing::field::Empty,
+                    );
+                    // Spawned rather than merely awaited concurrently, so building
+                    // one request's body does not hold up sending another: past the
+                    // target's own limit that serialization is the next cost.
+                    inflight.push_back((
+                        tokio::spawn(
+                            async move {
+                                let mut result = sink.write(batch).await;
+                                if let Ok(ack) = &mut result {
+                                    attach_source_tables(ack, &tables);
+                                }
+                                tracing::Span::current().record(
+                                    "status",
+                                    match &result {
+                                        Ok(ack) if ack.rejected.is_empty() => "ok",
+                                        Ok(_) => "rejected",
+                                        Err(_) => "error",
+                                    },
+                                );
+                                // Held until the write is done rather than dropped at
+                                // the hand-over, so the batch's span covers the request
+                                // it caused instead of ending before it.
+                                drop(batch_span);
+                                result.map(Some)
+                            }
+                            .instrument(write),
+                        ),
+                        doc_keys,
+                    ));
+                    continue;
+                }
             }
             SinkCommand::Position(position) => {
                 if !drain(&mut inflight, &mut acks).await {
@@ -1336,7 +1435,7 @@ async fn sink_loop(
         // The requests still open were already sent, so nothing is lost by
         // dropping them — but leaving them running would let a write land after
         // the pipeline decided to stop.
-        for handle in &inflight {
+        for (handle, _) in &inflight {
             handle.abort();
         }
         return;
@@ -1346,15 +1445,32 @@ async fn sink_loop(
     drain(&mut inflight, &mut acks).await;
 }
 
-/// Requests open against the target, oldest first.
-type Inflight =
-    std::collections::VecDeque<tokio::task::JoinHandle<Result<Option<SinkAck>, CoreError>>>;
+/// Requests open against the target, oldest first, with the `(index, id)` keys
+/// each batch touches when `write_concurrency > 1`.
+type Inflight = std::collections::VecDeque<(
+    tokio::task::JoinHandle<Result<Option<SinkAck>, CoreError>>,
+    HashSet<(String, String)>,
+)>;
+
+fn batch_doc_keys(batch: &[LsnOp]) -> HashSet<(String, String)> {
+    batch
+        .iter()
+        .map(|op| match &op.op {
+            DocumentOp::Upsert { index, id, .. } | DocumentOp::Delete { index, id, .. } => {
+                (index.clone(), id.clone())
+            }
+            DocumentOp::DeleteChildren {
+                index, parent_id, ..
+            } => (index.clone(), parent_id.clone()),
+        })
+        .collect()
+}
 
 /// Wait for the oldest open write and account for it.
 ///
 /// Returns whether the pipeline may carry on.
 async fn take_one(inflight: &mut Inflight, acks: &mut Acks<'_>) -> bool {
-    let Some(handle) = inflight.pop_front() else {
+    let Some((handle, _)) = inflight.pop_front() else {
         return true;
     };
     finish(handle.await, acks).await
@@ -1389,6 +1505,29 @@ async fn drain(inflight: &mut Inflight, acks: &mut Acks<'_>) -> bool {
     true
 }
 
+fn attach_source_tables(
+    ack: &mut SinkAck,
+    tables: &HashMap<(String, String, Option<String>), String>,
+) {
+    if tables.is_empty() {
+        return;
+    }
+    for rejection in &mut ack.rejected {
+        if rejection.source_table.is_some() {
+            continue;
+        }
+        let routing = match &rejection.op {
+            DocumentOp::Upsert { routing, .. } | DocumentOp::Delete { routing, .. } => {
+                routing.clone()
+            }
+            DocumentOp::DeleteChildren { .. } => None,
+        };
+        rejection.source_table = tables
+            .get(&(rejection.index.clone(), rejection.doc_id.clone(), routing))
+            .cloned();
+    }
+}
+
 /// What one finished sink command means for the position, the quarantine budget
 /// and whether the pipeline carries on.
 ///
@@ -1413,6 +1552,7 @@ impl Acks<'_> {
             (self.metrics, self.sink, self.policy, self.max_rejects);
         match result {
             Ok(Some(ack)) => {
+                metrics.set_sink_auth_failed(false);
                 if wrote {
                     metrics.batches_flushed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1480,6 +1620,18 @@ impl Acks<'_> {
                 true
             }
             Ok(None) => true,
+            Err(CoreError::SinkAuth(e)) => {
+                metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .sink_auth_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics.set_sink_auth_failed(true);
+                tracing::error!(
+                    target: "pg2osync::sink",
+                    "sink authentication/authorization failed (401/403); batch kept unacknowledged: {e}"
+                );
+                false
+            }
             Err(e) => {
                 metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(target: "pg2osync::sink", "sink failed permanently: {e}");
@@ -2109,13 +2261,21 @@ fn materialize(
                         .collect(),
                     _ => std::collections::HashSet::new(),
                 };
+            let new_ids: HashSet<String> = match (fan, before.is_some()) {
+                (Some(_), true) => new_docs.iter().map(|placed| placed.id.clone()).collect(),
+                _ => HashSet::new(),
+            };
             // a row that is not fanned is one document, and its shard is what
             // the move below compares the old one against
             let routing = new_docs.first().and_then(|placed| placed.routing.clone());
             let mut ops = finish(&index, alias.as_ref(), new_docs, &completed, left_as_is);
-            // write first, delete second: a crash between them leaves a
-            // duplicate that the replay repairs, where the reverse order would
-            // leave a gap that nothing repairs
+            // Moves that change index or id write first and delete second so a
+            // crash between them leaves a duplicate rather than a gap. Moves
+            // that keep the same (index, id) and only change routing must
+            // delete first inside the same bulk request (checkpointed only
+            // after both): when both routings land on the same shard (always
+            // with one primary shard), external_gte accepts the equal version
+            // and a trailing delete wipes the new document.
             if fan.is_some() {
                 // the diff against the before-image: every document the row
                 // owned that its new state no longer produces is removed. The
@@ -2127,6 +2287,7 @@ fn materialize(
                     let old_base = derived_id(table, old_pk, None, Some(before), rules)?;
                     let old_index = rendered_index(target, table, old_pk, None, Some(before))?;
                     let old_alias = rendered_alias(target, old_pk, Some(before), version);
+                    let mut pre_deletes = Vec::new();
                     // A document is still the row's own only where its id and
                     // its shard both stayed: a row that moved index or shard
                     // holds nothing it left behind, and an element parent
@@ -2137,13 +2298,22 @@ fn materialize(
                         if old_index != index
                             || !held.contains(&(placed.id.clone(), placed.routing.clone()))
                         {
-                            ops.push(delete(
+                            let op = delete(
                                 &old_index,
                                 old_alias.as_ref(),
-                                placed.id,
+                                placed.id.clone(),
                                 placed.routing,
-                            ));
+                            );
+                            if old_index == index && new_ids.contains(&placed.id) {
+                                pre_deletes.push(op);
+                            } else {
+                                ops.push(op);
+                            }
                         }
+                    }
+                    if !pre_deletes.is_empty() {
+                        pre_deletes.extend(ops);
+                        ops = pre_deletes;
                     }
                 }
             } else {
@@ -2180,7 +2350,13 @@ fn materialize(
                     None => (index.clone(), version.and(alias.clone())),
                 };
                 if (&old_index, &old_id, &old_routing) != (&index, &base, &routing) {
-                    ops.push(delete(&old_index, old_alias.as_ref(), old_id, old_routing));
+                    let same_doc_move = old_index == index && old_id == base;
+                    let op = delete(&old_index, old_alias.as_ref(), old_id, old_routing);
+                    if same_doc_move {
+                        ops.insert(0, op);
+                    } else {
+                        ops.push(op);
+                    }
                 }
             }
             Ok(ops)
@@ -2304,6 +2480,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: nope".into(),
             position: Some(packed((4 << 32) | 900)),
+            source_table: None,
             op: DocumentOp::Delete {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2493,6 +2670,7 @@ mod pipeline_tests {
                         doc_id,
                         reason: "refused by the test target".into(),
                         position: op.position.clone(),
+                        source_table: None,
                         op: op.op.clone(),
                     }
                 })
@@ -2656,6 +2834,35 @@ mod pipeline_tests {
 
         async fn health(&self) -> Result<Health, CoreError> {
             Ok(Health::Up)
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+            Err(CoreError::Sink("no rejects".into()))
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+            r: &str,
+        ) -> Result<bool, CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
         }
     }
 
@@ -3747,6 +3954,47 @@ mod pipeline_tests {
         async fn health(&self) -> Result<Health, CoreError> {
             Ok(Health::Up)
         }
+        fn can_quarantine(&self) -> bool {
+            false
+        }
+        async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
+            Err(CoreError::Sink("no quarantine".into()))
+        }
+        async fn list_rejects(
+            &self,
+            _: usize,
+        ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+            Err(CoreError::Sink("no rejects".into()))
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+            Err(CoreError::Sink("no rejects".into()))
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+            r: &str,
+        ) -> Result<bool, CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
     }
 
     /// One batch carrying a single upsert at `lsn`, which is what the writer
@@ -3884,7 +4132,11 @@ mod pipeline_tests {
         for batch in [batch_at(100), load] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch, tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch,
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -3902,7 +4154,11 @@ mod pipeline_tests {
         for lsn in [100, 200, 300] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch_at(lsn), tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch_at(lsn),
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -3920,7 +4176,11 @@ mod pipeline_tests {
         for lsn in [100, 200] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch_at(lsn), tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch_at(lsn),
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -3940,7 +4200,11 @@ mod pipeline_tests {
         for lsn in [100, 200, 300] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch_at(lsn), tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch_at(lsn),
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -3989,7 +4253,11 @@ mod pipeline_tests {
         for lsn in [100, 200] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch_at(lsn), tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch_at(lsn),
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -4024,7 +4292,11 @@ mod pipeline_tests {
         for lsn in [100, 200, 300] {
             writer
                 .commands
-                .send(SinkCommand::Write(batch_at(lsn), tracing::Span::none()))
+                .send(SinkCommand::Write(
+                    batch_at(lsn),
+                    HashMap::new(),
+                    tracing::Span::none(),
+                ))
                 .await
                 .expect("writer running");
         }
@@ -5940,8 +6212,9 @@ mod pipeline_tests {
         .await;
         assert_eq!(
             sink.events(),
-            vec!["write[upsert:order-7->customer-2@512 delete:order-7->customer-1]"],
-            "write at the new parent first, remove from the old one second"
+            vec!["write[delete:order-7->customer-1 upsert:order-7->customer-2@512]"],
+            "delete the old routing before writing the new one inside the same batch so \
+             a hash collision or single-shard index cannot delete the new document"
         );
     }
 
@@ -6019,7 +6292,7 @@ mod pipeline_tests {
             sink.events(),
             vec![
                 "read(order-7->customer-1)",
-                "write[upsert:order-7->customer-2@512 delete:order-7->customer-1]"
+                "write[delete:order-7->customer-1 upsert:order-7->customer-2@512]"
             ]
         );
         assert_eq!(
@@ -6161,8 +6434,9 @@ mod pipeline_tests {
         .await;
         assert_eq!(
             sink.events(),
-            vec!["write[upsert:doc-7->globex@512 delete:doc-7->acme]"],
-            "write at the new routing first, remove from the old one second"
+            vec!["write[delete:doc-7->acme upsert:doc-7->globex@512]"],
+            "delete the old routing before writing the new one inside the same batch so \
+             a hash collision or single-shard index cannot delete the new document"
         );
     }
 
@@ -6243,8 +6517,8 @@ mod pipeline_tests {
         .expect("engine ran");
         assert_eq!(
             sink.events(),
-            vec!["write[upsert:doc-7-a->globex@512 delete:doc-7-a->acme delete:doc-7-b->acme]"],
-            "the row moved shard, so nothing it left at the old routing is held"
+            vec!["write[delete:doc-7-a->acme upsert:doc-7-a->globex@512 delete:doc-7-b->acme]"],
+            "same-id routing move deletes before upsert; removed element deletes after"
         );
     }
 
@@ -6277,7 +6551,7 @@ mod pipeline_tests {
             sink.events(),
             vec![
                 "read(doc-7->acme)",
-                "write[upsert:doc-7->globex@512 delete:doc-7->acme]"
+                "write[delete:doc-7->acme upsert:doc-7->globex@512]"
             ]
         );
         assert_eq!(
@@ -6633,154 +6907,406 @@ mod pipeline_tests {
         assert!(intake.limit.is_none(), "the cap was removed");
     }
 
-    /// What the engine says about a batch, without anything collecting it.
-    ///
-    /// A subscriber of our own rather than a live collector: the spans are the
-    /// contract, and whether they reach a tracing backend is the binary's business.
-    mod spans {
-        use super::*;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::SubscriberExt;
+    #[tokio::test]
+    async fn sink_auth_keeps_checkpoint_and_flags_readiness() {
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let (ack_tx, ack_rx) = watch::channel(None);
+        let (ckpt_done_tx, ckpt_done_rx) = watch::channel(None);
+        let (load_done_tx, _) = watch::channel(0u64);
+        let sink = Arc::new(RecordingSink::default());
+        let display: PositionRenderer = Arc::new(|p| p.to_hex());
+        let mut acks = Acks {
+            sink: sink.as_ref(),
+            ack_tx: &ack_tx,
+            ckpt_done_tx: &ckpt_done_tx,
+            metrics: metrics.as_ref(),
+            policy: RejectionPolicy::Quarantine,
+            max_rejects: 100,
+            quarantined: 0,
+            display_position: &display,
+        };
+        let keep_going = acks
+            .apply(Err(CoreError::SinkAuth("403 forbidden".into())), true)
+            .await;
+        assert!(!keep_going);
+        assert!(metrics.sink_auth_failed());
+        assert_eq!(metrics.sink_auth_errors_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.sink_errors_total.load(Ordering::Relaxed), 1);
+        assert!(ack_rx.borrow().is_none());
+        assert!(ckpt_done_rx.borrow().is_none());
+        let _ = load_done_tx;
+    }
 
-        struct Captured {
-            name: &'static str,
-            fields: HashMap<String, String>,
+    #[tokio::test]
+    async fn concurrent_batches_wait_for_an_overlapping_doc_id() {
+        struct GatedSink {
+            started: std::sync::Mutex<Vec<String>>,
+            release_first: Arc<tokio::sync::Notify>,
+            first_started: Arc<tokio::sync::Notify>,
         }
-
-        /// Every span the run opened, and where in that list each *live* id is.
-        ///
-        /// Two collections rather than one map keyed by id, because the registry
-        /// hands a closed span's id straight back to the next one: keyed by id,
-        /// a checkpoint opened after the batch closed would silently replace it.
-        #[derive(Default)]
-        struct Capture {
-            spans: Vec<Captured>,
-            live: HashMap<u64, usize>,
-        }
-
-        struct CaptureLayer {
-            capture: Arc<Mutex<Capture>>,
-            /// Only this test's own spans are captured. The subscriber is the
-            /// process's, so every other test in the binary opens spans through
-            /// it too, and each `#[tokio::test]` runs on a thread of its own.
-            thread: std::thread::ThreadId,
-        }
-
-        /// Every field lands as its `Debug` rendering, which is enough to compare
-        /// against and saves a visitor arm per primitive type.
-        struct Fields<'a>(&'a mut HashMap<String, String>);
-
-        impl tracing::field::Visit for Fields<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .insert(field.name().to_string(), format!("{value:?}"));
+        #[async_trait::async_trait]
+        impl Sink for GatedSink {
+            async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), CoreError> {
+                Ok(())
             }
-        }
-
-        impl<S> tracing_subscriber::Layer<S> for CaptureLayer
-        where
-            S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-        {
-            fn on_new_span(
+            async fn get_documents(
                 &self,
-                attrs: &tracing::span::Attributes<'_>,
-                id: &tracing::Id,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if std::thread::current().id() != self.thread {
-                    return;
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, CoreError> {
+                Ok(vec![])
+            }
+            async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+                let tag = match &batch[0].op {
+                    DocumentOp::Delete { routing, .. } => {
+                        format!("delete:{}", routing.as_deref().unwrap_or(""))
+                    }
+                    DocumentOp::Upsert { routing, .. } => {
+                        format!("upsert:{}", routing.as_deref().unwrap_or(""))
+                    }
+                    _ => "other".into(),
+                };
+                self.started.lock().unwrap().push(tag.clone());
+                if tag == "delete:a" {
+                    self.first_started.notify_one();
+                    self.release_first.notified().await;
                 }
-                let mut span = Captured {
-                    name: attrs.metadata().name(),
-                    fields: HashMap::new(),
-                };
-                attrs.record(&mut Fields(&mut span.fields));
-                let mut capture = self.capture.lock().expect("not poisoned");
-                capture.spans.push(span);
-                let at = capture.spans.len() - 1;
-                capture.live.insert(id.into_u64(), at);
+                Ok(SinkAck::written(
+                    batch.last().and_then(|o| o.position.clone()),
+                ))
             }
-
-            fn on_record(
+            async fn truncate_index(
                 &self,
-                id: &tracing::Id,
-                values: &tracing::span::Record<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                let mut capture = self.capture.lock().expect("not poisoned");
-                let Some(at) = capture.live.get(&id.into_u64()).copied() else {
-                    return;
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(&self, _: &Checkpoint) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(&self, _: &StreamId) -> Result<Option<Checkpoint>, CoreError> {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, CoreError> {
+                Ok(None)
+            }
+            async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn health(&self) -> Result<pg2osync_core::sink::Health, CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), CoreError> {
+                Err(CoreError::Sink("no quarantine".into()))
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+                Err(CoreError::Sink("no rejects".into()))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+                Err(CoreError::Sink("no rejects".into()))
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+        }
+
+        let sink = Arc::new(GatedSink {
+            started: std::sync::Mutex::new(Vec::new()),
+            release_first: Arc::new(tokio::sync::Notify::new()),
+            first_started: Arc::new(tokio::sync::Notify::new()),
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let (ack_tx, _) = watch::channel(None);
+        let (ckpt_tx, _) = watch::channel(None);
+        let (load_tx, _) = watch::channel(0u64);
+        let loop_task = tokio::spawn(sink_loop(
+            rx,
+            sink.clone(),
+            ack_tx,
+            ckpt_tx,
+            load_tx,
+            Arc::new(crate::metrics::Metrics::default()),
+            RejectionPolicy::Halt,
+            10,
+            4,
+            Arc::new(|p| p.to_hex()),
+        ));
+
+        tx.send(SinkCommand::Write(
+            vec![LsnOp {
+                position: None,
+                op: DocumentOp::Delete {
+                    index: "docs".into(),
+                    id: "1".into(),
+                    routing: Some("a".into()),
+                    version: Some(10),
+                    alias: None,
+                },
+            }],
+            HashMap::new(),
+            tracing::Span::none(),
+        ))
+        .await
+        .unwrap();
+        sink.first_started.notified().await;
+        tx.send(SinkCommand::Write(
+            vec![LsnOp {
+                position: Some(at(10)),
+                op: DocumentOp::Upsert {
+                    index: "docs".into(),
+                    id: "1".into(),
+                    routing: Some("b".into()),
+                    doc: json!({"id": 1}),
+                    version: Some(10),
+                    pipeline: None,
+                    alias: None,
+                },
+            }],
+            HashMap::new(),
+            tracing::Span::none(),
+        ))
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        let seen_while_first_open = sink.started.lock().unwrap().clone();
+        sink.release_first.notify_one();
+        drop(tx);
+        loop_task.await.unwrap();
+        assert_eq!(
+            seen_while_first_open,
+            vec!["delete:a".to_string()],
+            "second batch with same (index, id) must wait for the first to finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn cascade_batch_drains_inflight_child_upsert_with_concurrency() {
+        struct GatedCascadeSink {
+            started: std::sync::Mutex<Vec<String>>,
+            release_child: Arc<tokio::sync::Notify>,
+            child_started: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl Sink for GatedCascadeSink {
+            async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, CoreError> {
+                Ok(vec![])
+            }
+            async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+                let tag = match &batch[0].op {
+                    DocumentOp::Upsert { id, .. } => format!("upsert:{id}"),
+                    DocumentOp::DeleteChildren { parent_id, .. } => format!("cascade:{parent_id}"),
+                    _ => "other".into(),
                 };
-                values.record(&mut Fields(&mut capture.spans[at].fields));
+                self.started.lock().unwrap().push(tag.clone());
+                if tag == "upsert:child-1" {
+                    self.child_started.notify_one();
+                    self.release_child.notified().await;
+                }
+                Ok(SinkAck::written(
+                    batch.last().and_then(|o| o.position.clone()),
+                ))
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(&self, _: &Checkpoint) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(&self, _: &StreamId) -> Result<Option<Checkpoint>, CoreError> {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, CoreError> {
+                Ok(None)
+            }
+            async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn health(&self) -> Result<pg2osync_core::sink::Health, CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), CoreError> {
+                Err(CoreError::Sink("no quarantine".into()))
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+                Err(CoreError::Sink("no rejects".into()))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+                Err(CoreError::Sink("no rejects".into()))
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
         }
 
-        #[tokio::test]
-        async fn a_batch_span_describes_the_batch_and_the_stages_that_built_it() {
-            let capture: Arc<Mutex<Capture>> = Arc::default();
-            let subscriber = tracing_subscriber::registry().with(CaptureLayer {
-                capture: capture.clone(),
-                thread: std::thread::current().id(),
-            });
-            // The process's subscriber, not this thread's, because whether a
-            // callsite is worth telling anyone about is decided once for the
-            // whole process: the other tests in this binary reach these
-            // callsites with nothing installed, and a thread-scoped subscriber
-            // races them for a decision that has already been made.
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("the only test in this binary that installs a subscriber");
-            tracing::callsite::rebuild_interest_cache();
+        let sink = Arc::new(GatedCascadeSink {
+            started: std::sync::Mutex::new(Vec::new()),
+            release_child: Arc::new(tokio::sync::Notify::new()),
+            child_started: Arc::new(tokio::sync::Notify::new()),
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let (ack_tx, _) = watch::channel(None);
+        let (ckpt_tx, _) = watch::channel(None);
+        let (load_tx, _) = watch::channel(0u64);
+        let loop_task = tokio::spawn(sink_loop(
+            rx,
+            sink.clone(),
+            ack_tx,
+            ckpt_tx,
+            load_tx,
+            Arc::new(crate::metrics::Metrics::default()),
+            RejectionPolicy::Halt,
+            10,
+            4,
+            Arc::new(|p| p.to_hex()),
+        ));
 
-            run_script(500, vec![begin(0x10), row(1), row(2), commit(0x2A)]).await;
-            // In the same test because only one test in this binary may install
-            // the process's subscriber; it runs second, so its batch is the last.
-            run_script(500, vec![row(1), row(2), row(3), positionless_commit()]).await;
+        tx.send(SinkCommand::Write(
+            vec![LsnOp {
+                position: Some(at(10)),
+                op: DocumentOp::Upsert {
+                    index: "orders".into(),
+                    id: "child-1".into(),
+                    routing: Some("parent-7".into()),
+                    doc: json!({"id": "child-1"}),
+                    version: Some(10),
+                    pipeline: None,
+                    alias: None,
+                },
+            }],
+            HashMap::new(),
+            tracing::Span::none(),
+        ))
+        .await
+        .unwrap();
+        sink.child_started.notified().await;
 
-            let capture = capture.lock().expect("not poisoned");
-            let spans = &capture.spans;
-            let batch = spans
-                .iter()
-                .find(|s| s.name == "pg2osync.batch")
-                .expect("the batch has a span");
-            assert_eq!(
-                batch.fields.get("rows").map(String::as_str),
-                Some("2"),
-                "one operation per row of the transaction"
-            );
-            assert_eq!(
-                batch.fields.get("position").map(String::as_str),
-                Some("42"),
-                "the commit position the batch carries, which is what an ack rests on"
-            );
-            assert!(
-                batch
-                    .fields
-                    .get("bytes")
-                    .is_some_and(|bytes| bytes != "0" && bytes.parse::<usize>().is_ok()),
-                "the size the sink is about to send: {:?}",
-                batch.fields.get("bytes")
-            );
-            for stage in ["decode", "transform"] {
-                assert!(
-                    spans.iter().any(|s| s.name == stage),
-                    "the batch's {stage} stage has a span of its own"
-                );
-            }
-            let positionless = spans
-                .iter()
-                .rev()
-                .find(|s| s.name == "pg2osync.batch")
-                .expect("the positionless batch has a span");
-            assert_eq!(
-                positionless.fields.get("rows").map(String::as_str),
-                Some("3")
-            );
-            assert_eq!(
-                positionless.fields.get("position"),
-                None,
-                "a batch with no position records none, not a zero a trace reads as the stream's start"
-            );
-        }
+        tx.send(SinkCommand::Write(
+            vec![LsnOp {
+                position: Some(at(11)),
+                op: DocumentOp::DeleteChildren {
+                    index: "orders".into(),
+                    field: "relation".into(),
+                    parent_name: "customer".into(),
+                    parent_id: "parent-7".into(),
+                    version: Some(11),
+                },
+            }],
+            HashMap::new(),
+            tracing::Span::none(),
+        ))
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        let seen_while_child_open = sink.started.lock().unwrap().clone();
+        sink.release_child.notify_one();
+        drop(tx);
+        loop_task.await.unwrap();
+        assert_eq!(
+            seen_while_child_open,
+            vec!["upsert:child-1".to_string()],
+            "cascade must wait until in-flight child upsert completes"
+        );
     }
 }

@@ -2425,12 +2425,17 @@ check "the checkpoint stood still, so only the lease could have said it" \
   "$(curl -s "$OS/.pg2osync_meta/_doc/mysql-$LSID" | jqf "d['_source']['position']")" "$ckpt_idle"
 check "and it created no index to fill" \
   "$(curl -s "$OS/_cat/indices/e2e_mysql_lease-*?h=index" | wc -l | tr -d ' ')" "0"
-refusal=$($BIN switch-alias -c "$LCONFIG" --alias "$LALIAS" 2>&1 || true)
+refusal_code=0
+refusal=$($BIN switch-alias -c "$LCONFIG" --alias "$LALIAS" 2>&1) || refusal_code=$?
 echo "$refusal" >> "$LOG"
 case "$refusal" in
   *"lease of the MySQL stream with server_id $LSID was refreshed while this was checking"*"Stop the pipeline"*)
-    ok "switch-alias refuses it the same way" ;;
-  *) bad "switch-alias moved an alias away from a running pipeline, or said something else: $refusal" ;;
+    if [ "$refusal_code" -ne 0 ]; then
+      ok "switch-alias refuses it the same way (exit $refusal_code)"
+    else
+      bad "switch-alias printed refusal but exited 0: $refusal"
+    fi ;;
+  *) bad "switch-alias moved an alias away from a running pipeline, or said something else (exit $refusal_code): $refusal" ;;
 esac
 check "and moved nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$OS/_alias/$LALIAS")" "404"
 
@@ -2467,6 +2472,81 @@ case "$rebuilt_again" in
   *) bad "the rebuild after a kill did not move the alias (got '$rebuilt_again'): $out" ;;
 esac
 lease_cleanup
+
+say "rejects --replay for MySQL"
+RPCONFIG=$(mktemp /tmp/pg2osync-mysql-replay.XXXXXX)
+RPSID=990020
+cat > "$RPCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $RPSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[engine]
+on_permanent_rejection = "quarantine"
+max_rejects = 10
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 31))"
+
+[sync.replay_probe]
+table = "sourcedb.replay_probe"
+index = "e2e_mysql_replay"
+TOML
+replay_cleanup() {
+  sync_kill
+  my "DROP TABLE IF EXISTS replay_probe;" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/e2e_mysql_replay?ignore_unavailable=true" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$RPSID" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$RPSID" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_rejects" > /dev/null 2>&1 || true
+  rm -f "$RPCONFIG"
+}
+trap 'cleanup; resume_cleanup; types_cleanup; child_cleanup; where_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; through_cleanup; pseudo_cleanup; rl_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; lease_cleanup; replay_cleanup' EXIT
+
+my "DROP TABLE IF EXISTS replay_probe; CREATE TABLE replay_probe(id bigint primary key, amount varchar(40));"
+my "INSERT INTO replay_probe VALUES (1,'not-a-number');"
+curl -s -XDELETE "$OS/e2e_mysql_replay?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_rejects" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$RPSID" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$RPSID" > /dev/null
+curl -s -XPUT "$OS/e2e_mysql_replay" -H 'Content-Type: application/json' \
+  -d '{"mappings":{"properties":{"amount":{"type":"integer"}}}}' > /dev/null
+sync_spawn "$RPCONFIG"
+for _ in $(seq 1 30); do
+  curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null 2>&1 || true
+  [ "$(curl -s "$OS/.pg2osync_rejects/_count" 2>/dev/null | jqf "d.get('count', 0)")" = "1" ] && break
+  sleep 1
+done
+check "MySQL bad row is quarantined" \
+  "$(curl -s "$OS/.pg2osync_rejects/_count" | jqf "d.get('count', 0)")" "1"
+refusal_code=0
+refusal=$($BIN rejects -c "$RPCONFIG" --replay 2>&1) || refusal_code=$?
+echo "$refusal" >> "$LOG"
+if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep -q "was refreshed while this was checking"; then
+  ok "MySQL rejects --replay refuses a live pipeline by its lease (exit $refusal_code)"
+else
+  bad "MySQL rejects --replay did not refuse live pipeline (exit $refusal_code): $refusal"
+fi
+stop_sync
+curl -s -XDELETE "$OS/e2e_mysql_replay" > /dev/null
+curl -s -XPUT "$OS/e2e_mysql_replay" -H 'Content-Type: application/json' \
+  -d '{"mappings":{"properties":{"amount":{"type":"text"}}}}' > /dev/null
+if out=$($BIN rejects -c "$RPCONFIG" --replay 2>&1) && echo "$out" | grep -q "replayed 1, still refused 0"; then
+  ok "MySQL rejects --replay indexed the current row"
+else
+  bad "MySQL rejects --replay failed: $out"
+fi
+refresh
+check "MySQL replayed row is indexed" "$(os_field e2e_mysql_replay 1 amount)" "not-a-number"
+curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null
+check "MySQL quarantine store is empty after replay" \
+  "$(curl -s "$OS/.pg2osync_rejects/_count" | jqf "d.get('count', 0)")" "0"
+replay_cleanup
 
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

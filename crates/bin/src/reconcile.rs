@@ -9,7 +9,7 @@
 //! between the two sides, which is what makes this far cheaper than a reindex.
 
 use anyhow::{Context as _, Result};
-use pg2osync_core::sink::{DocumentOp, LsnOp, Sink};
+use pg2osync_core::sink::{ConditionalDelete, Sink};
 use pg2osync_engine::mapping::IndexTarget;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -37,17 +37,64 @@ pub struct Table {
     pub filter: Option<pg2osync_core::filter::Filter>,
 }
 
+/// Maximum sample ids kept in a [`Report`] for terminal display so memory
+/// stays bounded even when an index has millions of orphans or strays.
+const MAX_REPORT_EXAMPLES: usize = 10;
+
 /// What one concrete index held.
 pub struct Report {
     pub index: String,
     pub scanned: usize,
-    /// Each orphan's id with the routing the index holds it under, which is
-    /// what its delete has to name to reach the same shard.
+    /// Total orphan count observed across every page.
+    pub orphaned_count: usize,
+    /// Bounded sample of orphan `(id, routing)` pairs for display.
     pub orphaned: Vec<(String, Option<String>)>,
-    /// Documents whose row is live but renders another index: the id, its
-    /// routing, and the index the row belongs in. Only a templated table has
-    /// any — a fixed index is where every row renders.
+    /// Total stray count observed across every page.
+    pub stray_count: usize,
+    /// Bounded sample of stray `(id, routing, belongs_in)` tuples for display.
     pub stray: Vec<(String, Option<String>, String)>,
+    /// Documents skipped during `--delete` because the row re-appeared in the
+    /// source or the target document changed after it was scanned.
+    pub skipped: usize,
+}
+
+impl Report {
+    fn empty(index: String) -> Self {
+        Self {
+            index,
+            scanned: 0,
+            orphaned_count: 0,
+            orphaned: Vec::new(),
+            stray_count: 0,
+            stray: Vec::new(),
+            skipped: 0,
+        }
+    }
+
+    fn record_orphan(&mut self, id: String, routing: Option<String>) {
+        self.orphaned_count += 1;
+        if self.orphaned.len() < MAX_REPORT_EXAMPLES {
+            self.orphaned.push((id, routing));
+        }
+    }
+
+    fn record_stray(&mut self, id: String, routing: Option<String>, belongs_in: String) {
+        self.stray_count += 1;
+        if self.stray.len() < MAX_REPORT_EXAMPLES {
+            self.stray.push((id, routing, belongs_in));
+        }
+    }
+}
+
+/// One scanned document flagged for deletion, keeping the key and optimistic
+/// concurrency token needed to re-verify it right before deleting.
+#[derive(Debug, Clone)]
+struct Candidate {
+    index: String,
+    id: String,
+    key: Value,
+    routing: Option<String>,
+    concurrency: Option<(u64, u64)>,
 }
 
 /// Where a document stands against its row.
@@ -139,102 +186,146 @@ pub async fn table(
                     .unwrap_or(0)
                     == 0
             {
-                return Ok(Report {
-                    index,
-                    scanned: 0,
-                    orphaned: Vec::new(),
-                    stray: Vec::new(),
-                });
+                return Ok(Report::empty(index));
             }
-            one_index(client, sink, table, columns, index).await
+            one_index_bounded(client, sink, table, columns, index, None).await
         },
         delete,
-        |ops| async move {
-            let ack = sink.write(ops).await.context("deleting orphans failed")?;
-            // The engine logs the pipeline's refusals; this pass writes past it.
-            for rejection in &ack.rejected {
-                tracing::error!(target: "pg2osync::sink",
-                    "PERMANENT rejection {}/{} while deleting an orphan: {}",
-                    rejection.index, rejection.doc_id, rejection.reason);
-            }
-            Ok(())
+        |index| async move {
+            let mut skipped = 0usize;
+            let mut rejected = 0usize;
+            let _ = one_index_bounded(
+                client,
+                sink,
+                table,
+                columns,
+                index,
+                Some((&mut skipped, &mut rejected)),
+            )
+            .await?;
+            Ok((skipped, rejected))
         },
     )
     .await
 }
 
-/// Judge every index first and delete only once all of them were judged.
-///
-/// A walk that stops partway — a page the target refuses, a live row that
-/// cannot render a name — has not seen the whole table, and acting on half
-/// of what it found would leave the indices in a state no report described.
-/// Deleting per index would do exactly that for every index before the one
-/// that failed. One bulk write for everything can still fail partway on the
-/// target's side; the deletes are unversioned and idempotent, so running
-/// reconcile again finishes the job.
-async fn walk_then_delete<J, JF, W, WF>(
+async fn recheck_candidates(
+    client: &tokio_postgres::Client,
+    table: &Table,
+    columns: &[(String, u32)],
+    candidates: Vec<Candidate>,
+) -> Result<(Vec<Candidate>, usize)> {
+    let mut still_doomed = Vec::new();
+    let mut skipped = 0usize;
+    for chunk in candidates.chunks(PAGE) {
+        let keys: Vec<String> = chunk.iter().map(|c| render_key(&c.key)).collect();
+        let expected = expected_indices(client, table, columns, &keys).await?;
+        for candidate in chunk {
+            match classify(&candidate.index, expected.get(&render_key(&candidate.key))) {
+                Verdict::Ok => {
+                    tracing::info!(
+                        target: "pg2osync::reconcile",
+                        "skipping {}/{}: row became live before delete",
+                        candidate.index,
+                        candidate.id
+                    );
+                    skipped += 1;
+                }
+                Verdict::Orphan | Verdict::Stray { .. } => still_doomed.push(candidate.clone()),
+            }
+        }
+    }
+    Ok((still_doomed, skipped))
+}
+
+fn build_conditional_deletes(candidates: &[Candidate]) -> Result<Vec<ConditionalDelete>> {
+    let mut deletes = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let Some((if_seq_no, if_primary_term)) = candidate.concurrency else {
+            anyhow::bail!(
+                "cannot safely delete {}/{}: target did not return _seq_no and _primary_term",
+                candidate.index,
+                candidate.id
+            );
+        };
+        deletes.push(ConditionalDelete {
+            index: candidate.index.clone(),
+            id: candidate.id.clone(),
+            routing: candidate.routing.clone(),
+            if_seq_no,
+            if_primary_term,
+        });
+    }
+    Ok(deletes)
+}
+
+async fn delete_orphans(
+    sink: &dyn Sink,
+    deletes: Vec<ConditionalDelete>,
+) -> Result<(usize, usize)> {
+    let outcome = sink
+        .delete_if_unchanged(deletes)
+        .await
+        .context("deleting orphans failed")?;
+    if outcome.conflicts > 0 {
+        tracing::info!(
+            target: "pg2osync::reconcile",
+            "skipped {} document(s) whose _seq_no/_primary_term changed after the scan",
+            outcome.conflicts
+        );
+    }
+    // The engine logs the pipeline's refusals; this pass writes past it.
+    for (index, doc_id, reason) in &outcome.rejected {
+        tracing::error!(target: "pg2osync::sink",
+            "PERMANENT rejection {index}/{doc_id} while deleting an orphan: {reason}");
+    }
+    Ok((outcome.conflicts, outcome.rejected.len()))
+}
+
+/// Judge every index first with bounded report memory; only once every index
+/// succeeded without error, delete page by page on the indices that had drift.
+async fn walk_then_delete<J, JF, D, DF>(
     indices: Vec<String>,
     mut judge: J,
     delete: bool,
-    write: W,
+    mut delete_index: D,
 ) -> Result<Vec<Report>>
 where
     J: FnMut(String) -> JF,
     JF: Future<Output = Result<Report>>,
-    W: FnOnce(Vec<LsnOp>) -> WF,
-    WF: Future<Output = Result<()>>,
+    D: FnMut(String) -> DF,
+    DF: Future<Output = Result<(usize, usize)>>,
 {
     let mut reports = Vec::with_capacity(indices.len());
     for index in indices {
         reports.push(judge(index).await?);
     }
-    let ops: Vec<LsnOp> = reports.iter().flat_map(doomed).collect();
-    if delete && !ops.is_empty() {
-        write(ops).await?;
+    if delete {
+        let mut total_rejected = 0usize;
+        for report in &mut reports {
+            if report.orphaned_count + report.stray_count == 0 {
+                continue;
+            }
+            let (skipped, rejected) = delete_index(report.index.clone()).await?;
+            report.skipped = skipped;
+            total_rejected += rejected;
+        }
+        if total_rejected > 0 {
+            anyhow::bail!("{total_rejected} document(s) could not be deleted");
+        }
     }
     Ok(reports)
 }
 
-/// The deletes one index's findings call for.
-fn doomed(report: &Report) -> impl Iterator<Item = LsnOp> + '_ {
-    let orphans = report.orphaned.iter().cloned();
-    let strays = report
-        .stray
-        .iter()
-        .map(|(id, routing, _)| (id.clone(), routing.clone()));
-    orphans.chain(strays).map(|(id, routing)| LsnOp {
-        // reconciliation has no source position of its own, and must
-        // never move the checkpoint
-        position: None,
-        op: DocumentOp::Delete {
-            // the index it was found in, never the template's pattern:
-            // a stray's real document lives under the same id elsewhere
-            index: report.index.clone(),
-            id,
-            routing,
-            // unversioned on purpose: the row is gone from the source, or
-            // lives elsewhere, so there is no position that says when this
-            // copy stopped being right, and a guessed version could lose
-            // to a stale document
-            version: None,
-            alias: None,
-        },
-    })
-}
-
-async fn one_index(
+async fn one_index_bounded(
     client: &tokio_postgres::Client,
     sink: &Arc<dyn Sink>,
     table: &Table,
     columns: &[(String, u32)],
     index: String,
+    mut delete_state: Option<(&mut usize, &mut usize)>,
 ) -> Result<Report> {
-    let mut report = Report {
-        index,
-        scanned: 0,
-        orphaned: Vec::new(),
-        stray: Vec::new(),
-    };
+    let mut report = Report::empty(index);
     let mut after: Option<Value> = None;
 
     let only = table
@@ -243,7 +334,7 @@ async fn one_index(
         .map(|(field, name)| (field.as_str(), name.as_str()));
     loop {
         let page = sink
-            .scan_keys(
+            .scan_keys_guarded(
                 &report.index,
                 &table.key_column,
                 only,
@@ -261,15 +352,49 @@ async fn one_index(
         after = next;
         report.scanned += page.len();
 
-        let keys: Vec<String> = page.iter().map(|(_, key, _)| render_key(key)).collect();
+        let keys: Vec<String> = page.iter().map(|entry| render_key(&entry.key)).collect();
         let expected = expected_indices(client, table, columns, &keys).await?;
-        for (id, key, routing) in page {
-            match classify(&report.index, expected.get(&render_key(key))) {
+        let mut page_candidates = Vec::new();
+        for entry in page {
+            match classify(&report.index, expected.get(&render_key(&entry.key))) {
                 Verdict::Ok => {}
-                Verdict::Orphan => report.orphaned.push((id.clone(), routing.clone())),
-                Verdict::Stray { belongs_in } => {
-                    report.stray.push((id.clone(), routing.clone(), belongs_in))
+                Verdict::Orphan => {
+                    report.record_orphan(entry.id.clone(), entry.routing.clone());
+                    if delete_state.is_some() {
+                        page_candidates.push(Candidate {
+                            index: report.index.clone(),
+                            id: entry.id.clone(),
+                            key: entry.key.clone(),
+                            routing: entry.routing.clone(),
+                            concurrency: entry.concurrency,
+                        });
+                    }
                 }
+                Verdict::Stray { belongs_in } => {
+                    report.record_stray(entry.id.clone(), entry.routing.clone(), belongs_in);
+                    if delete_state.is_some() {
+                        page_candidates.push(Candidate {
+                            index: report.index.clone(),
+                            id: entry.id.clone(),
+                            key: entry.key.clone(),
+                            routing: entry.routing.clone(),
+                            concurrency: entry.concurrency,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((skipped_total, rejected_total)) = delete_state.as_mut()
+            && !page_candidates.is_empty()
+        {
+            let (still_doomed, recheck_skipped) =
+                recheck_candidates(client, table, columns, page_candidates).await?;
+            **skipped_total += recheck_skipped;
+            if !still_doomed.is_empty() {
+                let deletes = build_conditional_deletes(&still_doomed)?;
+                let (conflicts, rejected) = delete_orphans(sink.as_ref(), deletes).await?;
+                **skipped_total += conflicts;
+                **rejected_total += rejected;
             }
         }
     }
@@ -291,16 +416,16 @@ async fn one_index(
 /// of one key still leave room for what follows them and only more than
 /// `limit` fail, as the documented limit says.
 fn settle_page(
-    page: &[(String, Value, Option<String>)],
+    page: &[pg2osync_core::sink::ScannedKey],
     limit: usize,
 ) -> Result<(usize, Option<Value>)> {
-    let last = page.last().map(|(_, key, _)| key);
+    let last = page.last().map(|entry| &entry.key);
     if page.len() <= limit {
         return Ok((page.len(), last.cloned()));
     }
     let judged = page
         .iter()
-        .rposition(|(_, key, _)| Some(key) != last)
+        .rposition(|entry| Some(&entry.key) != last)
         .map_or(0, |n| n + 1);
     if judged == 0 {
         // moving past this key would skip copies nobody has seen, and a
@@ -310,7 +435,7 @@ fn settle_page(
             last.map(render_key).unwrap_or_default()
         );
     }
-    Ok((judged, Some(page[judged - 1].1.clone())))
+    Ok((judged, Some(page[judged - 1].key.clone())))
 }
 
 /// The template's columns with the type each has in the source, which is
@@ -588,10 +713,15 @@ mod tests {
         assert_eq!(render_row(&target, &[], &[]).expect("a name"), "users");
     }
 
-    fn hits(keys: &[i64]) -> Vec<(String, Value, Option<String>)> {
+    fn hits(keys: &[i64]) -> Vec<pg2osync_core::sink::ScannedKey> {
         keys.iter()
             .enumerate()
-            .map(|(n, key)| (format!("doc{n}"), json!(key), None))
+            .map(|(n, key)| pg2osync_core::sink::ScannedKey {
+                id: format!("doc{n}"),
+                key: json!(key),
+                routing: None,
+                concurrency: Some((n as u64 + 1, 1)),
+            })
             .collect()
     }
 
@@ -635,28 +765,16 @@ mod tests {
     }
 
     fn found(index: &str, orphan: &str, stray: &str) -> Report {
-        Report {
-            index: index.into(),
-            scanned: 2,
-            orphaned: vec![(orphan.into(), None)],
-            stray: vec![(stray.into(), Some("r".into()), "events-elsewhere".into())],
-        }
-    }
-
-    fn deleted(ops: &[LsnOp]) -> Vec<(String, String, Option<String>)> {
-        ops.iter()
-            .map(|op| match &op.op {
-                DocumentOp::Delete {
-                    index, id, routing, ..
-                } => (index.clone(), id.clone(), routing.clone()),
-                other => panic!("reconcile only deletes, got {other:?}"),
-            })
-            .collect()
+        let mut report = Report::empty(index.into());
+        report.scanned = 2;
+        report.record_orphan(orphan.into(), None);
+        report.record_stray(stray.into(), Some("r".into()), "events-elsewhere".into());
+        report
     }
 
     #[tokio::test]
     async fn a_failing_later_index_deletes_nothing_from_the_earlier_ones() {
-        let writes = std::cell::RefCell::new(Vec::new());
+        let deleted_indices = std::cell::RefCell::new(Vec::new());
         let outcome = walk_then_delete(
             vec!["events-acme".into(), "events-globex".into()],
             |index| async move {
@@ -667,69 +785,584 @@ mod tests {
                 }
             },
             true,
-            |ops| async {
-                writes.borrow_mut().push(ops);
-                Ok(())
+            |index| async {
+                deleted_indices.borrow_mut().push(index);
+                Ok((0, 0))
             },
         )
         .await;
         assert!(outcome.is_err());
         assert!(
-            writes.borrow().is_empty(),
+            deleted_indices.borrow().is_empty(),
             "a walk that did not finish must not act on what it saw so far"
         );
     }
 
     #[tokio::test]
-    async fn a_finished_walk_deletes_every_index_s_findings_in_one_write() {
-        let writes = std::cell::RefCell::new(Vec::new());
+    async fn a_finished_walk_deletes_every_index_with_drift_and_bounds_examples() {
+        let deleted_indices = std::cell::RefCell::new(Vec::new());
         let reports = walk_then_delete(
-            vec!["events-acme".into(), "events-globex".into()],
+            vec![
+                "events-acme".into(),
+                "events-clean".into(),
+                "events-globex".into(),
+            ],
             |index| async move {
-                let (orphan, stray) = if index == "events-acme" {
-                    ("1", "2")
-                } else {
-                    ("3", "4")
-                };
-                Ok(found(&index, orphan, stray))
+                if index == "events-clean" {
+                    return Ok(Report::empty(index));
+                }
+                let mut report = found(&index, "1", "2");
+                for i in 0..50 {
+                    report.record_orphan(format!("extra-{i}"), None);
+                }
+                Ok(report)
             },
             true,
-            |ops| async {
-                writes.borrow_mut().push(ops);
-                Ok(())
+            |index| async {
+                deleted_indices.borrow_mut().push(index);
+                Ok((1, 0))
             },
         )
         .await
         .expect("the walk finished");
-        assert_eq!(reports.len(), 2);
-        let writes = writes.into_inner();
-        assert_eq!(writes.len(), 1);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].orphaned_count, 51);
+        assert_eq!(reports[0].orphaned.len(), MAX_REPORT_EXAMPLES);
         assert_eq!(
-            deleted(&writes[0]),
-            vec![
-                ("events-acme".into(), "1".into(), None),
-                ("events-acme".into(), "2".into(), Some("r".into())),
-                ("events-globex".into(), "3".into(), None),
-                ("events-globex".into(), "4".into(), Some("r".into())),
-            ],
-            "each delete names the index its document was found in"
+            deleted_indices.into_inner(),
+            vec!["events-acme".to_string(), "events-globex".to_string()]
         );
     }
 
     #[tokio::test]
+    async fn skipped_counts_are_recorded_on_the_report() {
+        let reports = walk_then_delete(
+            vec!["events-acme".into()],
+            |index| async move { Ok(found(&index, "1", "2")) },
+            true,
+            |_index| async { Ok((2, 0)) },
+        )
+        .await
+        .expect("recheck spared live row");
+        assert_eq!(reports[0].skipped, 2);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_without_seq_no_is_refused() {
+        let err = build_conditional_deletes(&[Candidate {
+            index: "orders".into(),
+            id: "1".into(),
+            key: json!(1),
+            routing: None,
+            concurrency: None,
+        }])
+        .expect_err("must never issue an unguarded delete");
+        assert!(err.to_string().contains("_seq_no"), "{err}");
+    }
+
+    #[tokio::test]
     async fn without_delete_a_finished_walk_writes_nothing() {
-        let writes = std::cell::RefCell::new(Vec::new());
+        let deleted_indices = std::cell::RefCell::new(Vec::new());
         walk_then_delete(
             vec!["events-acme".into()],
             |index| async move { Ok(found(&index, "1", "2")) },
             false,
-            |ops| async {
-                writes.borrow_mut().push(ops);
-                Ok(())
+            |index| async {
+                deleted_indices.borrow_mut().push(index);
+                Ok((0, 0))
             },
         )
         .await
         .expect("the walk finished");
-        assert!(writes.borrow().is_empty());
+        assert!(deleted_indices.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn permanent_delete_refusals_fail_reconcile() {
+        use pg2osync_core::sink::ConditionalDeleteOutcome;
+        struct RejectingSink;
+        #[async_trait::async_trait]
+        impl Sink for RejectingSink {
+            async fn ensure_ready(
+                &self,
+                _: &[pg2osync_core::sink::IndexSpec],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, pg2osync_core::CoreError> {
+                Ok(vec![])
+            }
+            async fn write(
+                &self,
+                _: Vec<pg2osync_core::sink::LsnOp>,
+            ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::SinkAck::written(None))
+            }
+            async fn delete_if_unchanged(
+                &self,
+                deletes: Vec<ConditionalDelete>,
+            ) -> Result<ConditionalDeleteOutcome, pg2osync_core::CoreError> {
+                Ok(ConditionalDeleteOutcome {
+                    deleted: 0,
+                    conflicts: 0,
+                    rejected: vec![(
+                        deletes[0].index.clone(),
+                        deletes[0].id.clone(),
+                        "forbidden".into(),
+                    )],
+                })
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::Checkpoint,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn clear_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn health(
+                &self,
+            ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Err(pg2osync_core::CoreError::Sink("no quarantine".into()))
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+            {
+                Err(pg2osync_core::CoreError::Sink("no rejects".into()))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+                Err(pg2osync_core::CoreError::Sink("no rejects".into()))
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                pg2osync_core::CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError>
+            {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, pg2osync_core::CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+        }
+
+        let op = ConditionalDelete {
+            index: "orders".into(),
+            id: "1".into(),
+            routing: None,
+            if_seq_no: 1,
+            if_primary_term: 1,
+        };
+        let (_conflicts, rejected) = delete_orphans(&RejectingSink, vec![op])
+            .await
+            .expect("delete_orphans returns rejected count");
+        assert_eq!(rejected, 1, "reconcile must fail when deletes were refused");
+        let err = walk_then_delete(
+            vec!["orders".into()],
+            |index| async move { Ok(found(&index, "1", "2")) },
+            true,
+            |_index| async { Ok((0, rejected)) },
+        )
+        .await
+        .err()
+        .expect("reconcile must exit with an error when deletes were refused");
+        assert!(err.to_string().contains("1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reconcile_delete_preserves_reinserted_row_via_concurrency_token() {
+        use pg2osync_core::sink::ConditionalDeleteOutcome;
+        // Simulate a row scanned as orphan at (seq_no=5, primary_term=1), then
+        // re-inserted by the live stream before delete_if_unchanged runs.
+        struct ConflictSink;
+        #[async_trait::async_trait]
+        impl Sink for ConflictSink {
+            async fn ensure_ready(
+                &self,
+                _: &[pg2osync_core::sink::IndexSpec],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, pg2osync_core::CoreError> {
+                Ok(vec![])
+            }
+            async fn write(
+                &self,
+                _: Vec<pg2osync_core::sink::LsnOp>,
+            ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::SinkAck::written(None))
+            }
+            async fn delete_if_unchanged(
+                &self,
+                deletes: Vec<ConditionalDelete>,
+            ) -> Result<ConditionalDeleteOutcome, pg2osync_core::CoreError> {
+                assert_eq!(deletes[0].if_seq_no, 5);
+                assert_eq!(deletes[0].if_primary_term, 1);
+                Ok(ConditionalDeleteOutcome {
+                    deleted: 0,
+                    conflicts: 1,
+                    rejected: vec![],
+                })
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::Checkpoint,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn clear_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+            {
+                Ok((vec![], 0))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                pg2osync_core::CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError>
+            {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, pg2osync_core::CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            async fn health(
+                &self,
+            ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+        }
+
+        let candidate = Candidate {
+            index: "orders".into(),
+            id: "1".into(),
+            key: json!(1),
+            routing: None,
+            concurrency: Some((5, 1)),
+        };
+        let deletes = build_conditional_deletes(&[candidate]).expect("guarded delete built");
+        let (conflicts, rejected) = delete_orphans(&ConflictSink, deletes)
+            .await
+            .expect("version conflict is not an error");
+        assert_eq!(conflicts, 1);
+        assert_eq!(rejected, 0);
+
+        let unguarded = Candidate {
+            index: "orders".into(),
+            id: "2".into(),
+            key: json!(2),
+            routing: None,
+            concurrency: None,
+        };
+        let err = build_conditional_deletes(&[unguarded])
+            .expect_err("must refuse delete without _seq_no/_primary_term");
+        assert!(err.to_string().contains("_seq_no"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reconcile_delete_removes_document_resurrected_by_late_bulk() {
+        use pg2osync_core::sink::ConditionalDeleteOutcome;
+        // Simulate row 42 deleted in source while a late expired resnapshot bulk
+        // resurrected it at (seq_no=7, primary_term=1). reconcile --delete scans
+        // it, sees it missing from source, and removes it conditionally.
+        struct StoreSink(std::sync::Mutex<HashMap<String, (u64, u64)>>);
+        #[async_trait::async_trait]
+        impl Sink for StoreSink {
+            async fn ensure_ready(
+                &self,
+                _: &[pg2osync_core::sink::IndexSpec],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, pg2osync_core::CoreError> {
+                Ok(vec![])
+            }
+            async fn write(
+                &self,
+                _: Vec<pg2osync_core::sink::LsnOp>,
+            ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::SinkAck::written(None))
+            }
+            async fn delete_if_unchanged(
+                &self,
+                deletes: Vec<ConditionalDelete>,
+            ) -> Result<ConditionalDeleteOutcome, pg2osync_core::CoreError> {
+                let mut docs = self.0.lock().unwrap();
+                let mut deleted = 0;
+                let mut conflicts = 0;
+                for d in deletes {
+                    match docs.get(&d.id).copied() {
+                        Some((s, t)) if s == d.if_seq_no && t == d.if_primary_term => {
+                            docs.remove(&d.id);
+                            deleted += 1;
+                        }
+                        Some(_) => conflicts += 1,
+                        None => {}
+                    }
+                }
+                Ok(ConditionalDeleteOutcome {
+                    deleted,
+                    conflicts,
+                    rejected: vec![],
+                })
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::Checkpoint,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn clear_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+            {
+                Ok((vec![], 0))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                pg2osync_core::CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError>
+            {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, pg2osync_core::CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            async fn health(
+                &self,
+            ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+        }
+
+        let store = StoreSink(std::sync::Mutex::new(HashMap::from([(
+            "42".into(),
+            (7, 1),
+        )])));
+        let candidate = Candidate {
+            index: "orders".into(),
+            id: "42".into(),
+            key: json!(42),
+            routing: None,
+            concurrency: Some((7, 1)),
+        };
+        let deletes = build_conditional_deletes(&[candidate]).expect("guarded delete built");
+        let (conflicts, rejected) = delete_orphans(&store, deletes)
+            .await
+            .expect("orphan delete succeeds");
+        assert_eq!(conflicts, 0);
+        assert_eq!(rejected, 0);
+        assert!(
+            store.0.lock().unwrap().is_empty(),
+            "document resurrected by late expired resnapshot bulk must be removed"
+        );
     }
 }

@@ -38,7 +38,7 @@ psql_local() { docker exec "$PG" psql -U postgres -qtAc "$1"; }
 
 cleanup() {
   pkill -f "pg2osync run" 2> /dev/null || true
-  docker rm -f "$PG" > /dev/null 2>&1 || true
+  docker rm -fv "$PG" > /dev/null 2>&1 || true
   curl -s -XDELETE "$OS/$INDEX" > /dev/null 2>&1 || true
   rm -rf "$CERTS" "$CONFIG"
 }
@@ -81,7 +81,7 @@ say "server"
 # The key is copied out of the mount and chowned inside the container:
 # PostgreSQL refuses a key the postmaster does not own at 0600, and bind-mount
 # ownership is not something a host can promise across Docker platforms.
-docker rm -f "$PG" > /dev/null 2>&1 || true
+docker rm -fv "$PG" > /dev/null 2>&1 || true
 docker run -d --name "$PG" -p "$PORT:5432" \
   -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sourcedb \
   -v "$CERTS:/certs:ro" postgres:17 \

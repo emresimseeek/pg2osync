@@ -12,13 +12,14 @@ use opensearch::auth::Credentials;
 use opensearch::http::response::Response;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::ingest::IngestGetPipelineParts;
-use opensearch::params::{ExpandWildcards, VersionType};
+use opensearch::params::{ExpandWildcards, OpType, VersionType};
 use opensearch::{BulkOperation, BulkParts, GetParts, IndexParts, OpenSearch};
 use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::position::Position;
 use pg2osync_core::sink::{
-    BulkLoadSettings, DocumentOp, Health, IndexSpec, LsnOp, Rejection, Sink, SinkAck, StoredReject,
+    BulkLoadSettings, ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec,
+    LeaseToken, LsnOp, Rejection, ScannedKey, Sink, SinkAck, StoredReject, WriteGuard,
     index_matches_pattern,
 };
 use serde_json::{Value, json};
@@ -120,6 +121,7 @@ pub fn lease_doc(lease: &Lease) -> Value {
         "lease_interval_ms": lease.interval_ms,
         "instance_id": lease.holder,
         "updated_at_epoch": lease.refreshed_at_epoch,
+        "lease_released": lease.released,
     })
 }
 
@@ -136,6 +138,7 @@ pub fn lease_from_doc(src: &Value) -> Option<Lease> {
         interval_ms: src["lease_interval_ms"].as_u64()?,
         holder: src["instance_id"].as_str().unwrap_or_default().to_string(),
         refreshed_at_epoch: src["updated_at_epoch"].as_u64().unwrap_or_default(),
+        released: src["lease_released"].as_bool().unwrap_or(false),
     })
 }
 
@@ -182,6 +185,615 @@ pub struct OpenSearchSink {
     known_indexes: Mutex<HashSet<String>>,
     /// Whether every bulk action has to land on an alias.
     require_alias: bool,
+    /// Notified immediately on 401/403 responses and recovery during retries.
+    auth_observer: Mutex<Option<AuthObserver>>,
+    /// Checked before every mutating attempt to fence retries and split halves
+    /// and cap request timeouts to the remaining lease window.
+    write_guard: Mutex<Option<WriteGuard>>,
+}
+
+pub(crate) async fn run_guarded<T, Fut>(
+    guard: &Mutex<Option<WriteGuard>>,
+    fut: Fut,
+) -> Result<T, CoreError>
+where
+    Fut: std::future::Future<Output = Result<T, CoreError>>,
+{
+    let Some(g) = lock(guard).clone() else {
+        return fut.await;
+    };
+    g.check()?;
+    let lost = g.wait_lost();
+    tokio::select! {
+        biased;
+        err = lost => Err(err),
+        res = fut => res,
+    }
+}
+
+pub(crate) fn check_write_guard(guard: &Mutex<Option<WriteGuard>>) -> Result<(), CoreError> {
+    if let Some(g) = lock(guard).clone() {
+        g.check()?;
+    }
+    Ok(())
+}
+
+/// Validate a single-document index write response (`_id`, `result`, `_shards.failed`).
+pub(crate) fn check_index_write_body(
+    body: &Value,
+    expected_id: &str,
+    what: &str,
+) -> Result<(), CoreError> {
+    if body.get("_id").and_then(Value::as_str) != Some(expected_id) {
+        return Err(CoreError::Sink(format!(
+            "{what}: response _id mismatch (expected {expected_id:?}): {body}"
+        )));
+    }
+    if !matches!(
+        body.get("result").and_then(Value::as_str),
+        Some("created" | "updated" | "noop")
+    ) {
+        return Err(CoreError::Sink(format!(
+            "{what}: unexpected index result: {body}"
+        )));
+    }
+    match body
+        .get("_shards")
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+    {
+        Some(0) => Ok(()),
+        Some(failed) => Err(CoreError::SinkTransient(format!(
+            "{what}: {failed} shard(s) failed during index write"
+        ))),
+        None => Err(CoreError::Sink(format!(
+            "{what}: index write response missing _shards.failed: {body}"
+        ))),
+    }
+}
+
+pub(crate) type AuthObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+pub(crate) enum BulkAttempt {
+    Ok { permanent: Vec<(usize, String)> },
+    Split { reason: String },
+}
+
+fn bulk_split_reason(status: u16, body: &Value) -> String {
+    if let Some(error_type) = body["error"]["type"].as_str() {
+        return match body["error"]["reason"].as_str() {
+            Some(reason) => format!("{error_type}: {reason}"),
+            None => format!("http {status}: {error_type}"),
+        };
+    }
+    if !body.is_null() {
+        return format!("http {status}: {body}");
+    }
+    if status == 413 {
+        "http 413: payload too large (single document exceeds target limit)".to_string()
+    } else {
+        format!("http {status}")
+    }
+}
+
+/// Classify a non-2xx HTTP status into the sink error taxonomy.
+pub(crate) fn status_error(status: u16, what: &str, body: &Value) -> CoreError {
+    let reason = if body.is_null() {
+        format!("{what}: http {status}")
+    } else {
+        format!("{what}: http {status} {body}")
+    };
+    match status {
+        401 | 403 => CoreError::SinkAuth(reason),
+        408 | 429 | 500..=599 => CoreError::SinkTransient(reason),
+        _ => CoreError::Sink(reason),
+    }
+}
+
+/// Validate a `_search` HTTP status and response envelope before reading hits.
+pub(crate) fn check_search_body<'a>(
+    status: u16,
+    what: &str,
+    body: &'a Value,
+) -> Result<&'a [Value], CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    if let Some(error) = body.get("error") {
+        return Err(CoreError::Sink(format!("{what}: {error}")));
+    }
+    match body.get("timed_out").and_then(Value::as_bool) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(CoreError::SinkTransient(format!(
+                "{what}: search timed out"
+            )));
+        }
+        None => {
+            return Err(CoreError::Sink(format!(
+                "{what}: search response missing boolean timed_out: {body}"
+            )));
+        }
+    }
+    match body
+        .get("_shards")
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+    {
+        Some(0) => {}
+        Some(failed) => {
+            return Err(CoreError::SinkTransient(format!(
+                "{what}: {failed} shard(s) failed during search"
+            )));
+        }
+        None => {
+            return Err(CoreError::Sink(format!(
+                "{what}: search response missing _shards.failed: {body}"
+            )));
+        }
+    }
+    body.get("hits")
+        .and_then(|h| h.get("hits"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| CoreError::Sink(format!("{what}: missing hits.hits array: {body}")))
+}
+
+/// Validate an `_mget` response and return `_source` documents in request order.
+pub(crate) fn check_mget_docs(
+    status: u16,
+    what: &str,
+    body: &Value,
+    expected: usize,
+) -> Result<Vec<Option<Value>>, CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    let Some(docs) = body.get("docs").and_then(Value::as_array) else {
+        return Err(CoreError::Sink(format!(
+            "{what}: missing docs array: {body}"
+        )));
+    };
+    if docs.len() != expected {
+        return Err(CoreError::Sink(format!(
+            "{what}: expected {expected} docs, got {}",
+            docs.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in docs {
+        if let Some(error) = doc.get("error") {
+            if error["type"] == "index_not_found_exception" {
+                out.push(None);
+                continue;
+            }
+            return Err(CoreError::Sink(format!("{what}: item error {error}")));
+        }
+        out.push(doc.get("_source").cloned());
+    }
+    Ok(out)
+}
+
+/// Validate a single-document GET response and return its `_source`.
+pub(crate) fn require_source_doc<'a>(
+    status: u16,
+    what: &str,
+    body: &'a Value,
+) -> Result<&'a Value, CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    if body.get("found").and_then(Value::as_bool) == Some(false) {
+        return Err(CoreError::Sink(format!(
+            "{what}: 2xx response reported found=false: {body}"
+        )));
+    }
+    body.get("_source")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| CoreError::Sink(format!("{what}: missing _source: {body}")))
+}
+
+/// Validate a `_delete_by_query` HTTP response.
+pub(crate) fn check_delete_by_query(
+    status: u16,
+    what: &str,
+    body: &Value,
+) -> Result<(), CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    match body.get("timed_out").and_then(Value::as_bool) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(CoreError::SinkTransient(format!(
+                "{what}: delete_by_query timed out"
+            )));
+        }
+        None => {
+            return Err(CoreError::Sink(format!(
+                "{what}: delete_by_query missing boolean timed_out: {body}"
+            )));
+        }
+    }
+    if let Some(failed) = body["_shards"]["failed"].as_u64()
+        && failed > 0
+    {
+        return Err(CoreError::SinkTransient(format!(
+            "{what}: {failed} shard(s) failed during delete_by_query"
+        )));
+    }
+    match body.get("failures").and_then(Value::as_array) {
+        Some(failures) if failures.is_empty() => Ok(()),
+        Some(failures) => Err(CoreError::Sink(format!(
+            "{what}: delete_by_query reported {} failure(s): {failures:?}",
+            failures.len()
+        ))),
+        None => Err(CoreError::Sink(format!(
+            "{what}: delete_by_query missing failures array: {body}"
+        ))),
+    }
+}
+
+pub(crate) enum ConditionalBulkAttempt {
+    Done(ConditionalDeleteOutcome),
+    Split,
+}
+
+/// Validate a guarded bulk-delete response (`if_seq_no` / `if_primary_term`).
+///
+/// A version conflict means the document changed since the scan and is spared;
+/// an absent document is already gone; auth and transient failures propagate so
+/// the caller retries or stops without claiming success.
+pub(crate) fn parse_conditional_bulk_deletes(
+    status: u16,
+    body: &Value,
+    deletes: &[ConditionalDelete],
+) -> Result<ConditionalBulkAttempt, CoreError> {
+    if status == 413 {
+        return Ok(ConditionalBulkAttempt::Split);
+    }
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, "conditional delete", body));
+    }
+    if body.get("errors").and_then(Value::as_bool).is_none() {
+        return Err(CoreError::Sink(format!(
+            "conditional delete response missing boolean errors: {body}"
+        )));
+    }
+    let Some(items) = body.get("items").and_then(Value::as_array) else {
+        return Err(CoreError::Sink(format!(
+            "conditional delete response missing items array: {body}"
+        )));
+    };
+    if items.len() != deletes.len() {
+        return Err(CoreError::Sink(format!(
+            "conditional delete returned {} items for {} operations",
+            items.len(),
+            deletes.len()
+        )));
+    }
+    let mut outcome = ConditionalDeleteOutcome::default();
+    let mut retryable = false;
+    for (nth, (item, req)) in items.iter().zip(deletes.iter()).enumerate() {
+        let Some(entry) = item.get("delete").filter(|e| e.is_object()) else {
+            return Err(CoreError::Sink(format!(
+                "conditional delete item {nth} missing delete object: {item}"
+            )));
+        };
+        let Some(item_status) = entry.get("status").and_then(Value::as_u64) else {
+            return Err(CoreError::Sink(format!(
+                "conditional delete item {nth} missing integer status: {item}"
+            )));
+        };
+        let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
+        if (200..300).contains(&item_status) {
+            outcome.deleted += 1;
+        } else if item_status == 401 || item_status == 403 {
+            return Err(CoreError::SinkAuth(format!(
+                "conditional delete item {nth} failed with http {item_status}: {entry}"
+            )));
+        } else if item_status == 408 || item_status == 429 || (500..600).contains(&item_status) {
+            retryable = true;
+        } else if error_type == "version_conflict_engine_exception" {
+            outcome.conflicts += 1;
+        } else if is_absent(item) {
+            // Already deleted elsewhere.
+        } else if (400..500).contains(&item_status) {
+            let reason = match entry["error"]["reason"].as_str() {
+                Some(reason) => format!("{error_type}: {reason}"),
+                None => format!("http {item_status}"),
+            };
+            outcome
+                .rejected
+                .push((req.index.clone(), req.id.clone(), reason));
+        } else {
+            return Err(CoreError::Sink(format!(
+                "conditional delete item {nth} returned unexpected status {item_status}: {entry}"
+            )));
+        }
+    }
+    if retryable {
+        return Err(CoreError::SinkTransient(
+            "item-level 408/429/5xx in conditional delete response".into(),
+        ));
+    }
+    Ok(ConditionalBulkAttempt::Done(outcome))
+}
+
+/// Expected delete operation checked against each bulk-delete response item.
+pub(crate) struct ExpectedDelete<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) versioned: bool,
+}
+
+/// Validate a bulk-delete response for truncate and cascade loops.
+///
+/// Only a 2xx delete, a proven `version_conflict_engine_exception` for a
+/// matching versioned delete, or a matching absent document counts as done.
+pub(crate) fn count_bulk_deletes(
+    status: u16,
+    what: &str,
+    body: &Value,
+    expected: &[ExpectedDelete<'_>],
+) -> Result<usize, CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    if body.get("errors").and_then(Value::as_bool).is_none() {
+        return Err(CoreError::Sink(format!(
+            "{what}: bulk delete response missing boolean errors: {body}"
+        )));
+    }
+    let Some(items) = body.get("items").and_then(Value::as_array) else {
+        return Err(CoreError::Sink(format!(
+            "{what}: bulk delete response missing items array: {body}"
+        )));
+    };
+    if items.len() != expected.len() {
+        return Err(CoreError::Sink(format!(
+            "{what}: bulk delete returned {} items for {} operations",
+            items.len(),
+            expected.len()
+        )));
+    }
+    let mut deleted = 0usize;
+    let mut retryable = false;
+    for (nth, (item, exp)) in items.iter().zip(expected.iter()).enumerate() {
+        let Some(entry) = item
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("delete"))
+            .filter(|e| e.is_object())
+        else {
+            return Err(CoreError::Sink(format!(
+                "{what}: bulk delete item {nth} missing delete object: {item}"
+            )));
+        };
+        if let Some(got_id) = entry.get("_id").and_then(Value::as_str)
+            && got_id != exp.id
+        {
+            return Err(CoreError::Sink(format!(
+                "{what}: bulk delete item {nth} _id mismatch (expected {:?}, got {got_id:?}): {item}",
+                exp.id
+            )));
+        }
+        let Some(item_status) = entry.get("status").and_then(Value::as_u64) else {
+            return Err(CoreError::Sink(format!(
+                "{what}: bulk delete item {nth} missing integer status: {item}"
+            )));
+        };
+        let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
+        if (200..300).contains(&item_status) {
+            if entry.get("_id").and_then(Value::as_str) != Some(exp.id) {
+                return Err(CoreError::Sink(format!(
+                    "{what}: bulk delete item {nth} missing matching _id {:?}: {item}",
+                    exp.id
+                )));
+            }
+            deleted += 1;
+        } else if item_status == 401 || item_status == 403 {
+            return Err(CoreError::SinkAuth(format!(
+                "{what}: bulk delete item {nth} failed with http {item_status}: {entry}"
+            )));
+        } else if item_status == 408 || item_status == 429 || (500..600).contains(&item_status) {
+            retryable = true;
+        } else if item_status == 409 && error_type == "version_conflict_engine_exception" {
+            if !exp.versioned || entry.get("_id").and_then(Value::as_str) != Some(exp.id) {
+                return Err(CoreError::Sink(format!(
+                    "{what}: bulk delete item {nth} returned unexpected 409 conflict: {item}"
+                )));
+            }
+        } else if is_absent(item) {
+            if entry["error"]["type"] != "index_not_found_exception"
+                && entry.get("_id").and_then(Value::as_str) != Some(exp.id)
+            {
+                return Err(CoreError::Sink(format!(
+                    "{what}: bulk delete item {nth} absent _id mismatch: {item}"
+                )));
+            }
+        } else {
+            return Err(CoreError::Sink(format!(
+                "{what}: bulk delete item {nth} failed with http {item_status}: {entry}"
+            )));
+        }
+    }
+    if retryable {
+        return Err(CoreError::SinkTransient(format!(
+            "{what}: item-level 408/429/5xx in bulk delete response"
+        )));
+    }
+    Ok(deleted)
+}
+
+/// Validate a `_refresh` response so shard failures are never treated as a
+/// clean refresh before a search or cascade delete.
+pub(crate) fn check_refresh_body(status: u16, what: &str, body: &Value) -> Result<(), CoreError> {
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, body));
+    }
+    match body
+        .get("_shards")
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+    {
+        Some(0) => Ok(()),
+        Some(failed) => Err(CoreError::SinkTransient(format!(
+            "{what}: {failed} shard(s) failed during refresh"
+        ))),
+        None => Err(CoreError::Sink(format!(
+            "{what}: refresh response missing _shards.failed: {body}"
+        ))),
+    }
+}
+
+/// Validate a `_bulk` HTTP response and triage every item in order.
+pub(crate) fn parse_bulk_response(
+    status: u16,
+    body: &Value,
+    ops: &[LsnOp],
+) -> Result<BulkAttempt, CoreError> {
+    let expected = ops.len();
+    if status == 400 || status == 413 {
+        return Ok(BulkAttempt::Split {
+            reason: bulk_split_reason(status, body),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, "bulk", body));
+    }
+    if body.get("errors").and_then(Value::as_bool).is_none() {
+        return Err(CoreError::Sink(format!(
+            "bulk response missing boolean errors field: {body}"
+        )));
+    }
+    let Some(items) = body.get("items").and_then(Value::as_array) else {
+        return Err(CoreError::Sink(format!(
+            "bulk response missing items array: {body}"
+        )));
+    };
+    if items.len() != expected {
+        return Err(CoreError::Sink(format!(
+            "bulk response returned {} items for {expected} operations",
+            items.len()
+        )));
+    }
+
+    let mut retryable = false;
+    let mut permanent = Vec::new();
+    for (nth, item) in items.iter().enumerate() {
+        // The action name keys the result ("index"/"create"/"update"/"delete").
+        let Some((action_key, entry)) = item
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.iter().next())
+            .filter(|(_, entry)| entry.is_object())
+        else {
+            return Err(CoreError::Sink(format!(
+                "bulk item {nth} is malformed: {item}"
+            )));
+        };
+        let Some(item_status) = entry.get("status").and_then(Value::as_u64) else {
+            return Err(CoreError::Sink(format!(
+                "bulk item {nth} missing integer status: {item}"
+            )));
+        };
+        let (expected_action, expected_id, is_versioned) = match ops.get(nth).map(|o| &o.op) {
+            Some(DocumentOp::Upsert { id, version, .. }) => {
+                ("index", id.as_str(), external_version(*version).is_some())
+            }
+            Some(DocumentOp::Delete { id, version, .. }) => {
+                ("delete", id.as_str(), external_version(*version).is_some())
+            }
+            other => {
+                return Err(CoreError::Sink(format!(
+                    "bulk item {nth} received for non-bulk operation {other:?}: {item}"
+                )));
+            }
+        };
+        if action_key != expected_action || entry["_id"].as_str() != Some(expected_id) {
+            return Err(CoreError::Sink(format!(
+                "bulk item {nth} mismatch (expected {expected_action}/{expected_id}): {item}"
+            )));
+        }
+        let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
+        if item_status == 401 || item_status == 403 {
+            return Err(CoreError::SinkAuth(format!(
+                "bulk item {nth} failed with http {item_status}: {entry}"
+            )));
+        } else if item_status == 408 || item_status == 429 || (500..600).contains(&item_status) {
+            retryable = true;
+        } else if item_status == 413 {
+            let reason = match entry["error"]["reason"].as_str() {
+                Some(reason) => format!("{error_type}: {reason}"),
+                None => "http 413: payload too large".to_string(),
+            };
+            permanent.push((nth, reason));
+        } else if let Some(reason) = require_alias_refusal(entry) {
+            permanent.push((nth, reason));
+        } else if item_status == 409 && error_type == "version_conflict_engine_exception" {
+            if !is_versioned {
+                return Err(CoreError::Sink(format!(
+                    "bulk item {nth} returned unexpected 409 version conflict for operation {:?}: {item}",
+                    ops.get(nth).map(|o| &o.op)
+                )));
+            }
+            // A later position already holds this document, so declining this
+            // write is the ordering rule working rather than a failure.
+            tracing::debug!(
+                target: "pg2osync::sink",
+                "version conflict on {} left the newer document in place: {}",
+                entry["_id"].as_str().unwrap_or("?"),
+                entry["error"]["reason"].as_str().unwrap_or("?")
+            );
+        } else if is_absent(item) {
+            // A delete with nothing to delete (or missing templated index) is
+            // the desired end state on at-least-once replay.
+            tracing::debug!(
+                target: "pg2osync::sink",
+                "{} was already absent",
+                entry["_id"].as_str().unwrap_or("?")
+            );
+        } else if (400..500).contains(&item_status) {
+            let reason = match entry["error"]["reason"].as_str() {
+                Some(reason) => format!("{error_type}: {reason}"),
+                None => format!("http {item_status}"),
+            };
+            permanent.push((nth, reason));
+        } else if !(200..300).contains(&item_status) {
+            return Err(CoreError::Sink(format!(
+                "bulk item {nth} returned unexpected status {item_status}: {entry}"
+            )));
+        }
+    }
+    if retryable {
+        return Err(CoreError::SinkTransient(
+            "item-level 408/429/5xx in bulk response".into(),
+        ));
+    }
+    Ok(BulkAttempt::Ok { permanent })
+}
+
+/// Read an HTTP response's status and body as JSON without masking non-2xx
+/// status codes behind a JSON parse error from a proxy HTML page.
+async fn read_opensearch_response(resp: Response, what: &str) -> Result<(u16, Value), CoreError> {
+    let status = resp.status_code().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CoreError::SinkTransient(format!("{what}: reading response body: {e}")))?;
+    if !(200..300).contains(&status) {
+        let body = serde_json::from_str(&text).unwrap_or_else(|_| {
+            if text.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(text)
+            }
+        });
+        return Ok((status, body));
+    }
+    let body = serde_json::from_str(&text)
+        .map_err(|e| CoreError::Sink(format!("{what}: invalid JSON response: {e}")))?;
+    Ok((status, body))
 }
 
 #[derive(Debug, Clone)]
@@ -310,10 +922,36 @@ impl RetryPolicy {
 
 /// Run one request until it succeeds, fails permanently, or hits a limit.
 ///
-/// Shared by both bulk sinks so the two answer to the same policy. The clock is
+/// Shared by the sinks so they answer to the same policy. The clock is
 /// tokio's, which a paused-time test can drive without waiting for it.
+#[cfg(test)]
 pub(crate) async fn retry_transient<T, F, Fut>(
     retry: &RetryPolicy,
+    attempt: F,
+) -> Result<T, CoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, CoreError>>,
+{
+    retry_transient_observed(retry, None, attempt).await
+}
+
+pub(crate) async fn retry_transient_observed<T, F, Fut>(
+    retry: &RetryPolicy,
+    observer: Option<&AuthObserver>,
+    attempt: F,
+) -> Result<T, CoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, CoreError>>,
+{
+    retry_transient_guarded(retry, observer, None, attempt).await
+}
+
+pub(crate) async fn retry_transient_guarded<T, F, Fut>(
+    retry: &RetryPolicy,
+    observer: Option<&AuthObserver>,
+    guard: Option<&Mutex<Option<WriteGuard>>>,
     mut attempt: F,
 ) -> Result<T, CoreError>
 where
@@ -323,9 +961,25 @@ where
     let mut failures = 0u32;
     let mut first_failure = None;
     loop {
+        if let Some(g) = guard {
+            check_write_guard(g)?;
+        }
         let error = match attempt().await {
-            Ok(done) => return Ok(done),
-            Err(e) if is_retryable(&e) => e,
+            Ok(done) => {
+                if let Some(obs) = observer {
+                    obs(None);
+                }
+                return Ok(done);
+            }
+            Err(e) if is_retryable(&e) => {
+                if let Some(g) = guard {
+                    check_write_guard(g)?;
+                }
+                if let (CoreError::SinkAuth(reason), Some(obs)) = (&e, observer) {
+                    obs(Some(reason));
+                }
+                e
+            }
             Err(e) => return Err(e),
         };
         failures += 1;
@@ -363,6 +1017,7 @@ fn gave_up(
     // has to tell a target that was merely unreachable from one that refused
     match error {
         CoreError::SinkTransient(_) => CoreError::SinkTransient(message),
+        CoreError::SinkAuth(_) => CoreError::SinkAuth(message),
         _ => CoreError::Sink(message),
     }
 }
@@ -395,6 +1050,14 @@ impl OpenSearchSink {
             .parse()
             .map_err(|e| CoreError::Sink(format!("invalid target url: {e}")))?;
         let mut builder = TransportBuilder::new(SingleNodeConnectionPool::new(pool_url));
+        if !cfg.tls_verify {
+            tracing::warn!(
+                target: "pg2osync::sink",
+                "tls_verify is false: TLS certificate verification is disabled; \
+                 use only for local development, never in production"
+            );
+            builder = builder.cert_validation(opensearch::cert::CertificateValidation::None);
+        }
         if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
             builder = builder.auth(Credentials::Basic(u.clone(), p.clone()));
         }
@@ -407,6 +1070,8 @@ impl OpenSearchSink {
             templates: Mutex::new(Vec::new()),
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
+            auth_observer: Mutex::new(None),
+            write_guard: Mutex::new(None),
         })
     }
 
@@ -428,6 +1093,30 @@ impl OpenSearchSink {
     ///
     /// `index` may be the glob of a templated table. The search expands it,
     /// and each hit is deleted from the index it was found in.
+    async fn clear_scroll(&self, scroll_id: Option<&str>) {
+        let Some(sid) = scroll_id else {
+            return;
+        };
+        match self
+            .client
+            .clear_scroll(opensearch::ClearScrollParts::None)
+            .body(json!({"scroll_id": [sid]}))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status_code().is_success() => {}
+            Ok(resp) => tracing::warn!(
+                target: "pg2osync::sink",
+                "failed to clear scroll {sid}: http {}",
+                resp.status_code()
+            ),
+            Err(e) => tracing::warn!(
+                target: "pg2osync::sink",
+                "failed to clear scroll {sid}: {e}"
+            ),
+        }
+    }
+
     async fn truncate_at_version(
         &self,
         index: &str,
@@ -435,97 +1124,175 @@ impl OpenSearchSink {
         query: &Value,
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
+        let what = format!("truncate {index}");
+        let observer = lock(&self.auth_observer).clone();
+        let mut scroll_id: Option<String> = None;
+        let mut prev_page: Option<Vec<(String, String)>> = None;
+        let mut result = Ok(());
         loop {
-            // a glob whose rows have not rendered a single index yet matches
-            // nothing, which is an empty table rather than a missing one
-            let resp = self
-                .client
-                .search(opensearch::SearchParts::Index(&[index]))
-                .allow_no_indices(true)
-                .expand_wildcards(&[ExpandWildcards::Open])
-                .body(json!({"size": PAGE, "_source": false, "query": query}))
-                .send()
-                .await
-                .map_err(http_err)?;
-            let body: Value = resp.json().await.map_err(http_err)?;
-            // a join child lives on its parent's shard, and the delete has to
-            // name that shard the way the write did; a hit without an index
-            // is skipped rather than deleted from the glob, which would fail
-            let hits: Vec<(String, String, Option<String>)> = body["hits"]["hits"]
-                .as_array()
-                .map(|hits| {
-                    hits.iter()
-                        .filter_map(|hit| {
-                            let found_in = hit["_index"].as_str()?;
-                            hit["_id"].as_str().map(|id| {
-                                (
-                                    found_in.to_string(),
-                                    id.to_string(),
-                                    hit["_routing"].as_str().map(str::to_string),
-                                )
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if hits.is_empty() {
-                return Ok(());
+            if let Err(e) = check_write_guard(&self.write_guard) {
+                result = Err(e);
+                break;
             }
-
-            let ops: Vec<BulkOperation<Value>> = hits
+            let search_res = match &scroll_id {
+                None => {
+                    // a glob whose rows have not rendered a single index yet matches
+                    // nothing, which is an empty table rather than a missing one
+                    self.client
+                        .search(opensearch::SearchParts::Index(&[index]))
+                        .scroll("1m")
+                        .allow_no_indices(true)
+                        .expand_wildcards(&[ExpandWildcards::Open])
+                        .body(json!({
+                            "size": PAGE,
+                            "sort": ["_doc"],
+                            "_source": false,
+                            "query": query
+                        }))
+                        .send()
+                        .await
+                        .map_err(http_err)
+                }
+                Some(sid) => self
+                    .client
+                    .scroll(opensearch::ScrollParts::None)
+                    .body(json!({"scroll": "1m", "scroll_id": sid}))
+                    .send()
+                    .await
+                    .map_err(http_err),
+            };
+            let resp = match search_res {
+                Ok(r) => r,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let (status, body) = match read_opensearch_response(resp, &what).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let raw_hits = match check_search_body(status, &what, &body) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if let Some(sid) = body.get("_scroll_id").and_then(Value::as_str) {
+                scroll_id = Some(sid.to_string());
+            }
+            if raw_hits.is_empty() {
+                break;
+            }
+            if scroll_id.is_none() {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: search response missing _scroll_id: {body}"
+                )));
+                break;
+            }
+            let mut hits = Vec::with_capacity(raw_hits.len());
+            let mut hit_err = None;
+            for hit in raw_hits {
+                let Some(found_in) = hit["_index"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _index: {hit}"
+                    )));
+                    break;
+                };
+                let Some(id) = hit["_id"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _id: {hit}"
+                    )));
+                    break;
+                };
+                hits.push((
+                    found_in.to_string(),
+                    id.to_string(),
+                    hit["_routing"].as_str().map(str::to_string),
+                ));
+            }
+            if let Some(e) = hit_err {
+                result = Err(e);
+                break;
+            }
+            let page_keys: Vec<(String, String)> = hits
                 .iter()
-                .map(|(found_in, id, routing)| {
-                    let op = BulkOperation::delete(id.clone())
-                        .index(found_in.clone())
-                        .version(version)
-                        .version_type(VersionType::ExternalGte);
-                    match routing {
-                        Some(r) => op.routing(r.clone()).into(),
-                        None => op.into(),
-                    }
-                })
+                .map(|(i, id, _)| (i.clone(), id.clone()))
                 .collect();
-            let resp = self
-                .client
-                .bulk(opensearch::BulkParts::None)
-                .body(ops)
-                .refresh(opensearch::params::Refresh::True)
-                .send()
-                .await
-                .map_err(http_err)?;
-            let body: Value = resp.json().await.map_err(http_err)?;
-            let deleted = body["items"]
-                .as_array()
-                .map(|items| {
-                    items
+            if prev_page.as_ref() == Some(&page_keys) {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: scroll repeated the same page without progress"
+                )));
+                break;
+            }
+            prev_page = Some(page_keys);
+
+            let del_res = retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ops: Vec<BulkOperation<Value>> = hits
                         .iter()
-                        .filter(|item| {
-                            item["delete"]["status"]
-                                .as_u64()
-                                .is_some_and(|s| (200..300).contains(&s))
+                        .map(|(found_in, id, routing)| {
+                            let op = BulkOperation::delete(id.clone())
+                                .index(found_in.clone())
+                                .version(version)
+                                .version_type(VersionType::ExternalGte);
+                            match routing {
+                                Some(r) => op.routing(r.clone()).into(),
+                                None => op.into(),
+                            }
                         })
-                        .count()
-                })
-                .unwrap_or(0);
-            if deleted == 0 {
-                // everything left was written after the truncate
-                return Ok(());
+                        .collect();
+                    let expected: Vec<ExpectedDelete<'_>> = hits
+                        .iter()
+                        .map(|(_, id, _)| ExpectedDelete {
+                            id: id.as_str(),
+                            versioned: true,
+                        })
+                        .collect();
+                    let what = &what;
+                    async move {
+                        let (status, body) = run_guarded(&self.write_guard, async {
+                            let resp = self
+                                .client
+                                .bulk(opensearch::BulkParts::None)
+                                .body(ops)
+                                .refresh(opensearch::params::Refresh::True)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    CoreError::SinkTransient(format!(
+                                        "{what}: bulk request failed: {e}"
+                                    ))
+                                })?;
+                            read_opensearch_response(resp, what).await
+                        })
+                        .await?;
+                        count_bulk_deletes(status, what, &body, &expected)
+                    }
+                },
+            )
+            .await;
+            if let Err(e) = del_res {
+                result = Err(e);
+                break;
             }
         }
+        self.clear_scroll(scroll_id.as_deref()).await;
+        result
     }
 
     /// Remove every child of one parent, at the parent's own position.
     ///
-    /// The children are found by the parent-id subfield the join field keeps
-    /// for each parent relation, minus the parent's own relation — the parent
-    /// document is deleted by the bulk action ahead of this, and `has_parent`
-    /// would find nothing once it is gone. Everything is routed to the
-    /// parent's shard, because that is the one shard a join child can be on.
-    ///
-    /// Terminates like `truncate_at_version`: a child written after the
-    /// parent's delete carries a higher version, its delete is refused, and
-    /// once only those remain a round deletes nothing. That survivor is the
-    /// ordering rule working, not a leak.
+    /// Walks all matching hits with a `_doc`-sorted scroll so a page holding
+    /// only newer survivors does not stop deletion of older children on later
+    /// pages.
     async fn delete_children(
         &self,
         index: &str,
@@ -535,6 +1302,7 @@ impl OpenSearchSink {
         version: Option<i64>,
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
+        check_write_guard(&self.write_guard)?;
         // a search only sees refreshed segments, so a child written moments
         // ago — in this very batch, even — would outlive the parent that
         // owns it
@@ -545,77 +1313,163 @@ impl OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, "pre-cascade refresh").await?;
+        let (status, body) = read_opensearch_response(resp, "pre-cascade refresh").await?;
+        check_refresh_body(status, "pre-cascade refresh", &body)?;
 
         let query = json!({"bool": {
             "filter": [{"term": {format!("{field}#{parent_name}"): parent_id}}],
             "must_not": [{"term": {field: parent_name}}]
         }});
+        let what = format!("find children of {index}/{parent_id}");
+        let delete_what = format!("delete children of {index}/{parent_id}");
+        let observer = lock(&self.auth_observer).clone();
+        let mut scroll_id: Option<String> = None;
+        let mut prev_page: Option<Vec<(String, String)>> = None;
+        let mut result = Ok(());
         loop {
-            let resp = self
-                .client
-                .search(opensearch::SearchParts::Index(&[index]))
-                .routing(&[parent_id])
-                .body(json!({"size": PAGE, "_source": false, "query": query}))
-                .send()
-                .await
-                .map_err(http_err)?;
-            let body: Value = resp.json().await.map_err(http_err)?;
-            if let Some(error) = body.get("error") {
-                return Err(CoreError::Sink(format!(
-                    "find children of {index}/{parent_id}: {error}"
+            if let Err(e) = check_write_guard(&self.write_guard) {
+                result = Err(e);
+                break;
+            }
+            let search_res = match &scroll_id {
+                None => self
+                    .client
+                    .search(opensearch::SearchParts::Index(&[index]))
+                    .scroll("1m")
+                    .routing(&[parent_id])
+                    .body(json!({
+                        "size": PAGE,
+                        "sort": ["_doc"],
+                        "_source": false,
+                        "query": query
+                    }))
+                    .send()
+                    .await
+                    .map_err(http_err),
+                Some(sid) => self
+                    .client
+                    .scroll(opensearch::ScrollParts::None)
+                    .body(json!({"scroll": "1m", "scroll_id": sid}))
+                    .send()
+                    .await
+                    .map_err(http_err),
+            };
+            let resp = match search_res {
+                Ok(r) => r,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let (status, body) = match read_opensearch_response(resp, &what).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let raw_hits = match check_search_body(status, &what, &body) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if let Some(sid) = body.get("_scroll_id").and_then(Value::as_str) {
+                scroll_id = Some(sid.to_string());
+            }
+            if raw_hits.is_empty() {
+                break;
+            }
+            if scroll_id.is_none() {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: search response missing _scroll_id: {body}"
                 )));
+                break;
             }
-            let ids: Vec<String> = body["hits"]["hits"]
-                .as_array()
-                .map(|hits| {
-                    hits.iter()
-                        .filter_map(|hit| hit["_id"].as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if ids.is_empty() {
-                return Ok(());
+            let mut ids = Vec::with_capacity(raw_hits.len());
+            let mut hit_err = None;
+            for hit in raw_hits {
+                let Some(id) = hit["_id"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _id: {hit}"
+                    )));
+                    break;
+                };
+                ids.push(id.to_string());
             }
-
-            let ops: Vec<BulkOperation<Value>> = ids
+            if let Some(e) = hit_err {
+                result = Err(e);
+                break;
+            }
+            let page_keys: Vec<(String, String)> = ids
                 .iter()
-                .map(|id| {
-                    let op = BulkOperation::delete(id.clone())
-                        .index(index.to_string())
-                        .routing(parent_id.to_string());
-                    match version {
-                        Some(v) => op.version(v).version_type(VersionType::ExternalGte).into(),
-                        None => op.into(),
-                    }
-                })
+                .map(|id| (index.to_string(), id.clone()))
                 .collect();
-            let resp = self
-                .client
-                .bulk(opensearch::BulkParts::None)
-                .body(ops)
-                .refresh(opensearch::params::Refresh::True)
-                .send()
-                .await
-                .map_err(http_err)?;
-            let body: Value = resp.json().await.map_err(http_err)?;
-            let deleted = body["items"]
-                .as_array()
-                .map(|items| {
-                    items
+            if prev_page.as_ref() == Some(&page_keys) {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: scroll repeated the same page without progress"
+                )));
+                break;
+            }
+            prev_page = Some(page_keys);
+
+            let del_res = retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ops: Vec<BulkOperation<Value>> = ids
                         .iter()
-                        .filter(|item| {
-                            item["delete"]["status"]
-                                .as_u64()
-                                .is_some_and(|s| (200..300).contains(&s))
+                        .map(|id| {
+                            let op = BulkOperation::delete(id.clone())
+                                .index(index.to_string())
+                                .routing(parent_id.to_string());
+                            match version {
+                                Some(v) => {
+                                    op.version(v).version_type(VersionType::ExternalGte).into()
+                                }
+                                None => op.into(),
+                            }
                         })
-                        .count()
-                })
-                .unwrap_or(0);
-            if deleted == 0 {
-                return Ok(());
+                        .collect();
+                    let expected: Vec<ExpectedDelete<'_>> = ids
+                        .iter()
+                        .map(|id| ExpectedDelete {
+                            id: id.as_str(),
+                            versioned: version.is_some(),
+                        })
+                        .collect();
+                    let delete_what = &delete_what;
+                    async move {
+                        let (status, body) = run_guarded(&self.write_guard, async {
+                            let resp = self
+                                .client
+                                .bulk(opensearch::BulkParts::None)
+                                .body(ops)
+                                .refresh(opensearch::params::Refresh::True)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    CoreError::SinkTransient(format!(
+                                        "{delete_what}: bulk request failed: {e}"
+                                    ))
+                                })?;
+                            read_opensearch_response(resp, delete_what).await
+                        })
+                        .await?;
+                        count_bulk_deletes(status, delete_what, &body, &expected)
+                    }
+                },
+            )
+            .await;
+            if let Err(e) = del_res {
+                result = Err(e);
+                break;
             }
         }
+        self.clear_scroll(scroll_id.as_deref()).await;
+        result
     }
 
     async fn warn_on_suspended_refresh(&self, names: &[&str]) {
@@ -645,17 +1499,20 @@ impl OpenSearchSink {
     }
 
     async fn put_settings(&self, index: &str, body: Value) -> Result<(), CoreError> {
-        let resp = self
-            .client
-            .indices()
-            .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
-                index,
-            ]))
-            .body(body)
-            .send()
-            .await
-            .map_err(http_err)?;
-        check_status(resp, &format!("settings for {index}")).await
+        run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .indices()
+                .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
+                    index,
+                ]))
+                .body(body)
+                .send()
+                .await
+                .map_err(http_err)?;
+            check_status(resp, &format!("settings for {index}")).await
+        })
+        .await
     }
 
     /// Create `name` with `mapping` unless it exists; whether this call made it.
@@ -676,31 +1533,40 @@ impl OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        if exists.status_code().is_success() {
-            return Ok(false);
+        match exists.status_code().as_u16() {
+            200..=299 => return Ok(false),
+            404 => {}
+            status => {
+                return Err(status_error(
+                    status,
+                    &format!("check index {name}"),
+                    &Value::Null,
+                ));
+            }
         }
         // an empty body leaves the index to whatever the target infers, or to
         // whatever index template the operator already manages
         let body = create_body_for(mapping, alias).unwrap_or_else(|| json!({}));
-        let resp = self
-            .client
-            .indices()
-            .create(opensearch::indices::IndicesCreateParts::Index(name))
-            .body(body)
-            .send()
-            .await
-            .map_err(http_err)?;
-        if resp.status_code().is_success() {
-            return Ok(true);
-        }
-        let status = resp.status_code();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        if already_exists(&body) {
-            return Ok(false);
-        }
-        Err(CoreError::Sink(format!(
-            "create index {name} failed: {status} {body}"
-        )))
+        run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .indices()
+                .create(opensearch::indices::IndicesCreateParts::Index(name))
+                .body(body)
+                .send()
+                .await
+                .map_err(http_err)?;
+            let status = resp.status_code().as_u16();
+            if (200..300).contains(&status) {
+                return Ok(true);
+            }
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if already_exists(&body) {
+                return Ok(false);
+            }
+            Err(status_error(status, &format!("create index {name}"), &body))
+        })
+        .await
     }
 
     /// Create any index this batch writes to that does not exist yet and that a
@@ -749,8 +1615,10 @@ impl OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        if exists.status_code().is_success() {
-            return Ok(());
+        match exists.status_code().as_u16() {
+            200..=299 => return Ok(()),
+            404 => {}
+            status => return Err(status_error(status, "check meta index", &Value::Null)),
         }
         let resp = self
             .client
@@ -775,8 +1643,10 @@ impl OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        if exists.status_code().is_success() {
-            return Ok(());
+        match exists.status_code().as_u16() {
+            200..=299 => return Ok(()),
+            404 => {}
+            status => return Err(status_error(status, "check rejects index", &Value::Null)),
         }
         let resp = self
             .client
@@ -803,10 +1673,7 @@ impl OpenSearchSink {
     /// The position rather than the id: there is exactly one bulk action per
     /// operation, in order, so the position identifies the operation even when a
     /// batch holds two writes for the same document.
-    async fn bulk_once(
-        &self,
-        batch: &[LsnOp],
-    ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
+    async fn bulk_once(&self, batch: &[LsnOp]) -> Result<BulkAttempt, CoreError> {
         let ops = batch
             .iter()
             .map(|op| bulk_action(&op.op))
@@ -820,86 +1687,16 @@ impl OpenSearchSink {
         if self.require_alias {
             request = request.require_alias(true);
         }
-        let resp = request
-            .body(ops)
-            .send()
-            .await
-            .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
-
-        let status = resp.status_code().as_u16();
-        if status == 429 || status >= 500 {
-            return Err(CoreError::SinkTransient(format!("http status {status}")));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        if body["errors"] != json!(true) {
-            return Ok((
-                batch.last().expect("nonempty checked").position.clone(),
-                vec![],
-            ));
-        }
-
-        // item-level triage: retryable statuses re-queue, permanent ones surface
-        let mut retryable_http = false;
-        let mut permanent = vec![];
-        for (nth, item) in body["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            // the action name keys the result, so a delete's outcome lives
-            // under "delete" — reading only "index" hid every failed delete
-            let entry = item
-                .as_object()
-                .and_then(|fields| fields.values().next())
-                .cloned()
-                .unwrap_or(Value::Null);
-            let item_status = entry["status"].as_u64().unwrap_or(0);
-            let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
-            if item_status == 429 || item_status >= 500 {
-                retryable_http = true;
-            } else if let Some(reason) = require_alias_refusal(&entry) {
-                permanent.push((nth, reason));
-            } else if error_type == "version_conflict_engine_exception" {
-                // Not a failure: a later position already holds this document,
-                // so declining this write is the ordering rule working. Treating
-                // it as permanent would halt the pipeline on a race it just won.
-                tracing::debug!(target: "pg2osync::sink",
-                    "version conflict on {} left the newer document in place: {}",
-                    entry["_id"].as_str().unwrap_or("?"),
-                    entry["error"]["reason"].as_str().unwrap_or("?"));
-            } else if is_absent(&item) {
-                // A delete with nothing to delete, which is the desired end
-                // state and arrives 404. Delivery is at-least-once, so a replay
-                // after any restart re-sends deletes whose documents are already
-                // gone — counting those as refusals halted the pipeline on its
-                // own correctness. The index a row's template chose may not
-                // exist at all, which is the same end state.
-                tracing::debug!(target: "pg2osync::sink",
-                    "{} was already absent", entry["_id"].as_str().unwrap_or("?"));
-            } else if !(200..300).contains(&item_status) {
-                // the reason, not only the type: a mapping error's detail is
-                // what tells an operator which field to fix
-                // An item with no error object would otherwise read
-                // "unknown: unknown", which says nothing about what happened
-                let reason = match entry["error"]["reason"].as_str() {
-                    Some(reason) => format!("{error_type}: {reason}"),
-                    None => format!("http {item_status}"),
-                };
-                permanent.push((nth, reason));
-            }
-        }
-        if retryable_http {
-            return Err(CoreError::SinkTransient(
-                "item-level 429/5xx in bulk response".into(),
-            ));
-        }
-        let max_position = batch.last().expect("nonempty checked").position.clone();
-        Ok((max_position, permanent))
+        let (status, body) = run_guarded(&self.write_guard, async {
+            let resp = request
+                .body(ops)
+                .send()
+                .await
+                .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
+            read_opensearch_response(resp, "bulk").await
+        })
+        .await?;
+        parse_bulk_response(status, &body, batch)
     }
 
     async fn bulk_with_retry(
@@ -907,7 +1704,31 @@ impl OpenSearchSink {
         batch: &[LsnOp],
         retry: &RetryPolicy,
     ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
-        retry_transient(retry, || self.bulk_once(batch)).await
+        let observer = lock(&self.auth_observer).clone();
+        let mut permanent = Vec::new();
+        // Push the right half first so the left half always executes before it.
+        let mut pending: Vec<(usize, &[LsnOp])> = vec![(0, batch)];
+        while let Some((offset, slice)) = pending.pop() {
+            match retry_transient_guarded(retry, observer.as_ref(), Some(&self.write_guard), || {
+                self.bulk_once(slice)
+            })
+            .await?
+            {
+                BulkAttempt::Ok { permanent: part } => {
+                    permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
+                }
+                BulkAttempt::Split { .. } if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push((offset + mid, &slice[mid..]));
+                    pending.push((offset, &slice[..mid]));
+                }
+                BulkAttempt::Split { reason } => {
+                    permanent.push((offset, reason));
+                }
+            }
+        }
+        let max_position = batch.last().expect("nonempty checked").position.clone();
+        Ok((max_position, permanent))
     }
 }
 
@@ -978,7 +1799,7 @@ fn bulk_action(op: &DocumentOp) -> Result<BulkOperation<Value>, CoreError> {
 }
 
 fn is_retryable(e: &CoreError) -> bool {
-    matches!(e, CoreError::SinkTransient(_))
+    matches!(e, CoreError::SinkTransient(_) | CoreError::SinkAuth(_))
 }
 
 fn http_err(e: opensearch::Error) -> CoreError {
@@ -991,15 +1812,15 @@ fn http_err(e: opensearch::Error) -> CoreError {
 /// a process ensures the same two at startup and one of them is always second.
 /// The target saying it is already there is the outcome the caller asked for.
 async fn check_created(resp: Response, what: &str) -> Result<(), CoreError> {
-    if resp.status_code().is_success() {
+    let status = resp.status_code().as_u16();
+    if (200..300).contains(&status) {
         return Ok(());
     }
-    let status = resp.status_code();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if already_exists(&body) {
         return Ok(());
     }
-    Err(CoreError::Sink(format!("{what} failed: {status} {body}")))
+    Err(status_error(status, what, &body))
 }
 
 /// Whether a refused create says the index is already there.
@@ -1019,11 +1840,19 @@ pub(crate) fn alias_not_index(name: &str) -> CoreError {
     ))
 }
 
+async fn check_json_status(resp: Response, what: &str) -> Result<Value, CoreError> {
+    let (status, body) = read_opensearch_response(resp, what).await?;
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, what, &body));
+    }
+    Ok(body)
+}
+
 async fn check_status(resp: Response, what: &str) -> Result<(), CoreError> {
-    if !resp.status_code().is_success() {
-        let status = resp.status_code();
+    let status = resp.status_code().as_u16();
+    if !(200..300).contains(&status) {
         let body: Value = resp.json().await.unwrap_or(Value::Null);
-        return Err(CoreError::Sink(format!("{what} failed: {status} {}", body)));
+        return Err(status_error(status, what, &body));
     }
     Ok(())
 }
@@ -1095,6 +1924,62 @@ pub(crate) fn create_body_for(mapping: Option<&Value>, alias: Option<&str>) -> O
         body.get_or_insert_with(|| json!({}))["aliases"] = json!({ alias: {} });
     }
     body
+}
+
+/// Parse an OpenSearch/Elasticsearch duration string such as `"60s"`, `"1m"`,
+/// `"500ms"`, `"2h"`, `"1d"`, or `"0"`.
+pub fn parse_es_duration(raw: &str) -> Option<std::time::Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (digits, unit) = if let Some(d) = s.strip_suffix("ms") {
+        (d, "ms")
+    } else if let Some(d) = s.strip_suffix("s") {
+        (d, "s")
+    } else if let Some(d) = s.strip_suffix("m") {
+        (d, "m")
+    } else if let Some(d) = s.strip_suffix("h") {
+        (d, "h")
+    } else if let Some(d) = s.strip_suffix("d") {
+        (d, "d")
+    } else if s == "0" {
+        ("0", "s")
+    } else {
+        return None;
+    };
+    let n: u64 = digits.trim().parse().ok()?;
+    match unit {
+        "ms" => Some(std::time::Duration::from_millis(n)),
+        "s" => Some(std::time::Duration::from_secs(n)),
+        "m" => n.checked_mul(60).map(std::time::Duration::from_secs),
+        "h" => n.checked_mul(3_600).map(std::time::Duration::from_secs),
+        "d" => n.checked_mul(86_400).map(std::time::Duration::from_secs),
+        _ => None,
+    }
+}
+
+/// Minimum `index.gc_deletes` across every index returned by
+/// `GET /{index}/_settings?include_defaults=true`. Returns `None` if no index
+/// is present or any returned index omits or has an unparseable `gc_deletes`
+/// so callers conservatively take the lease instead of assuming 60s.
+pub fn parse_gc_deletes(body: &Value) -> Option<std::time::Duration> {
+    let obj = body.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut min: Option<std::time::Duration> = None;
+    for entry in obj.values() {
+        let raw = entry["settings"]["index"]["gc_deletes"]
+            .as_str()
+            .or_else(|| entry["defaults"]["index"]["gc_deletes"].as_str())?;
+        let d = parse_es_duration(raw)?;
+        min = Some(match min {
+            Some(cur) => cur.min(d),
+            None => d,
+        });
+    }
+    min
 }
 
 /// The indices a get-alias answer says hold the alias. A 404's error body is
@@ -1228,8 +2113,15 @@ fn chrono_now() -> u64 {
 /// and the target refuses it again, the newer refusal replaces the older one, so
 /// a replay submits the current value and the count means "how many documents
 /// are broken" rather than "how many times we tried".
-pub fn reject_doc_id(index: &str, doc_id: &str) -> String {
-    let tame: String = format!("{index}-{doc_id}")
+fn reject_key_parts(
+    index: &str,
+    doc_id: &str,
+    routing: Option<&str>,
+    action: Option<&str>,
+) -> String {
+    use sha1::{Digest, Sha1};
+
+    let prefix: String = format!("{index}-{doc_id}")
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' || c == '_' {
@@ -1238,8 +2130,37 @@ pub fn reject_doc_id(index: &str, doc_id: &str) -> String {
                 '_'
             }
         })
+        .take(48)
         .collect();
-    tame
+    let mut hasher = Sha1::new();
+    for part in [index, doc_id, routing.unwrap_or(""), action.unwrap_or("")] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{prefix}-{hex}")
+}
+
+/// Collision-free key for one refused document, keeping a readable prefix so
+/// operators can recognize entries while hashing exact `(index, doc_id, routing, action)`.
+pub fn reject_doc_id(index: &str, doc_id: &str) -> String {
+    reject_key_parts(index, doc_id, None, None)
+}
+
+/// Collision-free key for a `Rejection`, including its routing and operation
+/// kind so two refusals that sanitize to the same characters never overwrite
+/// each other, while a newer refusal of the same document replaces the older.
+pub fn reject_key_for(r: &Rejection) -> String {
+    let (routing, action) = match &r.op {
+        DocumentOp::Upsert { routing, .. } => (routing.as_deref(), "upsert"),
+        DocumentOp::Delete { routing, .. } => (routing.as_deref(), "delete"),
+        DocumentOp::DeleteChildren { .. } => (None, "delete_children"),
+    };
+    reject_key_parts(&r.index, &r.doc_id, routing, Some(action))
 }
 
 /// Serialize a rejection into its stored document form.
@@ -1264,6 +2185,7 @@ pub fn reject_doc(r: &Rejection) -> Value {
         "action": action,
         "document": document,
         "version": version,
+        "source_table": r.source_table,
         "at_epoch": chrono_now(),
     });
     match &r.op {
@@ -1346,6 +2268,7 @@ pub fn reject_from_doc(id: &str, src: &Value) -> Option<StoredReject> {
             doc_id,
             reason: src["reason"].as_str().unwrap_or_default().to_string(),
             position,
+            source_table: src["source_table"].as_str().map(str::to_string),
             op,
         },
         at_epoch: src["at_epoch"].as_u64().unwrap_or_default(),
@@ -1384,6 +2307,7 @@ pub fn rejections(
             doc_id,
             reason,
             position: op.position.clone(),
+            source_table: None,
             op: op.op.clone(),
         });
     }
@@ -1463,6 +2387,14 @@ impl Sink for OpenSearchSink {
             .set(max_attempts, base_backoff_ms, max_elapsed_ms);
     }
 
+    fn set_auth_error_observer(&self, observer: AuthObserver) {
+        *lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_write_guard(&self, guard: WriteGuard) {
+        *lock(&self.write_guard) = Some(guard);
+    }
+
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
         self.ensure_meta_index().await?;
         let mut fixed: Vec<&str> = Vec::new();
@@ -1491,8 +2423,23 @@ impl Sink for OpenSearchSink {
                     .send()
                     .await
                     .map_err(http_err)?;
-                let body: Value = resp.json().await.map_err(http_err)?;
-                report_mapping(&spec.name, mapping, &body[&spec.name])?;
+                let (status, body) =
+                    read_opensearch_response(resp, &format!("get mapping for {}", spec.name))
+                        .await?;
+                if !(200..300).contains(&status) {
+                    return Err(status_error(
+                        status,
+                        &format!("get mapping for {}", spec.name),
+                        &body,
+                    ));
+                }
+                let live = body.get(&spec.name).ok_or_else(|| {
+                    CoreError::Sink(format!(
+                        "get mapping for {}: missing index entry in {body}",
+                        spec.name
+                    ))
+                })?;
+                report_mapping(&spec.name, mapping, live)?;
             }
         }
         // fixed names only: settings for a glob come back one body per index,
@@ -1517,21 +2464,8 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        if !resp.status_code().is_success() {
-            let status = resp.status_code();
-            let err_body: Value = resp.json().await.unwrap_or(Value::Null);
-            return Err(CoreError::Sink(format!("mget failed: {status} {err_body}")));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        // mget returns docs in request order; missing ids have no _source
-        let mut out: Vec<Option<Value>> = Vec::with_capacity(ids.len());
-        for doc in body["docs"].as_array().cloned().unwrap_or_default() {
-            out.push(doc.get("_source").cloned());
-        }
-        Ok(out)
+        let (status, body) = read_opensearch_response(resp, "mget").await?;
+        check_mget_docs(status, "mget", &body, ids.len())
     }
 
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
@@ -1609,7 +2543,8 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, "pre-truncate refresh").await?;
+        let (status, body) = read_opensearch_response(resp, "pre-truncate refresh").await?;
+        check_refresh_body(status, "pre-truncate refresh", &body)?;
 
         // Where documents carry versions, the truncate must carry one too.
         // delete_by_query cannot: it is internally versioned, so it leaves a
@@ -1632,7 +2567,9 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, &format!("truncate index {index}")).await
+        let (status, body) =
+            read_opensearch_response(resp, &format!("truncate index {index}")).await?;
+        check_delete_by_query(status, &format!("truncate index {index}"), &body)
     }
 
     async fn refresh(&self, indices: &[String]) -> Result<(), CoreError> {
@@ -1647,7 +2584,8 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, "refresh").await
+        let (status, body) = read_opensearch_response(resp, "refresh").await?;
+        check_refresh_body(status, "refresh", &body)
     }
 
     async fn begin_bulk_load(&self, indices: &[String]) -> Result<BulkLoadSettings, CoreError> {
@@ -1662,7 +2600,15 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        let body: Value = resp.json().await.map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, "get settings").await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, "get settings", &body));
+        }
+        if !body.is_object() {
+            return Err(CoreError::Sink(format!(
+                "get settings returned non-object body: {body}"
+            )));
+        }
 
         let mut saved = Vec::new();
         for index in indices {
@@ -1736,27 +2682,173 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        let body: Value = resp.json().await.map_err(http_err)?;
-        if let Some(error) = body.get("error") {
-            return Err(CoreError::Sink(format!("scan {index}: {error}")));
+        let (status, body) = read_opensearch_response(resp, &format!("scan {index}")).await?;
+        let hits = check_search_body(status, &format!("scan {index}"), &body)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("scan {index}: hit missing _id: {hit}")))?;
+            // the sort value rather than _source: it is what search_after needs
+            // back, in the form the index holds
+            let key = hit["sort"]
+                .as_array()
+                .and_then(|s| s.first())
+                .ok_or_else(|| {
+                    CoreError::Sink(format!("scan {index}: hit missing sort key: {hit}"))
+                })?;
+            // present only on a routed document, which is where a delete of it
+            // has to be routed too
+            let routing = hit["_routing"].as_str().map(str::to_string);
+            out.push((id.to_string(), key.clone(), routing));
         }
-        Ok(body["hits"]["hits"]
-            .as_array()
-            .map(|hits| {
-                hits.iter()
-                    .filter_map(|hit| {
-                        let id = hit["_id"].as_str()?.to_string();
-                        // the sort value rather than _source: it is what
-                        // search_after needs back, in the form the index holds
-                        let key = hit["sort"].as_array()?.first()?.clone();
-                        // present only on a routed document, which is where a
-                        // delete of it has to be routed too
-                        let routing = hit["_routing"].as_str().map(str::to_string);
-                        Some((id, key, routing))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(out)
+    }
+
+    async fn scan_keys_guarded(
+        &self,
+        index: &str,
+        key_field: &str,
+        only: Option<(&str, &str)>,
+        after: Option<&Value>,
+        size: usize,
+    ) -> Result<Vec<ScannedKey>, CoreError> {
+        let mut body = json!({
+            "size": size,
+            "sort": [{ key_field: "asc" }],
+            "_source": [key_field],
+            "seq_no_primary_term": true,
+        });
+        if let Some((field, value)) = only {
+            body["query"] = json!({"term": {field: value}});
+        }
+        if let Some(after) = after {
+            body["search_after"] = json!([after]);
+        }
+        let resp = self
+            .client
+            .search(opensearch::SearchParts::Index(&[index]))
+            .body(body)
+            .send()
+            .await
+            .map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, &format!("scan {index}")).await?;
+        let hits = check_search_body(status, &format!("scan {index}"), &body)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("scan {index}: hit missing _id: {hit}")))?;
+            let key = hit["sort"]
+                .as_array()
+                .and_then(|s| s.first())
+                .ok_or_else(|| {
+                    CoreError::Sink(format!("scan {index}: hit missing sort key: {hit}"))
+                })?;
+            let seq_no = hit["_seq_no"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("scan {index}: hit missing _seq_no: {hit}"))
+            })?;
+            let primary_term = hit["_primary_term"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("scan {index}: hit missing _primary_term: {hit}"))
+            })?;
+            let routing = hit["_routing"].as_str().map(str::to_string);
+            out.push(ScannedKey {
+                id: id.to_string(),
+                key: key.clone(),
+                routing,
+                concurrency: Some((seq_no, primary_term)),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn delete_if_unchanged(
+        &self,
+        deletes: Vec<ConditionalDelete>,
+    ) -> Result<ConditionalDeleteOutcome, CoreError> {
+        if deletes.is_empty() {
+            return Ok(ConditionalDeleteOutcome::default());
+        }
+        let observer = lock(&self.auth_observer).clone();
+        let mut total = ConditionalDeleteOutcome::default();
+        let mut pending: Vec<&[ConditionalDelete]> = vec![deletes.as_slice()];
+        while let Some(slice) = pending.pop() {
+            let mut validated = Vec::with_capacity(slice.len());
+            for d in slice {
+                let seq_no = i64::try_from(d.if_seq_no).map_err(|_| {
+                    CoreError::Sink(format!("_seq_no out of range for {}/{}", d.index, d.id))
+                })?;
+                let primary_term = i64::try_from(d.if_primary_term).map_err(|_| {
+                    CoreError::Sink(format!(
+                        "_primary_term out of range for {}/{}",
+                        d.index, d.id
+                    ))
+                })?;
+                validated.push((d, seq_no, primary_term));
+            }
+            let result = retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ops: Vec<BulkOperation<Value>> = validated
+                        .iter()
+                        .map(|(d, seq_no, primary_term)| {
+                            let mut op = BulkOperation::delete(d.id.clone())
+                                .index(d.index.clone())
+                                .if_seq_no(*seq_no)
+                                .if_primary_term(*primary_term);
+                            if let Some(routing) = &d.routing {
+                                op = op.routing(routing.clone());
+                            }
+                            op.into()
+                        })
+                        .collect();
+                    async move {
+                        let (status, body) = run_guarded(&self.write_guard, async {
+                            let resp = self
+                                .client
+                                .bulk(BulkParts::None)
+                                .body(ops)
+                                .refresh(opensearch::params::Refresh::True)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    CoreError::SinkTransient(format!(
+                                        "conditional delete failed: {e}"
+                                    ))
+                                })?;
+                            read_opensearch_response(resp, "conditional delete").await
+                        })
+                        .await?;
+                        parse_conditional_bulk_deletes(status, &body, slice)
+                    }
+                },
+            )
+            .await?;
+            match result {
+                ConditionalBulkAttempt::Done(part) => {
+                    total.deleted += part.deleted;
+                    total.conflicts += part.conflicts;
+                    total.rejected.extend(part.rejected);
+                }
+                ConditionalBulkAttempt::Split if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push(&slice[mid..]);
+                    pending.push(&slice[..mid]);
+                }
+                ConditionalBulkAttempt::Split => {
+                    let d = &slice[0];
+                    total.rejected.push((
+                        d.index.clone(),
+                        d.id.clone(),
+                        "http 413: payload too large (single delete exceeds target limit)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(total)
     }
 
     async fn list_indices(&self, pattern: &str) -> Result<Vec<String>, CoreError> {
@@ -1777,11 +2869,18 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        let status = resp.status_code();
-        let body: Value = resp.json().await.map_err(http_err)?;
-        if !status.is_success() {
+        let (status, body) =
+            read_opensearch_response(resp, &format!("list indices {pattern}")).await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(
+                status,
+                &format!("list indices {pattern}"),
+                &body,
+            ));
+        }
+        if !body.is_object() {
             return Err(CoreError::Sink(format!(
-                "list indices {pattern}: {status} {body}"
+                "list indices {pattern}: non-object response: {body}"
             )));
         }
         Ok(claimed_indices(pattern, &body))
@@ -1800,14 +2899,50 @@ impl Sink for OpenSearchSink {
         if resp.status_code() == 404 {
             return Ok(Vec::new());
         }
-        let status = resp.status_code();
-        let body: Value = resp.json().await.map_err(http_err)?;
-        if !status.is_success() {
+        let (status, body) =
+            read_opensearch_response(resp, &format!("list aliases {pattern}")).await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(
+                status,
+                &format!("list aliases {pattern}"),
+                &body,
+            ));
+        }
+        if !body.is_object() {
             return Err(CoreError::Sink(format!(
-                "list aliases {pattern}: {status} {body}"
+                "list aliases {pattern}: non-object response: {body}"
             )));
         }
         Ok(held_aliases(pattern, &body))
+    }
+
+    async fn index_gc_deletes(
+        &self,
+        index: &str,
+    ) -> Result<Option<std::time::Duration>, CoreError> {
+        let resp = self
+            .client
+            .indices()
+            .get_settings(opensearch::indices::IndicesGetSettingsParts::Index(&[
+                index,
+            ]))
+            .include_defaults(true)
+            .send()
+            .await
+            .map_err(http_err)?;
+        if resp.status_code() == 404 {
+            return Ok(None);
+        }
+        let (status, body) =
+            read_opensearch_response(resp, &format!("get gc_deletes for {index}")).await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(
+                status,
+                &format!("get gc_deletes for {index}"),
+                &body,
+            ));
+        }
+        Ok(parse_gc_deletes(&body))
     }
 
     async fn count_documents(&self, index: &str) -> Result<Option<u64>, CoreError> {
@@ -1820,7 +2955,17 @@ impl Sink for OpenSearchSink {
         if resp.status_code() == 404 {
             return Ok(None);
         }
-        let body: Value = resp.json().await.map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, &format!("count {index}")).await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &format!("count {index}"), &body));
+        }
+        if let Some(failed) = body["_shards"]["failed"].as_u64()
+            && failed > 0
+        {
+            return Err(CoreError::SinkTransient(format!(
+                "count {index}: {failed} shard(s) failed"
+            )));
+        }
         body["count"]
             .as_u64()
             .map(Some)
@@ -1835,22 +2980,33 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        Ok(resp.status_code().is_success())
+        match resp.status_code().as_u16() {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            status => Err(status_error(
+                status,
+                &format!("check index {name}"),
+                &Value::Null,
+            )),
+        }
     }
 
     async fn delete_index(&self, name: &str) -> Result<(), CoreError> {
-        let resp = self
-            .client
-            .indices()
-            .delete(opensearch::indices::IndicesDeleteParts::Index(&[name]))
-            .send()
-            .await
-            .map_err(http_err)?;
-        // gone already is the state the caller asked for
-        if resp.status_code() == 404 {
-            return Ok(());
-        }
-        check_status(resp, &format!("delete index {name}")).await
+        run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .indices()
+                .delete(opensearch::indices::IndicesDeleteParts::Index(&[name]))
+                .send()
+                .await
+                .map_err(http_err)?;
+            // gone already is the state the caller asked for
+            if resp.status_code() == 404 {
+                return Ok(());
+            }
+            check_status(resp, &format!("delete index {name}")).await
+        })
+        .await
     }
 
     async fn switch_alias(&self, alias: &str, index: &str) -> Result<(), CoreError> {
@@ -1877,16 +3033,21 @@ impl Sink for OpenSearchSink {
             // an alias nobody holds yet answers 404 with an error body; any
             // other refusal says nothing about who holds it, and guessing
             // "nobody" would add the alias without removing it anywhere
-            let status = resp.status_code();
-            let held = if status.is_success() {
-                alias_holders(&resp.json().await.map_err(http_err)?)
+            let status = resp.status_code().as_u16();
+            let held = if (200..300).contains(&status) {
+                let (_, body) =
+                    read_opensearch_response(resp, &format!("read alias {alias}")).await?;
+                if !body.is_object() {
+                    return Err(CoreError::Sink(format!(
+                        "read alias {alias}: non-object response: {body}"
+                    )));
+                }
+                alias_holders(&body)
             } else if status == 404 {
                 Vec::new()
             } else {
                 let body: Value = resp.json().await.unwrap_or(Value::Null);
-                return Err(CoreError::Sink(format!(
-                    "read alias {alias}: {status} {body}"
-                )));
+                return Err(status_error(status, &format!("read alias {alias}"), &body));
             };
             holders.insert(alias.clone(), held);
         }
@@ -1894,15 +3055,33 @@ impl Sink for OpenSearchSink {
         if actions.is_empty() {
             return Ok(());
         }
-        let resp = self
-            .client
-            .indices()
-            .update_aliases()
-            .body(json!({"actions": actions}))
-            .send()
-            .await
-            .map_err(http_err)?;
-        check_status(resp, &format!("switch {} alias(es)", holders.len())).await
+        check_write_guard(&self.write_guard)?;
+        let (status, body) = run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .indices()
+                .update_aliases()
+                .body(json!({"actions": actions}))
+                .send()
+                .await
+                .map_err(http_err)?;
+            read_opensearch_response(resp, &format!("switch {} alias(es)", holders.len())).await
+        })
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(
+                status,
+                &format!("switch {} alias(es)", holders.len()),
+                &body,
+            ));
+        }
+        if body.get("acknowledged").and_then(Value::as_bool) != Some(true) {
+            return Err(CoreError::Sink(format!(
+                "switch {} alias(es) was not acknowledged: {body}",
+                holders.len()
+            )));
+        }
+        Ok(())
     }
 
     fn can_quarantine(&self) -> bool {
@@ -1913,23 +3092,30 @@ impl Sink for OpenSearchSink {
         if rejected.is_empty() {
             return Ok(());
         }
+        check_write_guard(&self.write_guard)?;
         self.ensure_rejects_index().await?;
         // One request per rejection rather than a bulk: a partial bulk failure
         // here would leave the caller unable to say which documents are safe to
         // acknowledge, and rejections are rare enough that the round trips cost
         // nothing worth having.
         for r in rejected {
-            let resp = self
-                .client
-                .index(IndexParts::IndexId(
-                    REJECTS_INDEX,
-                    &reject_doc_id(&r.index, &r.doc_id),
-                ))
-                .body(reject_doc(r))
-                .send()
-                .await
-                .map_err(http_err)?;
-            check_status(resp, &format!("quarantine {}/{}", r.index, r.doc_id)).await?;
+            let reject_id = reject_key_for(r);
+            let body = run_guarded(&self.write_guard, async {
+                let resp = self
+                    .client
+                    .index(IndexParts::IndexId(REJECTS_INDEX, &reject_id))
+                    .body(reject_doc(r))
+                    .send()
+                    .await
+                    .map_err(http_err)?;
+                check_json_status(resp, &format!("quarantine {}/{}", r.index, r.doc_id)).await
+            })
+            .await?;
+            check_index_write_body(
+                &body,
+                &reject_id,
+                &format!("quarantine {}/{}", r.index, r.doc_id),
+            )?;
         }
         Ok(())
     }
@@ -1945,8 +3131,10 @@ impl Sink for OpenSearchSink {
             .await
             .map_err(http_err)?;
         // Nothing has ever been quarantined, which is not the same as an error
-        if !exists.status_code().is_success() {
-            return Ok((Vec::new(), 0));
+        match exists.status_code().as_u16() {
+            200..=299 => {}
+            404 => return Ok((Vec::new(), 0)),
+            status => return Err(status_error(status, "check rejects index", &Value::Null)),
         }
         // A search only sees refreshed segments, and this total is what bounds
         // the quarantine: reading it stale would hand back budget that has
@@ -1960,7 +3148,8 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, "refresh rejects index").await?;
+        let (status, body) = read_opensearch_response(resp, "refresh rejects index").await?;
+        check_refresh_body(status, "refresh rejects index", &body)?;
         let resp = self
             .client
             .search(opensearch::SearchParts::Index(&[REJECTS_INDEX]))
@@ -1973,18 +3162,12 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        if !resp.status_code().is_success() {
-            return Err(CoreError::Sink(format!(
-                "list rejects: {}",
-                resp.status_code()
-            )));
-        }
-        let body: Value = resp.json().await.map_err(http_err)?;
-        let total = body["hits"]["total"]["value"].as_u64().unwrap_or(0);
-        let stored = body["hits"]["hits"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        let (status, body) = read_opensearch_response(resp, "list rejects").await?;
+        let hits = check_search_body(status, "list rejects", &body)?;
+        let total = body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| CoreError::Sink(format!("list rejects: missing total.value: {body}")))?;
+        let stored = hits
             .iter()
             .filter_map(|hit| {
                 reject_from_doc(hit["_id"].as_str().unwrap_or_default(), &hit["_source"])
@@ -1994,17 +3177,22 @@ impl Sink for OpenSearchSink {
     }
 
     async fn clear_reject(&self, id: &str) -> Result<(), CoreError> {
-        let resp = self
-            .client
-            .delete(opensearch::DeleteParts::IndexId(REJECTS_INDEX, id))
-            .send()
-            .await
-            .map_err(http_err)?;
-        // already gone is success
-        if resp.status_code().as_u16() == 404 {
-            return Ok(());
-        }
-        check_status(resp, &format!("clear reject {id}")).await
+        run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .delete(opensearch::DeleteParts::IndexId(REJECTS_INDEX, id))
+                .send()
+                .await
+                .map_err(http_err)?;
+            // already gone is success
+            if resp.status_code().as_u16() == 404 {
+                return Ok(());
+            }
+            check_json_status(resp, &format!("clear reject {id}"))
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn read_state(&self, key: &str) -> Result<Option<Value>, CoreError> {
@@ -2017,55 +3205,62 @@ impl Sink for OpenSearchSink {
         if resp.status_code().as_u16() == 404 {
             return Ok(None);
         }
-        if !resp.status_code().is_success() {
-            return Err(CoreError::Sink(format!(
-                "read state {key}: {}",
-                resp.status_code()
-            )));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        Ok(Some(body["_source"].clone()))
+        let (status, body) = read_opensearch_response(resp, &format!("read state {key}")).await?;
+        let src = require_source_doc(status, &format!("read state {key}"), &body)?;
+        Ok(Some(src.clone()))
     }
 
     async fn write_state(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        check_write_guard(&self.write_guard)?;
         self.ensure_meta_index().await?;
-        let resp = self
-            .client
-            .index(IndexParts::IndexId(META_INDEX, key))
-            .body(doc.clone())
-            .send()
-            .await
-            .map_err(http_err)?;
-        check_status(resp, &format!("write state {key}")).await
+        let body = run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .index(IndexParts::IndexId(META_INDEX, key))
+                .body(doc.clone())
+                .send()
+                .await
+                .map_err(http_err)?;
+            check_json_status(resp, &format!("write state {key}")).await
+        })
+        .await?;
+        check_index_write_body(&body, key, &format!("write state {key}"))
     }
 
     async fn clear_state(&self, key: &str) -> Result<(), CoreError> {
-        let resp = self
-            .client
-            .delete(opensearch::DeleteParts::IndexId(META_INDEX, key))
-            .send()
-            .await
-            .map_err(http_err)?;
-        if resp.status_code().as_u16() == 404 {
-            return Ok(());
-        }
-        check_status(resp, &format!("clear state {key}")).await
+        run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .delete(opensearch::DeleteParts::IndexId(META_INDEX, key))
+                .send()
+                .await
+                .map_err(http_err)?;
+            if resp.status_code().as_u16() == 404 {
+                return Ok(());
+            }
+            check_json_status(resp, &format!("clear state {key}"))
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError> {
+        check_write_guard(&self.write_guard)?;
         self.ensure_meta_index().await?;
         let doc_id = crate::checkpoint_doc_id(&checkpoint.stream);
-        let resp = self
-            .client
-            .index(IndexParts::IndexId(META_INDEX, &doc_id))
-            .body(checkpoint_doc(checkpoint))
-            .send()
-            .await
-            .map_err(http_err)?;
-        check_status(resp, "write checkpoint").await
+        let body = run_guarded(&self.write_guard, async {
+            let resp = self
+                .client
+                .index(IndexParts::IndexId(META_INDEX, &doc_id))
+                .body(checkpoint_doc(checkpoint))
+                .send()
+                .await
+                .map_err(http_err)?;
+            check_json_status(resp, "write checkpoint").await
+        })
+        .await?;
+        check_index_write_body(&body, &doc_id, "write checkpoint")
     }
 
     async fn read_checkpoint(
@@ -2082,18 +3277,9 @@ impl Sink for OpenSearchSink {
         if resp.status_code().as_u16() == 404 {
             return Ok(None);
         }
-        if !resp.status_code().is_success() {
-            let status = resp.status_code();
-            let err_body: Value = resp.json().await.unwrap_or(Value::Null);
-            return Err(CoreError::Sink(format!(
-                "read checkpoint failed: {status} {err_body}"
-            )));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        Ok(checkpoint_from_doc(&body["_source"]))
+        let (status, body) = read_opensearch_response(resp, "read checkpoint").await?;
+        let src = require_source_doc(status, "read checkpoint", &body)?;
+        Ok(checkpoint_from_doc(src))
     }
 
     async fn write_lease(&self, lease: &Lease) -> Result<(), CoreError> {
@@ -2106,7 +3292,7 @@ impl Sink for OpenSearchSink {
             .send()
             .await
             .map_err(http_err)?;
-        check_status(resp, "write lease").await
+        check_json_status(resp, "write lease").await.map(|_| ())
     }
 
     async fn read_lease(
@@ -2123,17 +3309,139 @@ impl Sink for OpenSearchSink {
         if resp.status_code().as_u16() == 404 {
             return Ok(None);
         }
-        if !resp.status_code().is_success() {
-            return Err(CoreError::Sink(format!(
-                "read lease: {}",
-                resp.status_code()
-            )));
-        }
-        let body: Value = resp
-            .json()
+        let (status, body) = read_opensearch_response(resp, "read lease").await?;
+        let src = require_source_doc(status, "read lease", &body)?;
+        Ok(crate::lease_from_doc(src))
+    }
+
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+        let doc_id = crate::lease_doc_id(stream);
+        let resp = self
+            .client
+            .get(GetParts::IndexId(META_INDEX, &doc_id))
+            .send()
             .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        Ok(crate::lease_from_doc(&body["_source"]))
+            .map_err(http_err)?;
+        if resp.status_code().as_u16() == 404 {
+            return Ok((None, None));
+        }
+        let (status, body) = read_opensearch_response(resp, "read lease").await?;
+        let src = require_source_doc(status, "read lease", &body)?;
+        let seq_no = body
+            .get("_seq_no")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("read lease: missing _seq_no: {body}")))?;
+        let primary_term = body
+            .get("_primary_term")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("read lease: missing _primary_term: {body}")))?;
+        Ok((
+            crate::lease_from_doc(src),
+            Some(LeaseToken::SeqNo {
+                seq_no,
+                primary_term,
+            }),
+        ))
+    }
+
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError> {
+        self.ensure_meta_index().await?;
+        let doc_id = crate::lease_doc_id(&lease.stream);
+        let mut req = self
+            .client
+            .index(IndexParts::IndexId(META_INDEX, &doc_id))
+            .body(crate::lease_doc(lease));
+        req = match expected {
+            Some(LeaseToken::SeqNo {
+                seq_no,
+                primary_term,
+            }) => {
+                let seq = i64::try_from(*seq_no).map_err(|_| {
+                    CoreError::Sink(format!("write lease: seq_no overflow {seq_no}"))
+                })?;
+                let term = i64::try_from(*primary_term).map_err(|_| {
+                    CoreError::Sink(format!("write lease: primary_term overflow {primary_term}"))
+                })?;
+                req.if_seq_no(seq).if_primary_term(term)
+            }
+            None => req.op_type(OpType::Create),
+            Some(other) => {
+                return Err(CoreError::Sink(format!(
+                    "write lease: incompatible token {other:?}"
+                )));
+            }
+        };
+        let resp = req.send().await.map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, "write lease").await?;
+        if status == 409 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, "write lease", &body));
+        }
+        let seq_no = body
+            .get("_seq_no")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("write lease: missing _seq_no: {body}")))?;
+        let primary_term = body
+            .get("_primary_term")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                CoreError::Sink(format!("write lease: missing _primary_term: {body}"))
+            })?;
+        Ok(Some(LeaseToken::SeqNo {
+            seq_no,
+            primary_term,
+        }))
+    }
+
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError> {
+        let (existing, token) = self.read_lease_guarded(stream).await?;
+        let Some(existing) = existing else {
+            return Ok(true);
+        };
+        if existing.run != run {
+            return Ok(false);
+        }
+        let Some(LeaseToken::SeqNo {
+            seq_no,
+            primary_term,
+        }) = token
+        else {
+            return Ok(false);
+        };
+        let seq = i64::try_from(seq_no)
+            .map_err(|_| CoreError::Sink(format!("clear lease: seq_no overflow {seq_no}")))?;
+        let term = i64::try_from(primary_term).map_err(|_| {
+            CoreError::Sink(format!("clear lease: primary_term overflow {primary_term}"))
+        })?;
+        let doc_id = crate::lease_doc_id(stream);
+        let resp = self
+            .client
+            .delete(opensearch::DeleteParts::IndexId(META_INDEX, &doc_id))
+            .if_seq_no(seq)
+            .if_primary_term(term)
+            .send()
+            .await
+            .map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, "clear lease").await?;
+        match status {
+            409 => Ok(false),
+            404 => Ok(true),
+            s if (200..300).contains(&s) => Ok(true),
+            other => Err(status_error(other, "clear lease", &body)),
+        }
     }
 
     async fn clear_lease(
@@ -2150,7 +3458,7 @@ impl Sink for OpenSearchSink {
         if resp.status_code().as_u16() == 404 {
             return Ok(());
         }
-        check_status(resp, "clear lease").await
+        check_json_status(resp, "clear lease").await.map(|_| ())
     }
 
     async fn read_legacy_position_text(
@@ -2172,17 +3480,10 @@ impl Sink for OpenSearchSink {
             if resp.status_code().as_u16() == 404 {
                 continue;
             }
-            if !resp.status_code().is_success() {
-                let status = resp.status_code();
-                return Err(CoreError::Sink(format!(
-                    "read 1.x checkpoint {doc_id} failed: {status}"
-                )));
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| CoreError::Sink(e.to_string()))?;
-            return Ok(legacy_position_text(&body["_source"], stream));
+            let (status, body) =
+                read_opensearch_response(resp, &format!("read 1.x checkpoint {doc_id}")).await?;
+            let src = require_source_doc(status, &format!("read 1.x checkpoint {doc_id}"), &body)?;
+            return Ok(legacy_position_text(src, stream));
         }
         Ok(None)
     }
@@ -2212,9 +3513,11 @@ impl Sink for OpenSearchSink {
         match resp.status_code().as_u16() {
             200 => Ok(true),
             404 => Ok(false),
-            status => Err(CoreError::Sink(format!(
-                "ingest pipeline {name:?} lookup failed: status {status}"
-            ))),
+            status => Err(status_error(
+                status,
+                &format!("ingest pipeline {name:?} lookup"),
+                &Value::Null,
+            )),
         }
     }
 
@@ -2232,9 +3535,11 @@ impl Sink for OpenSearchSink {
         match resp.status_code().as_u16() {
             200 => Ok(true),
             404 => Ok(false),
-            status => Err(CoreError::Sink(format!(
-                "alias {name:?} lookup failed: status {status}"
-            ))),
+            status => Err(status_error(
+                status,
+                &format!("alias {name:?} lookup"),
+                &Value::Null,
+            )),
         }
     }
 }
@@ -2489,6 +3794,7 @@ mod tests {
             interval_ms: 5_000,
             holder: "pod-a pid 7".into(),
             refreshed_at_epoch: 1_700_000_000,
+            released: false,
         };
         let doc = lease_doc(&lease);
         assert_eq!(lease_from_doc(&doc), Some(lease.clone()));
@@ -2722,6 +4028,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: amount".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op: DocumentOp::Delete {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2744,6 +4051,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: amount".into(),
             position: Some(Position::from_bytes([0, 0, 0, 4, 0, 0, 0x03, 0x84])),
+            source_table: None,
             op: DocumentOp::Upsert {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2771,6 +4079,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: amount".into(),
             position: None,
+            source_table: None,
             op: DocumentOp::Upsert {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2810,6 +4119,7 @@ mod tests {
                 doc_id: "7".into(),
                 reason: "mapper_parsing_exception: amount".into(),
                 position: None,
+                source_table: None,
                 op: DocumentOp::Upsert {
                     index: "orders".into(),
                     id: "7".into(),
@@ -2830,6 +4140,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "r".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op: DocumentOp::Delete {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2854,6 +4165,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "r".into(),
             position: Some(Position::from_bytes(0x1B4_F2A8u64.to_be_bytes())),
+            source_table: None,
             op: DocumentOp::Delete {
                 index: "orders".into(),
                 id: "7".into(),
@@ -2875,6 +4187,7 @@ mod tests {
             doc_id: "order-7".into(),
             reason: "mapper_parsing_exception: amount".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op,
         };
         let upsert = rejection(DocumentOp::Upsert {
@@ -3018,6 +4331,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: embedding".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op: DocumentOp::Upsert {
                 index: "products".into(),
                 id: "7".into(),
@@ -3043,6 +4357,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception: at".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op: DocumentOp::Upsert {
                 index: "events-acme".into(),
                 id: "7".into(),
@@ -3209,7 +4524,13 @@ mod tests {
     /// The flag goes on the request rather than on each action here, so a
     /// serialised action cannot show it and only the URL can.
     async fn request_lines_of_a_write(require_alias: bool, batch: Vec<LsnOp>) -> Vec<String> {
-        let (url, seen) = loopback_target(|_| (200, r#"{"errors":false,"items":[]}"#)).await;
+        let (url, seen) = loopback_target(|_| {
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}},{"delete":{"_id":"2","status":200}}]}"#,
+            )
+        })
+        .await;
         let sink = loopback_sink(url, require_alias);
         sink.write(batch).await.expect("the fake accepts the batch");
         lock(&seen).clone()
@@ -3268,6 +4589,78 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn switch_aliases_checks_write_guard_before_post_after_discovery() {
+        let (url, seen) = loopback_target(|line| {
+            if line.starts_with("GET /_alias/") {
+                (404, r#"{"error":"alias [acme-live] missing","status":404}"#)
+            } else {
+                (200, r#"{"acknowledged":true}"#)
+            }
+        })
+        .await;
+        let sink = loopback_sink(url, false);
+        let seen_for_guard = std::sync::Arc::clone(&seen);
+        sink.set_write_guard(WriteGuard::from_check(move || {
+            if lock(&seen_for_guard)
+                .iter()
+                .any(|line| line.starts_with("GET /_alias/"))
+            {
+                Err(CoreError::Sink("lease fenced before alias switch".into()))
+            } else {
+                Ok(())
+            }
+        }));
+        let err = sink
+            .switch_aliases(&[("acme-live".into(), "g2-events-acme".into())])
+            .await
+            .expect_err("fenced holder must not switch aliases after discovery");
+        assert!(err.to_string().contains("fenced"), "{err}");
+        let seen = lock(&seen).clone();
+        assert!(
+            !seen.iter().any(|line| line.starts_with("POST /_aliases")),
+            "POST /_aliases must not be sent after fencing: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn parse_gc_deletes_uses_minimum_and_never_assumes_default() {
+        assert_eq!(
+            parse_es_duration("60s"),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_es_duration("500ms"),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_es_duration("2m"),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_es_duration("0s"),
+            Some(std::time::Duration::from_secs(0))
+        );
+        assert_eq!(parse_es_duration("bad"), None);
+
+        let body = json!({
+            "events-a": {"settings": {"index": {"gc_deletes": "30s"}}},
+            "events-b": {"defaults": {"index": {"gc_deletes": "10s"}}}
+        });
+        assert_eq!(
+            parse_gc_deletes(&body),
+            Some(std::time::Duration::from_secs(10))
+        );
+        // If any index omits gc_deletes even with include_defaults=true,
+        // refuse to assume 60s so callers take the lease.
+        let missing = json!({
+            "events-a": {"settings": {"index": {"gc_deletes": "30s"}}},
+            "events-b": {"settings": {"index": {}}}
+        });
+        assert_eq!(parse_gc_deletes(&missing), None);
+        assert_eq!(parse_gc_deletes(&json!({})), None);
+    }
+
     async fn write_a_tenant_events_live(
         answer: fn(&str) -> (u16, &'static str),
     ) -> (Result<SinkAck, CoreError>, Vec<String>) {
@@ -3310,7 +4703,7 @@ mod tests {
             ),
             "POST /_bulk" => (
                 200,
-                r#"{"errors":false,"items":[{"index":{"status":200}}]}"#,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":200}}]}"#,
             ),
             _ => (200, r#"{"acknowledged":true}"#),
         })
@@ -3332,7 +4725,7 @@ mod tests {
             "HEAD /events-acme" => (404, ""),
             "POST /_bulk" => (
                 200,
-                r#"{"errors":false,"items":[{"index":{"status":201}}]}"#,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#,
             ),
             _ => (200, r#"{"acknowledged":true}"#),
         })
@@ -3376,7 +4769,7 @@ mod tests {
             "GET /_alias/events-events-live" => (404, r#"{"status":404}"#),
             "POST /_bulk" => (
                 200,
-                r#"{"errors":false,"items":[{"index":{"status":200}}]}"#,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":200}}]}"#,
             ),
             _ => (200, r#"{"acknowledged":true}"#),
         })
@@ -3665,5 +5058,1314 @@ mod retry_tests {
         .await
         .expect_err("it cannot succeed");
         assert_eq!(error.to_string(), "sink error: mapping refuses it");
+    }
+
+    async fn queued_target(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<Mutex<Vec<(String, String)>>>) {
+        use std::collections::VecDeque;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let queue = std::sync::Arc::new(Mutex::new(VecDeque::from(responses)));
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let queue = std::sync::Arc::clone(&queue);
+                let record = std::sync::Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (line, body) = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            })
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() - end - 4 >= len {
+                            let mut words =
+                                head.lines().next().unwrap_or_default().split_whitespace();
+                            let line = format!(
+                                "{} {}",
+                                words.next().unwrap_or_default(),
+                                words.next().unwrap_or_default()
+                            );
+                            let sent =
+                                String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+                            break (line, sent);
+                        }
+                    };
+                    lock(&record).push((line, body));
+                    let (status, resp_body) =
+                        lock(&queue).pop_front().unwrap_or((500, "{}".to_string()));
+                    let response = format!(
+                        "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn two_upserts() -> Vec<LsnOp> {
+        vec![
+            LsnOp {
+                position: crate::test_position(1),
+                op: DocumentOp::Upsert {
+                    index: "users".into(),
+                    id: "1".into(),
+                    routing: None,
+                    doc: json!({"id": 1}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+            LsnOp {
+                position: crate::test_position(2),
+                op: DocumentOp::Upsert {
+                    index: "users".into(),
+                    id: "2".into(),
+                    routing: None,
+                    doc: json!({"id": 2}),
+                    version: Some(2),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn bulk_rejects_non_2xx_and_malformed_2xx_responses() {
+        let cases: Vec<(u16, &str)> = vec![
+            (401, "Unauthorized"),
+            (401, r#"{"error":{"type":"security_exception"}}"#),
+            (403, r#"{"error":{"type":"security_exception"}}"#),
+            (404, r#"{"error":{"type":"index_not_found_exception"}}"#),
+            (200, r#"{"items":[]}"#),
+            (
+                200,
+                r#"{"errors":"false","items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":201}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":500}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":403,"error":{"type":"security_exception"}}}]}"#,
+            ),
+        ];
+        for (status, body) in cases {
+            let (url, _) = queued_target(vec![(status, body.to_string())]).await;
+            let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+                url,
+                username: None,
+                password: None,
+                tls_verify: true,
+                retry: RetryPolicy::new(1, 1, None),
+                require_alias: false,
+            })
+            .unwrap();
+            let res = sink.write(two_upserts()).await;
+            assert!(
+                res.is_err(),
+                "status {status} body {body} was treated as written: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_413_splits_batch_in_order_and_refuses_oversized_single_doc() {
+        let (url, seen) = queued_target(vec![
+            (
+                413,
+                r#"{"error":{"type":"content_too_long_exception"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"2","status":201}}]}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let ack = sink
+            .write(two_upserts())
+            .await
+            .expect("split halves succeed");
+        assert!(ack.rejected.is_empty());
+        assert_eq!(ack.max_position, crate::test_position(2));
+        let sent = lock(&seen).clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(
+            sent[1].1.contains("\"id\":1"),
+            "first half first: {:?}",
+            sent[1].1
+        );
+        assert!(
+            sent[2].1.contains("\"id\":2"),
+            "second half second: {:?}",
+            sent[2].1
+        );
+
+        let (url, _) = queued_target(vec![(413, String::new())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let ack = sink
+            .write(vec![two_upserts().remove(0)])
+            .await
+            .expect("single 413 becomes a permanent rejection");
+        assert_eq!(ack.rejected.len(), 1);
+        assert_eq!(ack.rejected[0].doc_id, "1");
+    }
+
+    #[tokio::test]
+    async fn bulk_400_splits_batch_and_isolates_bad_document() {
+        let (url, seen) = queued_target(vec![
+            (
+                400,
+                r#"{"error":{"type":"invalid_index_name_exception","reason":"bad index"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#.into(),
+            ),
+            (
+                400,
+                r#"{"error":{"type":"invalid_index_name_exception","reason":"bad index"}}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let ack = sink
+            .write(two_upserts())
+            .await
+            .expect("top-level 400 splits until the bad document stands alone");
+        assert_eq!(ack.rejected.len(), 1);
+        assert_eq!(ack.rejected[0].doc_id, "2");
+        assert!(
+            ack.rejected[0]
+                .reason
+                .contains("invalid_index_name_exception"),
+            "unexpected reason: {}",
+            ack.rejected[0].reason
+        );
+        let sent = lock(&seen).clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[1].1.contains("\"id\":1"), "{:?}", sent[1].1);
+        assert!(sent[2].1.contains("\"id\":2"), "{:?}", sent[2].1);
+    }
+
+    #[tokio::test]
+    async fn opensearch_non_bulk_endpoints_do_not_treat_errors_or_missing_fields_as_empty() {
+        let (url, _) = queued_target(vec![(403, r#"{"error":"forbidden"}"#.into())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(sink.index_exists("users").await.is_err());
+
+        let (url, _) = queued_target(vec![(500, r#"{"error":"boom"}"#.into())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(sink.list_rejects(10).await.is_err());
+
+        let (url, _) = queued_target(vec![(200, r#"{"ok":true}"#.into())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        assert!(sink.read_checkpoint(&stream).await.is_err());
+
+        let (url, _) = queued_target(vec![(401, r#"{"error":"unauthorized"}"#.into())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            sink.write(two_upserts()).await,
+            Err(CoreError::SinkAuth(_))
+        ));
+
+        let (url, seen) = queued_target(vec![
+            (401, r#"{"error":"expired"}"#.into()),
+            (200, r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":201}}]}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(3, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let rec = std::sync::Arc::clone(&events);
+        sink.set_auth_error_observer(std::sync::Arc::new(move |err| {
+            lock(&rec).push(err.is_some());
+        }));
+        let ack = sink
+            .write(two_upserts())
+            .await
+            .expect("retry recovers after 401");
+        assert_eq!(ack.max_position, crate::test_position(2));
+        assert_eq!(lock(&seen).len(), 2);
+        assert_eq!(lock(&events).clone(), vec![true, false]);
+
+        let (url, _) = queued_target(vec![(200, r#"{"docs":[]}"#.into())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(
+            sink.get_documents("users", &[("1".into(), None)])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn truncate_and_cascade_fail_on_bad_search_or_failed_delete_items() {
+        let bad_searches: Vec<(u16, &str)> = vec![
+            (503, r#"{"error":"unavailable"}"#),
+            (
+                200,
+                r#"{"timed_out":true,"_shards":{"failed":0},"hits":{"hits":[]}}"#,
+            ),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":1},"hits":{"hits":[]}}"#,
+            ),
+            (200, r#"{"timed_out":false,"_shards":{"failed":0}}"#),
+        ];
+        for (status, body) in bad_searches {
+            let (url, _) = queued_target(vec![
+                (
+                    200,
+                    r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+                ),
+                (status, body.to_string()),
+            ])
+            .await;
+            let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+                url,
+                username: None,
+                password: None,
+                tls_verify: true,
+                retry: RetryPolicy::new(1, 1, None),
+                require_alias: false,
+            })
+            .unwrap();
+            let res = sink.truncate_index("orders", Some(10), None).await;
+            assert!(
+                res.is_err(),
+                "truncate succeeded on search {status} {body}: {res:?}"
+            );
+
+            let (url, _) = queued_target(vec![
+                (
+                    200,
+                    r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+                ),
+                (status, body.to_string()),
+            ])
+            .await;
+            let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+                url,
+                username: None,
+                password: None,
+                tls_verify: true,
+                retry: RetryPolicy::new(1, 1, None),
+                require_alias: false,
+            })
+            .unwrap();
+            let res = sink
+                .delete_children("orders", "relation", "customer", "7", Some(10))
+                .await;
+            assert!(
+                res.is_err(),
+                "cascade succeeded on search {status} {body}: {res:?}"
+            );
+        }
+
+        // All deletes returning 429 must NOT terminate the loop as success.
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":429,"error":{"type":"es_rejected_execution_exception"}}}]}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(sink.truncate_index("orders", Some(10), None).await.is_err());
+
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_id":"1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":429,"error":{"type":"es_rejected_execution_exception"}}}]}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(
+            sink.delete_children("orders", "relation", "customer", "7", Some(10))
+                .await
+                .is_err()
+        );
+
+        // Unversioned delete_by_query with failures must fail too.
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"timed_out":false,"failures":[{"status":429}]}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(sink.truncate_index("orders", None, None).await.is_err());
+
+        // Proven version conflict and absent documents count as done across scroll.
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"},{"_index":"orders","_id":"2"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":409,"error":{"type":"version_conflict_engine_exception"}}},{"delete":{"_id":"2","status":404,"result":"not_found"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        sink.truncate_index("orders", Some(10), None)
+            .await
+            .expect("proven conflict and absent doc count as done");
+    }
+
+    #[tokio::test]
+    async fn guarded_scan_and_conditional_delete_protect_changed_docs() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
+                    {"_id":"1","sort":[1],"_routing":"acme","_seq_no":7,"_primary_term":2}
+                ]}}"#
+                .into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[
+                    {"delete":{"_id":"1","status":409,"error":{"type":"version_conflict_engine_exception"}}}
+                ]}"#
+                .into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let page = sink
+            .scan_keys_guarded("orders", "id", None, None, 10)
+            .await
+            .expect("guarded scan");
+        assert_eq!(page[0].concurrency, Some((7, 2)));
+        let outcome = sink
+            .delete_if_unchanged(vec![ConditionalDelete {
+                index: "orders".into(),
+                id: page[0].id.clone(),
+                routing: page[0].routing.clone(),
+                if_seq_no: 7,
+                if_primary_term: 2,
+            }])
+            .await
+            .expect("conflict spares changed doc");
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.conflicts, 1);
+        assert!(outcome.rejected.is_empty());
+        let recorded = lock(&seen).clone();
+        assert!(recorded[0].1.contains("\"seq_no_primary_term\":true"));
+        assert!(recorded[1].1.contains("\"if_seq_no\":7"));
+        assert!(recorded[1].1.contains("\"if_primary_term\":2"));
+        assert!(recorded[1].1.contains("\"routing\":\"acme\""));
+    }
+
+    #[tokio::test]
+    async fn lease_cas_uses_op_type_create_and_seq_no_primary_term() {
+        let (url, seen) = queued_target(vec![
+            (404, r#"{"found":false}"#.into()),
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (201, r#"{"result":"created","_seq_no":9,"_primary_term":3}"#.into()),
+            (
+                200,
+                r#"{"found":true,"_seq_no":9,"_primary_term":3,"_source":{"source":"postgres","stream":"s","publication":"p","lease_run":"r1","lease_counter":1,"lease_interval_ms":5000,"instance_id":"h","updated_at_epoch":1}}"#
+                    .into(),
+            ),
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (409, r#"{"error":{"type":"version_conflict_engine_exception"}}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        let (absent, token) = sink.read_lease_guarded(&stream).await.expect("absent");
+        assert!(absent.is_none());
+        assert!(token.is_none());
+        let lease = Lease {
+            stream: stream.clone(),
+            run: "r1".into(),
+            counter: 1,
+            interval_ms: 5000,
+            holder: "h".into(),
+            refreshed_at_epoch: 1,
+            released: false,
+        };
+        let created = sink
+            .write_lease_if_unchanged(&lease, None)
+            .await
+            .expect("create");
+        assert_eq!(
+            created,
+            Some(LeaseToken::SeqNo {
+                seq_no: 9,
+                primary_term: 3
+            })
+        );
+        let (found, token) = sink.read_lease_guarded(&stream).await.expect("present");
+        assert_eq!(found.unwrap().run, "r1");
+        assert_eq!(
+            token,
+            Some(LeaseToken::SeqNo {
+                seq_no: 9,
+                primary_term: 3
+            })
+        );
+        assert!(
+            sink.write_lease_if_unchanged(&lease, token.as_ref())
+                .await
+                .expect("conflict")
+                .is_none()
+        );
+        let recorded = lock(&seen).clone();
+        assert!(
+            recorded[2].0.contains("op_type=create"),
+            "{:?}",
+            recorded[2].0
+        );
+        assert!(
+            recorded[5].0.contains("if_seq_no=9") && recorded[5].0.contains("if_primary_term=3"),
+            "{:?}",
+            recorded[5].0
+        );
+    }
+
+    #[tokio::test]
+    async fn truncate_and_cascade_scan_past_page_of_only_newer_docs() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"new-1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"new-1","status":409,"error":{"type":"version_conflict_engine_exception"}}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"old-1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_id":"old-1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        sink.truncate_index("orders", Some(10), None)
+            .await
+            .expect("truncate must walk past newer page");
+        let recorded = lock(&seen).clone();
+        assert!(
+            recorded.iter().any(|(_, b)| b.contains("old-1")),
+            "old-1 on page 2 must be deleted even though page 1 deleted 0: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cascade_refresh_fails_on_failed_shards() {
+        let (url, seen) = queued_target(vec![(
+            200,
+            r#"{"_shards":{"total":2,"successful":1,"failed":1}}"#.into(),
+        )])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let err = sink
+            .delete_children("orders", "relation", "customer", "7", Some(10))
+            .await
+            .expect_err("refresh with _shards.failed > 0 must fail before cascade search");
+        assert!(err.to_string().contains("shard"), "{err}");
+        assert_eq!(
+            lock(&seen).len(),
+            1,
+            "must not issue search after failed refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_writes_reject_empty_or_html_200() {
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        let ckpt = Checkpoint {
+            stream: stream.clone(),
+            ordering: Position::from_bytes([1]),
+            position: "0/1".into(),
+        };
+        for body in ["", "<html>ok</html>"] {
+            let (url, _) = queued_target(vec![
+                (
+                    200,
+                    r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+                ),
+                (200, body.to_string()),
+            ])
+            .await;
+            let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+                url,
+                username: None,
+                password: None,
+                tls_verify: true,
+                retry: RetryPolicy::new(1, 1, None),
+                require_alias: false,
+            })
+            .unwrap();
+            assert!(
+                sink.write_checkpoint(&ckpt).await.is_err(),
+                "write_checkpoint must reject 200 body {body:?}"
+            );
+        }
+        let (url, _) = queued_target(vec![(200, String::new())]).await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        assert!(sink.clear_reject("old-id").await.is_err());
+    }
+
+    #[test]
+    fn reject_doc_id_avoids_punctuation_collisions() {
+        let a = reject_doc_id("orders", "a:b");
+        let b = reject_doc_id("orders", "a/b");
+        assert_ne!(a, b, "a:b and a/b must not collide on the same reject key");
+        assert_eq!(
+            reject_doc_id("orders", "a:b"),
+            a,
+            "same document must map to the same key so newer refusal replaces older"
+        );
+        let mk = |routing: Option<&str>, is_delete: bool| Rejection {
+            index: "orders".into(),
+            doc_id: "1".into(),
+            reason: "bad".into(),
+            position: None,
+            source_table: None,
+            op: if is_delete {
+                DocumentOp::Delete {
+                    index: "orders".into(),
+                    id: "1".into(),
+                    routing: routing.map(str::to_string),
+                    version: Some(1),
+                    alias: None,
+                }
+            } else {
+                DocumentOp::Upsert {
+                    index: "orders".into(),
+                    id: "1".into(),
+                    routing: routing.map(str::to_string),
+                    doc: json!({"id": 1}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                }
+            },
+        };
+        assert_ne!(
+            reject_key_for(&mk(Some("a"), false)),
+            reject_key_for(&mk(Some("b"), false))
+        );
+        assert_ne!(
+            reject_key_for(&mk(Some("a"), false)),
+            reject_key_for(&mk(Some("a"), true))
+        );
+        assert_eq!(
+            reject_key_for(&mk(Some("a"), false)),
+            reject_key_for(&mk(Some("a"), false))
+        );
+        // Old 2.0.1 entry remains readable/replayable with its original id.
+        let legacy = reject_from_doc(
+            "orders-1",
+            &json!({
+                "index": "orders",
+                "doc_id": "1",
+                "reason": "old",
+                "ordering": null,
+                "action": "upsert",
+                "document": {"id": 1},
+                "version": 1,
+                "at_epoch": 123
+            }),
+        )
+        .expect("legacy 2.0.1 reject entry must stay readable");
+        assert_eq!(legacy.id, "orders-1");
+    }
+
+    #[test]
+    fn bulk_409_requires_matching_op_and_external_version() {
+        let upsert_v1 = LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: "orders".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"id": 1}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let upsert_unversioned = LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: "orders".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"id": 1}),
+                version: None,
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let wrong_id = json!({
+            "errors": true,
+            "items": [{
+                "index": {
+                    "_id": "wrong-id",
+                    "status": 409,
+                    "error": {"type": "version_conflict_engine_exception", "reason": "conflict"}
+                }
+            }]
+        });
+        assert!(parse_bulk_response(200, &wrong_id, std::slice::from_ref(&upsert_v1)).is_err());
+        let matching = json!({
+            "errors": true,
+            "items": [{
+                "index": {
+                    "_id": "1",
+                    "status": 409,
+                    "error": {"type": "version_conflict_engine_exception", "reason": "conflict"}
+                }
+            }]
+        });
+        assert!(parse_bulk_response(200, &matching, &[upsert_unversioned]).is_err());
+        let wrong_action = json!({
+            "errors": true,
+            "items": [{
+                "delete": {
+                    "_id": "1",
+                    "status": 409,
+                    "error": {"type": "version_conflict_engine_exception", "reason": "conflict"}
+                }
+            }]
+        });
+        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert_v1)).is_err());
+        assert!(matches!(
+            parse_bulk_response(200, &matching, &[upsert_v1]),
+            Ok(BulkAttempt::Ok { permanent }) if permanent.is_empty()
+        ));
+    }
+
+    #[test]
+    fn bulk_success_and_absent_reject_wrong_action_or_id() {
+        let upsert = LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: "orders".into(),
+                id: "42".into(),
+                routing: None,
+                doc: json!({"id": 42}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let delete = LsnOp {
+            position: None,
+            op: DocumentOp::Delete {
+                index: "orders".into(),
+                id: "42".into(),
+                routing: None,
+                version: Some(1),
+                alias: None,
+            },
+        };
+        let wrong_both = json!({
+            "errors": false,
+            "items": [{"delete": {"_id": "99", "status": 200}}]
+        });
+        assert!(parse_bulk_response(200, &wrong_both, std::slice::from_ref(&upsert)).is_err());
+        let wrong_action = json!({
+            "errors": false,
+            "items": [{"delete": {"_id": "42", "status": 200}}]
+        });
+        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert)).is_err());
+        let wrong_id = json!({
+            "errors": false,
+            "items": [{"index": {"_id": "99", "status": 200}}]
+        });
+        assert!(parse_bulk_response(200, &wrong_id, &[upsert]).is_err());
+        let wrong_absent_id = json!({
+            "errors": true,
+            "items": [{"delete": {"_id": "99", "status": 404, "result": "not_found"}}]
+        });
+        assert!(parse_bulk_response(200, &wrong_absent_id, std::slice::from_ref(&delete)).is_err());
+        let matching_absent = json!({
+            "errors": true,
+            "items": [{"delete": {"_id": "42", "status": 404, "result": "not_found"}}]
+        });
+        assert!(matches!(
+            parse_bulk_response(200, &matching_absent, &[delete]),
+            Ok(BulkAttempt::Ok { permanent }) if permanent.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn bulk_split_stops_when_write_guard_fences_between_halves() {
+        let fenced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (url, seen) = queued_target(vec![
+            (
+                413,
+                r#"{"error":{"type":"content_too_long_exception"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"2","status":201}}]}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(2, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = fenced.clone();
+        let c = calls.clone();
+        sink.set_write_guard(WriteGuard::from_check(move || {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= 4 || f.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(CoreError::SinkTransient("lease fenced".into()));
+            }
+            Ok(())
+        }));
+        let batch = vec![
+            LsnOp {
+                position: Some(Position::from_bytes([1])),
+                op: DocumentOp::Upsert {
+                    index: "orders".into(),
+                    id: "1".into(),
+                    routing: None,
+                    doc: json!({"id": 1}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+            LsnOp {
+                position: Some(Position::from_bytes([2])),
+                op: DocumentOp::Upsert {
+                    index: "orders".into(),
+                    id: "2".into(),
+                    routing: None,
+                    doc: json!({"id": 2}),
+                    version: Some(2),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+        ];
+        let err = sink
+            .write(batch)
+            .await
+            .expect_err("second half must not run after guard fences");
+        assert!(err.to_string().contains("lease fenced"), "{err}");
+        assert_eq!(
+            lock(&seen).len(),
+            2,
+            "only original 413 and first half should be sent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_guarded_allows_60s_write_while_lease_valid_and_cancels_when_lost() {
+        let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
+        let guard: Mutex<Option<WriteGuard>> = Mutex::new(Some(WriteGuard::new(
+            || Ok(()),
+            move || {
+                let mut rx = lost_rx.clone();
+                Box::pin(async move {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            return CoreError::SinkTransient("guard dropped".into());
+                        }
+                    }
+                    CoreError::SinkTransient("lease fenced".into())
+                })
+            },
+        )));
+        let task = tokio::spawn(async move {
+            run_guarded(&guard, async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok::<_, CoreError>(())
+            })
+            .await
+        });
+        for _ in 0..61 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        task.await
+            .unwrap()
+            .expect("60s healthy request must not be cut off while lease remains valid");
+        drop(lost_tx);
+
+        let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
+        let guard: Mutex<Option<WriteGuard>> = Mutex::new(Some(WriteGuard::new(
+            || Ok(()),
+            move || {
+                let mut rx = lost_rx.clone();
+                Box::pin(async move {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            return CoreError::SinkTransient("guard dropped".into());
+                        }
+                    }
+                    CoreError::SinkTransient("lease fenced".into())
+                })
+            },
+        )));
+        let doomed = tokio::spawn(async move {
+            run_guarded(&guard, std::future::pending::<Result<(), CoreError>>()).await
+        });
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        lost_tx.send_replace(true);
+        let err = doomed
+            .await
+            .unwrap()
+            .expect_err("lost lease must cancel in-flight request immediately");
+        assert!(err.to_string().contains("lease fenced"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_guard_blocks_quarantine_checkpoint_and_state() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                201,
+                r#"{"_id":"x","result":"created","_shards":{"total":1,"successful":1,"failed":0}}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        sink.set_write_guard(WriteGuard::from_check(|| {
+            Err(CoreError::SinkTransient("lease fenced".into()))
+        }));
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        let ckpt = Checkpoint {
+            stream,
+            ordering: Position::from_bytes([1]),
+            position: "0/1".into(),
+        };
+        assert!(sink.write_checkpoint(&ckpt).await.is_err());
+        assert!(sink.write_state("k", &json!({"a": 1})).await.is_err());
+        assert!(sink.clear_state("k").await.is_err());
+        assert!(sink.clear_reject("old").await.is_err());
+        assert!(
+            lock(&seen).is_empty(),
+            "fenced guard must block metadata mutations before sending any request: {:?}",
+            lock(&seen)
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_stops_with_error_on_repeated_page() {
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_id":"1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let err = sink
+            .truncate_index("orders", Some(10), None)
+            .await
+            .expect_err("repeated scroll page must error");
+        assert!(err.to_string().contains("repeated"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tls_verify_false_allows_self_signed_opensearch_endpoint() {
+        struct ChildGuard(std::process::Child, std::path::PathBuf);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pg2osync-os-tls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl req");
+        assert!(status.success(), "openssl req failed");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let child = std::process::Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &format!("127.0.0.1:{port}"),
+                "-cert",
+                cert.to_str().unwrap(),
+                "-key",
+                key.to_str().unwrap(),
+                "-www",
+                "-quiet",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("openssl s_server");
+        let _guard = ChildGuard(child, dir);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "openssl s_server did not bind 127.0.0.1:{port}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let url = format!("https://127.0.0.1:{port}");
+        let verifying = OpenSearchSink::new(OpenSearchSinkConfig {
+            url: url.clone(),
+            username: None,
+            password: None,
+            tls_verify: true,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let verify_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verifying.count_documents("orders"),
+        )
+        .await
+        .expect("tls_verify=true timed out")
+        .expect_err("tls_verify=true must reject a self-signed certificate");
+        assert!(
+            !verify_err.to_string().contains("invalid JSON"),
+            "tls_verify=true unexpectedly completed TLS handshake: {verify_err}"
+        );
+
+        let insecure = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: false,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let insecure_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            insecure.count_documents("orders"),
+        )
+        .await
+        .expect("tls_verify=false timed out")
+        .expect_err("openssl s_server returns HTML, not JSON");
+        assert!(
+            insecure_err.to_string().contains("invalid JSON"),
+            "tls_verify=false must complete TLS handshake against self-signed cert: {insecure_err}"
+        );
     }
 }

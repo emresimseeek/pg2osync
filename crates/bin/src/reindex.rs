@@ -30,8 +30,7 @@ use std::collections::BTreeSet;
 
 use crate::config::AppConfig;
 use crate::workspace::{Source, Workspace};
-use crate::{lease, resnapshot, run};
-use pg2osync_core::checkpoint::Lease;
+use crate::{resnapshot, run};
 
 /// The index a rebuild writes into, derived from the one in the config.
 ///
@@ -373,21 +372,13 @@ pub async fn run_for(
         anyhow::anyhow!("[sync.{key}] the rebuilt index would be {fresh:?}, which {e}")
     })?;
 
-    let sink = run::build_sink(cfg, target_password)?;
-    let seen = refuse_a_live_stream(cfg, source_url, sink.as_ref()).await?;
+    let sink = run::build_sink(cfg, target_password.clone())?;
+    refuse_a_live_stream(cfg, source_url, sink.as_ref()).await?;
     // The load asks the same question later, but by then the fresh index
     // exists and a refusal would leave it behind empty, one per retry.
     if cfg.source.flavor == "mysql" {
         resnapshot::mysql_version_base(sink.as_ref(), &cfg.stream_id()).await?;
     }
-    if sink.index_exists(&fresh).await? {
-        bail!(
-            "{fresh} already exists; a rebuild will not write into an index it did not create. \
-             Delete it, or wait a second and run this again"
-        );
-    }
-
-    let before = source_count(cfg, source_url, &tbl).await?;
 
     // Everything downstream — the engine's table map, the index specs, the
     // refresh — is derived from the config, so pointing the load at another
@@ -399,65 +390,124 @@ pub async fn run_for(
         // happen; saying so is still cheaper than an unwrap
         None => bail!("[sync.{key}] is not in this config"),
     }
-
     let specs: Vec<IndexSpec> = run::index_specs(&rebuilt)?
         .into_iter()
         .filter(|spec| spec.name == fresh)
         .collect();
-    sink.ensure_ready(&specs).await?;
-
-    println!("rebuilding {index} as {fresh} from {qualified_table} ({before} row(s))");
-    let started = std::time::Instant::now();
-    // Unlike a re-snapshot's, refresh is suspended for the duration: no alias
-    // points at this index yet, so there is no search to keep serving and
-    // nothing to trade away.
-    let saved = sink.begin_bulk_load(std::slice::from_ref(&fresh)).await?;
     let scope = LoadScope::resnapshot(qualified_table, None)
         .with_table_filters(run::table_filters(&rebuilt)?);
-    let read = resnapshot::load_one(&rebuilt, source_url, admin_url, sink.clone(), &scope).await;
-    sink.end_bulk_load(&saved).await?;
-    read?;
-    sink.refresh(std::slice::from_ref(&fresh)).await?;
 
-    let documents = sink
-        .count_documents(&fresh)
-        .await?
-        .with_context(|| format!("{fresh} is gone; something removed it while it was filling"))?;
-    let after = source_count(cfg, source_url, &tbl).await?;
-    match verdict(before, after, documents, tbl.append_only) {
-        Verdict::Exact => {}
-        Verdict::WithinDrift => println!(
-            "{qualified_table} moved under the load: {before} row(s) before, {after} after, \
-             {documents} document(s) written. The restart below replays everything committed \
-             since, which closes the difference."
-        ),
-        Verdict::Mismatch => {
-            bail!(
-                "{fresh} holds {documents} document(s), which {qualified_table} does not \
-                 explain: {before} row(s) before the load, {after} after. Nothing was switched \
-                 and {index} is untouched. Investigate, then remove the rebuilt index with a \
-                 {}",
-                delete_hint(swapped, &fresh)
+    // Hold the stream lease for the entire mutation phase (create, fill,
+    // refresh, alias switch, and optional --drop-old) so neither a pipeline
+    // nor a second concurrent reindex can fill the same fresh index or advance
+    // the checkpoint past changes missing from it.
+    let lease_sink = run::build_sink(cfg, target_password)?;
+    let left_hint = format!(
+        "{fresh} is left as the load filled it and {index} is untouched; remove the rebuilt \
+         index with a {}",
+        delete_hint(swapped, &fresh)
+    );
+    let previous = if swapped {
+        fresh.clone()
+    } else {
+        index.clone()
+    };
+    let fresh_for_run = fresh.clone();
+    let prev_for_run = previous.clone();
+    let index_for_run = index.clone();
+    let alias_for_run = alias.to_string();
+    let source_url_owned = source_url.to_string();
+    let admin_url_owned = admin_url.to_string();
+    let qualified_owned = qualified_table.to_string();
+    let tbl_for_run = tbl.clone();
+    let cfg_for_run = cfg.clone();
+    let (documents, elapsed) = crate::lease::with_lease(
+        sink.clone(),
+        lease_sink,
+        cfg.stream_id(),
+        crate::lease::interval(),
+        |guarded| async move {
+            let stream = cfg_for_run.stream_id();
+            if guarded.index_exists(&fresh_for_run).await? {
+                bail!(
+                    "{fresh_for_run} already exists; a rebuild will not write into an index it did \
+                     not create. Delete it, or wait a second and run this again"
+                );
+            }
+            let start_checkpoint = checkpoint_position(guarded.as_ref(), &stream).await?;
+            let before = source_count(&cfg_for_run, &source_url_owned, &tbl_for_run).await?;
+            guarded.ensure_ready(&specs).await?;
+
+            println!(
+                "rebuilding {index_for_run} as {fresh_for_run} from {qualified_owned} ({before} row(s))"
             );
-        }
-    }
+            let started = std::time::Instant::now();
+            // Unlike a re-snapshot's, refresh is suspended for the duration: no alias
+            // points at this index yet, so there is no search to keep serving and
+            // nothing to trade away.
+            let saved = guarded
+                .begin_bulk_load(std::slice::from_ref(&fresh_for_run))
+                .await?;
+            let read = resnapshot::load_one(
+                &rebuilt,
+                &source_url_owned,
+                &admin_url_owned,
+                guarded.clone(),
+                &scope,
+            )
+            .await;
+            guarded.end_bulk_load(&saved).await?;
+            read?;
+            guarded
+                .refresh(std::slice::from_ref(&fresh_for_run))
+                .await?;
 
-    refuse_a_woken_stream(
-        cfg,
-        sink.as_ref(),
-        &seen,
-        &format!(
-            "{fresh} is left as the load filled it and {index} is untouched; remove the rebuilt \
-             index with a {}",
-            delete_hint(swapped, &fresh)
-        ),
+            let documents = guarded
+                .count_documents(&fresh_for_run)
+                .await?
+                .with_context(|| {
+                    format!("{fresh_for_run} is gone; something removed it while it was filling")
+                })?;
+            let after = source_count(&cfg_for_run, &source_url_owned, &tbl_for_run).await?;
+            match verdict(before, after, documents, tbl_for_run.append_only) {
+                Verdict::Exact => {}
+                Verdict::WithinDrift => println!(
+                    "{qualified_owned} moved under the load: {before} row(s) before, {after} \
+                     after, {documents} document(s) written. The restart below replays everything \
+                     committed since, which closes the difference."
+                ),
+                Verdict::Mismatch => {
+                    bail!(
+                        "{fresh_for_run} holds {documents} document(s), which {qualified_owned} \
+                         does not explain: {before} row(s) before the load, {after} after. Nothing \
+                         was switched and {index_for_run} is untouched. Investigate, then remove \
+                         the rebuilt index with a {}",
+                        delete_hint(swapped, &fresh_for_run)
+                    );
+                }
+            }
+
+            if let Some(refusal) = moved_during_rebuild(
+                start_checkpoint.as_deref(),
+                checkpoint_position(guarded.as_ref(), &stream)
+                    .await?
+                    .as_deref(),
+                &left_hint,
+            ) {
+                bail!(refusal);
+            }
+            guarded.switch_alias(&alias_for_run, &fresh_for_run).await?;
+            let elapsed = started.elapsed().as_secs_f64();
+            if drop_old {
+                if !swapped {
+                    ensure_no_aliases_remain(guarded.as_ref(), &prev_for_run).await?;
+                }
+                guarded.delete_index(&prev_for_run).await?;
+            }
+            Ok((documents, elapsed))
+        },
     )
     .await?;
-    sink.switch_alias(alias, &fresh).await?;
-    let elapsed = started.elapsed().as_secs_f64();
-    // The swap runs both ways, so on a target whose alias is an index the
-    // previous documents end up under the fresh name rather than the old one.
-    let previous = if swapped { &fresh } else { &index };
     if swapped {
         println!(
             "{index} now holds the rebuilt documents ({documents} documents, {elapsed:.1}s); \
@@ -467,7 +517,6 @@ pub async fn run_for(
         println!("alias {alias} now points at {fresh} ({documents} documents, {elapsed:.1}s)");
     }
     if drop_old {
-        sink.delete_index(previous).await?;
         println!("{previous} deleted");
     }
     println!("Next:");
@@ -484,7 +533,7 @@ pub async fn run_for(
         println!(
             "  {}. once satisfied, delete the documents from before the rebuild: {}",
             step + 1,
-            delete_hint(swapped, previous)
+            delete_hint(swapped, &previous)
         );
     }
     Ok(())
@@ -528,18 +577,8 @@ async fn run_templated(
 
     next_config(cfg, key, &fresh_spec, workspace, &source.name)?;
 
-    let sink = run::build_sink(cfg, target_password)?;
-    let seen = refuse_a_live_stream(cfg, source_url, sink.as_ref()).await?;
-    let existing = sink.list_indices(&fresh_pattern).await?;
-    if !existing.is_empty() {
-        bail!(
-            "{fresh_pattern} already matches {}; a rebuild will not write into indices it did \
-             not create. Delete them, or wait a second and run this again",
-            existing.join(", ")
-        );
-    }
-
-    let before = source_count(cfg, source_url, tbl).await?;
+    let sink = run::build_sink(cfg, target_password.clone())?;
+    refuse_a_live_stream(cfg, source_url, sink.as_ref()).await?;
 
     // The load writes without the alias: an index it creates must not join a
     // live alias before the count says the generation is whole.
@@ -555,60 +594,115 @@ async fn run_templated(
         .into_iter()
         .filter(|spec| spec.name == fresh_pattern)
         .collect();
-    sink.ensure_ready(&specs).await?;
-
-    println!(
-        "rebuilding {old_pattern} as {fresh_pattern} from {qualified_table} ({before} row(s))"
-    );
-    let started = std::time::Instant::now();
-    // No bulk-load settings to suspend: the indices do not exist until the
-    // rows create them, and one created mid-load takes the target's defaults.
     let scope = LoadScope::resnapshot(qualified_table, None)
         .with_table_filters(run::table_filters(&rebuilt)?);
-    resnapshot::load_one(&rebuilt, source_url, admin_url, sink.clone(), &scope).await?;
 
-    let indices = sink.list_indices(&fresh_pattern).await?;
-    sink.refresh(&indices).await?;
-    let documents = count_all(sink.as_ref(), &indices).await?;
-    let after = source_count(cfg, source_url, tbl).await?;
-    match verdict(before, after, documents, tbl.append_only) {
-        Verdict::Exact => {}
-        Verdict::WithinDrift => println!(
-            "{qualified_table} moved under the load: {before} row(s) before, {after} after, \
-             {documents} document(s) written. The restart below replays everything committed \
-             since, which closes the difference."
-        ),
-        Verdict::Mismatch => bail!(
-            "the {} index(es) {fresh_pattern} matches hold {documents} document(s), which \
-             {qualified_table} does not explain: {before} row(s) before the load, {after} after. \
-             No alias was switched and {old_pattern} is untouched. Investigate, then delete the \
-             rebuilt indices: {}",
-            indices.len(),
-            indices.join(", ")
-        ),
-    }
+    // Hold the stream lease across the entire templated rebuild so a second
+    // reindex or a starting pipeline cannot interfere with the fresh generation.
+    let lease_sink = run::build_sink(cfg, target_password)?;
+    let fresh_for_run = fresh.clone();
+    let fresh_pattern_run = fresh_pattern.clone();
+    let old_pattern_run = old_pattern.clone();
+    let fresh_spec_run = fresh_spec.clone();
+    let source_url_owned = source_url.to_string();
+    let admin_url_owned = admin_url.to_string();
+    let qualified_owned = qualified_table.to_string();
+    let tbl_for_run = tbl.clone();
+    let cfg_for_run = cfg.clone();
+    let key_owned = key.to_string();
+    let (pairs, indices, documents, left, elapsed) = crate::lease::with_lease(
+        sink.clone(),
+        lease_sink,
+        cfg.stream_id(),
+        crate::lease::interval(),
+        |guarded| async move {
+            let stream = cfg_for_run.stream_id();
+            let existing = guarded.list_indices(&fresh_pattern_run).await?;
+            if !existing.is_empty() {
+                bail!(
+                    "{fresh_pattern_run} already matches {}; a rebuild will not write into \
+                     indices it did not create. Delete them, or wait a second and run this again",
+                    existing.join(", ")
+                );
+            }
+            let start_checkpoint = checkpoint_position(guarded.as_ref(), &stream).await?;
+            let before = source_count(&cfg_for_run, &source_url_owned, &tbl_for_run).await?;
+            guarded.ensure_ready(&specs).await?;
 
-    let pairs = alias_pairs(cfg, source_url, qualified_table, &fresh, &indices).await?;
-    let then = format!(
-        "{fresh_pattern} is left as the load filled it and {old_pattern} is untouched. Delete \
-         those indices: they hold only rows the source has since deleted, which the restart's \
-         replay would delete anyway. Then set index = \"{fresh_spec}\" in [sync.{key}], run \
-         switch-alias with that config, and start the pipeline again; the checkpoint did not \
-         move, so it replays everything committed since the rebuild started"
-    );
-    refuse_a_woken_stream(
-        cfg,
-        sink.as_ref(),
-        &seen,
-        &format!(
-            "{fresh_pattern} is left as the load filled it and {old_pattern} is untouched; \
-             delete the rebuilt indices: {}",
-            indices.join(", ")
-        ),
+            println!(
+                "rebuilding {old_pattern_run} as {fresh_pattern_run} from {qualified_owned} \
+                 ({before} row(s))"
+            );
+            let started = std::time::Instant::now();
+            // No bulk-load settings to suspend: the indices do not exist until the
+            // rows create them, and one created mid-load takes the target's defaults.
+            resnapshot::load_one(
+                &rebuilt,
+                &source_url_owned,
+                &admin_url_owned,
+                guarded.clone(),
+                &scope,
+            )
+            .await?;
+
+            let indices = guarded.list_indices(&fresh_pattern_run).await?;
+            guarded.refresh(&indices).await?;
+            let documents = count_all(guarded.as_ref(), &indices).await?;
+            let after = source_count(&cfg_for_run, &source_url_owned, &tbl_for_run).await?;
+            match verdict(before, after, documents, tbl_for_run.append_only) {
+                Verdict::Exact => {}
+                Verdict::WithinDrift => println!(
+                    "{qualified_owned} moved under the load: {before} row(s) before, {after} \
+                     after, {documents} document(s) written. The restart below replays everything \
+                     committed since, which closes the difference."
+                ),
+                Verdict::Mismatch => bail!(
+                    "the {} index(es) {fresh_pattern_run} matches hold {documents} document(s), \
+                     which {qualified_owned} does not explain: {before} row(s) before the load, \
+                     {after} after. No alias was switched and {old_pattern_run} is untouched. \
+                     Investigate, then delete the rebuilt indices: {}",
+                    indices.len(),
+                    indices.join(", ")
+                ),
+            }
+
+            let pairs = alias_pairs(
+                &cfg_for_run,
+                &source_url_owned,
+                &qualified_owned,
+                &fresh_for_run,
+                &indices,
+            )
+            .await?;
+            let then = format!(
+                "{fresh_pattern_run} is left as the load filled it and {old_pattern_run} is \
+                 untouched. Delete those indices: they hold only rows the source has since \
+                 deleted, which the restart's replay would delete anyway. Then set index = \
+                 \"{fresh_spec_run}\" in [sync.{key_owned}], run switch-alias with that config, \
+                 and start the pipeline again; the checkpoint did not move, so it replays \
+                 everything committed since the rebuild started"
+            );
+            let left_hint = format!(
+                "{fresh_pattern_run} is left as the load filled it and {old_pattern_run} is \
+                 untouched; delete the rebuilt indices: {}",
+                indices.join(", ")
+            );
+            if let Some(refusal) = moved_during_rebuild(
+                start_checkpoint.as_deref(),
+                checkpoint_position(guarded.as_ref(), &stream)
+                    .await?
+                    .as_deref(),
+                &left_hint,
+            ) {
+                bail!(refusal);
+            }
+            let left = switch_generation(guarded.as_ref(), &fresh_for_run, &pairs, &indices, &then)
+                .await?;
+            let elapsed = started.elapsed().as_secs_f64();
+            Ok((pairs, indices, documents, left, elapsed))
+        },
     )
     .await?;
-    let left = switch_generation(sink.as_ref(), &fresh, &pairs, &indices, &then).await?;
-    let elapsed = started.elapsed().as_secs_f64();
     println!(
         "{} {fresh_pattern} matches ({documents} documents, {elapsed:.1}s)",
         switch_summary(&pairs, indices.len())
@@ -851,22 +945,12 @@ fn delete_hint(swapped: bool, index: &str) -> String {
     }
 }
 
-/// Refuse unless the stream is demonstrably stopped.
+/// Refuse unless the stream's replication slot is inactive.
 ///
-/// Positive evidence only, and no `--force`: a rebuilt index the stream never
-/// wrote to has no way to order a row the load read stale against the change
-/// that superseded it, so a rebuild beside a live stream silently keeps the
-/// wrong value.
-///
-/// Answers with what it saw, for [`refuse_a_woken_stream`] to compare against
-/// once the load is done.
-async fn refuse_a_live_stream(
-    cfg: &AppConfig,
-    source_url: &str,
-    sink: &dyn pg2osync_core::sink::Sink,
-) -> Result<Seen> {
-    let stream = cfg.stream_id();
-    let first_lease = sink.read_lease(&stream).await?;
+/// The lease itself is acquired and watched immediately after by
+/// [`crate::lease::with_lease`], which refuses a live holder with its label
+/// and avoids sleeping twice.
+async fn refuse_a_live_stream(cfg: &AppConfig, source_url: &str, sink: &dyn Sink) -> Result<()> {
     if cfg.source.flavor != "mysql" {
         let client = crate::connect_pg(cfg, source_url).await?;
         let slots = pg2osync_source::catalog::all_slots(&client).await?;
@@ -874,10 +958,11 @@ async fn refuse_a_live_stream(
             .iter()
             .any(|s| s.name == cfg.source.slot_name && s.active)
         {
-            // the lease is named too when there is one, since the slot alone
-            // does not say which of several hosts is the one to stop
-            let holder = first_lease
-                .as_ref()
+            let holder = sink
+                .read_lease(&cfg.stream_id())
+                .await
+                .ok()
+                .flatten()
                 .filter(|l| !l.holder.is_empty())
                 .map(|l| format!(" (its lease names {})", l.holder))
                 .unwrap_or_default();
@@ -890,96 +975,28 @@ async fn refuse_a_live_stream(
             );
         }
     }
-    // The slot says nothing on MySQL and nothing about a pipeline that is
-    // between reconnects on PostgreSQL. The lease says it for a pipeline that
-    // is running at all, idle or not; a checkpoint that moves in the same
-    // window says it for one whose lease cannot be written.
-    let position = |c: Option<pg2osync_core::checkpoint::Checkpoint>| c.map(|c| c.position);
-    let first = position(sink.read_checkpoint(&stream).await?);
-    tokio::time::sleep(lease::wait_after(first_lease.as_ref())).await;
-    let second_lease = sink.read_lease(&stream).await?;
-    if let Some(refusal) = lease::refusal(
-        &stream,
-        first_lease.as_ref(),
-        second_lease.as_ref(),
-        "while this was checking",
-    ) {
-        bail!(refusal);
-    }
-    let second = position(sink.read_checkpoint(&stream).await?);
-    if first != second {
+    Ok(())
+}
+
+/// Refuse `--drop-old` while any alias still points to `index`, naming every
+/// remaining alias so switching one alias never deletes an index another reads.
+async fn ensure_no_aliases_remain(sink: &dyn Sink, index: &str) -> Result<()> {
+    let remaining: Vec<String> = sink
+        .list_aliases("*")
+        .await
+        .with_context(|| format!("cannot check aliases pointing to {index} before deleting it"))?
+        .into_iter()
+        .filter(|(_, holder)| holder == index)
+        .map(|(alias, _)| alias)
+        .collect();
+    if !remaining.is_empty() {
         bail!(
-            "the checkpoint moved from {} to {} while this was checking, so something is still \
-             streaming into the target. Stop the pipeline and run this again",
-            first.unwrap_or_else(|| "none".into()),
-            second.unwrap_or_else(|| "none".into())
+            "cannot drop {index}: alias(es) still point to it ({}); \
+             move or remove them first",
+            remaining.join(", ")
         );
     }
-    Ok(Seen {
-        checkpoint: second,
-        lease: second_lease,
-    })
-}
-
-/// What [`refuse_a_live_stream`] saw last, before the load began.
-struct Seen {
-    checkpoint: Option<String>,
-    lease: Option<Lease>,
-}
-
-/// Refuse to switch once the stream shows a pipeline since
-/// [`refuse_a_live_stream`] looked, or shows one now.
-///
-/// A pipeline that started during the load, or one that was idle and woke,
-/// keeps writing the index the section names while the alias moves away from
-/// it. Its checkpoint advancing past those changes is what loses them,
-/// because the restart against the new index replays only from there. The
-/// rebuild moves neither the lease nor the checkpoint itself, so any change
-/// to either since the first check is such a pipeline. The lease is then
-/// watched once more, for as long as the first check watched it, so a holder
-/// whose refreshes were held up while the first check looked is still seen
-/// before anything moves.
-async fn refuse_a_woken_stream(
-    cfg: &AppConfig,
-    sink: &dyn pg2osync_core::sink::Sink,
-    seen: &Seen,
-    left: &str,
-) -> Result<()> {
-    let stream = cfg.stream_id();
-    let now = sink.read_lease(&stream).await?;
-    if let Some(refusal) = lease::refusal(
-        &stream,
-        seen.lease.as_ref(),
-        now.as_ref(),
-        "during the rebuild",
-    ) {
-        bail!("{refusal}. Nothing was switched; {left}");
-    }
-    if let Some(refusal) = moved_during_rebuild(
-        seen.checkpoint.as_deref(),
-        checkpoint_position(sink, &stream).await?.as_deref(),
-        left,
-    ) {
-        bail!(refusal);
-    }
-    tokio::time::sleep(lease::wait_after(now.as_ref())).await;
-    let later = sink.read_lease(&stream).await?;
-    if let Some(refusal) = lease::refusal(
-        &stream,
-        now.as_ref(),
-        later.as_ref(),
-        "while this was checking before the switch",
-    ) {
-        bail!("{refusal}. Nothing was switched; {left}");
-    }
-    match moved_during_rebuild(
-        seen.checkpoint.as_deref(),
-        checkpoint_position(sink, &stream).await?.as_deref(),
-        left,
-    ) {
-        Some(refusal) => bail!(refusal),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 async fn checkpoint_position(
@@ -1607,81 +1624,6 @@ mod tests {
         assert_eq!(verdict(100, 103, 104, true), Verdict::Mismatch);
     }
 
-    fn held(counter: u64, cfg: &AppConfig) -> Lease {
-        Lease {
-            stream: cfg.stream_id(),
-            run: "r1".into(),
-            counter,
-            // short, so the watch before the switch takes a fraction of a second
-            interval_ms: 50,
-            holder: "pod-a pid 7".into(),
-            refreshed_at_epoch: 0,
-        }
-    }
-
-    fn holding(lease: Option<Lease>) -> crate::lease::tests::LeaseOnly {
-        let sink = crate::lease::tests::LeaseOnly::default();
-        *sink.lease.lock().unwrap() = lease;
-        sink
-    }
-
-    fn seen(lease: Option<Lease>) -> Seen {
-        Seen {
-            checkpoint: None,
-            lease,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_lease_nobody_refreshed_since_the_first_check_lets_the_switch_go_ahead() {
-        // what a pipeline killed before the rebuild leaves behind
-        let cfg = config("[sync.users]\ntable = \"public.users\"\n");
-        let sink = holding(Some(held(3, &cfg)));
-        refuse_a_woken_stream(&cfg, &sink, &seen(Some(held(3, &cfg))), "left")
-            .await
-            .expect("a lease that stands still is no pipeline");
-    }
-
-    #[tokio::test]
-    async fn a_pipeline_that_started_during_the_load_stops_the_switch() {
-        let cfg = config("[sync.users]\ntable = \"public.users\"\n");
-        let sink = holding(Some(held(1, &cfg)));
-        let refusal = refuse_a_woken_stream(&cfg, &sink, &seen(None), "users-1 is left")
-            .await
-            .expect_err("a lease that appeared is a pipeline")
-            .to_string();
-        assert!(refusal.contains("during the rebuild"), "{refusal}");
-        assert!(refusal.contains("pod-a pid 7"), "{refusal}");
-        assert!(
-            refusal.contains("Nothing was switched; users-1 is left"),
-            "{refusal}"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_idle_pipeline_refreshing_just_before_the_switch_stops_it() {
-        // the first check saw it idle and unchanged, the load changed nothing,
-        // and only the watch right before the switch sees it refresh
-        let cfg = config("[sync.users]\ntable = \"public.users\"\n");
-        let sink = std::sync::Arc::new(holding(Some(held(3, &cfg))));
-        let refresher = {
-            let sink = sink.clone();
-            let next = held(4, &cfg);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                *sink.lease.lock().unwrap() = Some(next);
-            })
-        };
-        let refusal =
-            refuse_a_woken_stream(&cfg, sink.as_ref(), &seen(Some(held(3, &cfg))), "left")
-                .await
-                .expect_err("a refresh before the switch is a running pipeline")
-                .to_string();
-        refresher.await.unwrap();
-        assert!(refusal.contains("before the switch"), "{refusal}");
-        assert!(refusal.contains("Nothing was switched"), "{refusal}");
-    }
-
     #[test]
     fn a_checkpoint_still_where_the_check_saw_it_lets_the_switch_go_ahead() {
         assert_eq!(moved_during_rebuild(Some("a"), Some("a"), "left"), None);
@@ -1705,5 +1647,146 @@ mod tests {
         );
         // a first checkpoint appearing is a pipeline starting under the load
         assert!(moved_during_rebuild(None, Some("binlog.000001:4"), "left").is_some());
+    }
+
+    #[tokio::test]
+    async fn drop_old_refuses_while_any_alias_still_points_to_the_index() {
+        struct AliasSink(Vec<(String, String)>);
+        #[async_trait::async_trait]
+        impl Sink for AliasSink {
+            async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<serde_json::Value>>, pg2osync_core::CoreError> {
+                Ok(vec![])
+            }
+            async fn write(
+                &self,
+                _: Vec<pg2osync_core::sink::LsnOp>,
+            ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::SinkAck::written(None))
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn list_aliases(
+                &self,
+                _: &str,
+            ) -> Result<Vec<(String, String)>, pg2osync_core::CoreError> {
+                Ok(self.0.clone())
+            }
+            fn can_quarantine(&self) -> bool {
+                false
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+            {
+                Ok((vec![], 0))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::Checkpoint,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn clear_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                pg2osync_core::CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError>
+            {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, pg2osync_core::CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            async fn health(
+                &self,
+            ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+        }
+
+        let sink = AliasSink(vec![
+            ("users-ro".into(), "users-v1".into()),
+            ("users-analytics".into(), "users-v1".into()),
+            ("users-live".into(), "users-v2".into()),
+        ]);
+        let err = ensure_no_aliases_remain(&sink, "users-v1")
+            .await
+            .expect_err("must refuse to drop an index with aliases remaining")
+            .to_string();
+        assert!(err.contains("users-ro"), "{err}");
+        assert!(err.contains("users-analytics"), "{err}");
+        assert!(!err.contains("users-live"), "{err}");
+
+        ensure_no_aliases_remain(&sink, "users-v0")
+            .await
+            .expect("index with no aliases may be dropped");
     }
 }

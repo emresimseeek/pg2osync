@@ -17,6 +17,12 @@ pub enum CoreError {
     #[error("transient sink error: {0}")]
     SinkTransient(String),
 
+    /// Authentication or authorization failure (HTTP 401/403). Never a
+    /// refusal of the documents themselves: batches stay unacknowledged and
+    /// retry with backoff while readiness reports the source unhealthy.
+    #[error("sink authentication error: {0}")]
+    SinkAuth(String),
+
     #[error("{0}")]
     Other(String),
 }

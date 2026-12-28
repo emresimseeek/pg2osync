@@ -153,7 +153,25 @@ pub async fn serve(cfg: ApiConfig, deps: ApiDeps) {
     };
     tracing::info!(target: "pg2osync::api",
         "read-your-writes endpoint on http://{}/synced", cfg.bind);
+    serve_listener(
+        listener,
+        cfg,
+        deps,
+        crate::http::MAX_CONNECTIONS,
+        crate::http::READ_TIMEOUT,
+        crate::http::WRITE_TIMEOUT,
+    )
+    .await;
+}
 
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    cfg: ApiConfig,
+    deps: ApiDeps,
+    max_connections: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) {
     let ApiDeps {
         names,
         mut registrations,
@@ -175,16 +193,25 @@ pub async fn serve(cfg: ApiConfig, deps: ApiDeps) {
         });
     }
 
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(sock);
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut buf = vec![0u8; 2048];
-            let Ok(read) = sock.read(&mut buf).await else {
+            let Ok(Ok(read)) = tokio::time::timeout(read_timeout, sock.read(&mut buf)).await else {
                 return;
             };
+            if read == 0 {
+                return;
+            }
             let request = String::from_utf8_lossy(&buf[..read]).into_owned();
             let (status, body) = handle(&state, &request).await;
             let response = format!(
@@ -192,7 +219,7 @@ pub async fn serve(cfg: ApiConfig, deps: ApiDeps) {
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = tokio::time::timeout(write_timeout, sock.write_all(response.as_bytes())).await;
         });
     }
 }
@@ -602,6 +629,54 @@ mod tests {
         ) -> Result<pg2osync_core::sink::Health, pg2osync_core::error::CoreError> {
             Ok(pg2osync_core::sink::Health::Up)
         }
+        fn can_quarantine(&self) -> bool {
+            false
+        }
+        async fn quarantine(
+            &self,
+            _: &[pg2osync_core::sink::Rejection],
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Err(pg2osync_core::error::CoreError::Sink(
+                "no quarantine".into(),
+            ))
+        }
+        async fn list_rejects(
+            &self,
+            _: usize,
+        ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::error::CoreError>
+        {
+            Err(pg2osync_core::error::CoreError::Sink("no rejects".into()))
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::error::CoreError> {
+            Err(pg2osync_core::error::CoreError::Sink("no rejects".into()))
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            pg2osync_core::error::CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::error::CoreError>
+        {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+            r: &str,
+        ) -> Result<bool, pg2osync_core::error::CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
     }
 
     fn endpoints() -> SourceEndpoints {
@@ -663,5 +738,60 @@ mod tests {
     #[test]
     fn json_values_are_escaped() {
         assert_eq!(json_string(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[tokio::test]
+    async fn api_listener_limits_connections_and_times_out_idle_clients() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_reg_tx, registrations) = tokio::sync::mpsc::channel(1);
+        let server = tokio::spawn(serve_listener(
+            listener,
+            ApiConfig {
+                bind: addr.to_string(),
+                token: None,
+            },
+            ApiDeps {
+                names: vec!["orders".into()],
+                registrations,
+                trace_link: None,
+            },
+            1,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        ));
+
+        // First client holds the only slot without sending bytes.
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(b"GET /synced HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        // Dropping an accepted socket with unread data sends EOF or RST.
+        let closed = match second.read(&mut buf).await {
+            Ok(0) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        };
+        assert!(closed, "connection over max_connections must be closed");
+
+        // After read_timeout the idle client is closed and the slot is freed.
+        let n = tokio::time::timeout(Duration::from_secs(1), idle.read(&mut buf))
+            .await
+            .expect("idle client must time out")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok.write_all(b"GET /missing HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        ok.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 404 Not Found"), "{out}");
+
+        server.abort();
     }
 }

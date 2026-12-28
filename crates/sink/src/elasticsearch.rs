@@ -9,7 +9,10 @@ use base64::Engine as _;
 use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::position::Position;
-use pg2osync_core::sink::{BulkLoadSettings, DocumentOp, Health, IndexSpec, LsnOp, Sink, SinkAck};
+use pg2osync_core::sink::{
+    BulkLoadSettings, ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec,
+    LeaseToken, LsnOp, ScannedKey, Sink, SinkAck,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -28,6 +31,11 @@ pub struct ElasticsearchSink {
     known_indexes: Mutex<HashSet<String>>,
     /// Whether every bulk action has to land on an alias.
     require_alias: bool,
+    /// Notified immediately on 401/403 responses and recovery during retries.
+    auth_observer: Mutex<Option<crate::AuthObserver>>,
+    /// Checked before every mutating attempt to fence retries and split halves
+    /// and cap request timeouts to the remaining lease window.
+    write_guard: Mutex<Option<pg2osync_core::sink::WriteGuard>>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +162,30 @@ impl ElasticsearchSink {
     ///
     /// `index` may be the glob of a templated table. The search expands it,
     /// and each hit is deleted from the index it was found in.
+    async fn clear_scroll(&self, scroll_id: Option<&str>) {
+        let Some(sid) = scroll_id else {
+            return;
+        };
+        match self
+            .send(
+                reqwest::Method::DELETE,
+                "/_search/scroll",
+                Some(json!({"scroll_id": [sid]}).to_string()),
+            )
+            .await
+        {
+            Ok((status, _)) if (200..300).contains(&status) => {}
+            Ok((status, body)) => tracing::warn!(
+                target: "pg2osync::sink",
+                "failed to clear scroll {sid}: http {status} {body}"
+            ),
+            Err(e) => tracing::warn!(
+                target: "pg2osync::sink",
+                "failed to clear scroll {sid}: {e}"
+            ),
+        }
+    }
+
     async fn truncate_at_version(
         &self,
         index: &str,
@@ -161,39 +193,108 @@ impl ElasticsearchSink {
         query: &Value,
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
+        let what = format!("truncate {index}");
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut scroll_id: Option<String> = None;
+        let mut prev_page: Option<Vec<(String, String)>> = None;
+        let mut result = Ok(());
         loop {
-            // a glob whose rows have not rendered a single index yet matches
-            // nothing, which is an empty table rather than a missing one
-            let (_, body) = self
-                .send(
-                    reqwest::Method::POST,
-                    &format!("/{index}/_search?allow_no_indices=true&expand_wildcards=open"),
-                    Some(json!({"size": PAGE, "_source": false, "query": query}).to_string()),
-                )
-                .await?;
-            // a join child lives on its parent's shard, and the delete has to
-            // name that shard the way the write did; a hit without an index
-            // is skipped rather than deleted from the glob, which would fail
-            let hits: Vec<(String, String, Option<String>)> = body["hits"]["hits"]
-                .as_array()
-                .map(|hits| {
-                    hits.iter()
-                        .filter_map(|hit| {
-                            let found_in = hit["_index"].as_str()?;
-                            hit["_id"].as_str().map(|id| {
-                                (
-                                    found_in.to_string(),
-                                    id.to_string(),
-                                    hit["_routing"].as_str().map(str::to_string),
-                                )
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if hits.is_empty() {
-                return Ok(());
+            if let Err(e) = crate::check_write_guard(&self.write_guard) {
+                result = Err(e);
+                break;
             }
+            let search_res = match &scroll_id {
+                None => {
+                    // a glob whose rows have not rendered a single index yet matches
+                    // nothing, which is an empty table rather than a missing one
+                    self.send(
+                        reqwest::Method::POST,
+                        &format!(
+                            "/{index}/_search?scroll=1m&allow_no_indices=true&expand_wildcards=open"
+                        ),
+                        Some(
+                            json!({
+                                "size": PAGE,
+                                "sort": ["_doc"],
+                                "_source": false,
+                                "query": query
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                }
+                Some(sid) => {
+                    self.send(
+                        reqwest::Method::POST,
+                        "/_search/scroll",
+                        Some(json!({"scroll": "1m", "scroll_id": sid}).to_string()),
+                    )
+                    .await
+                }
+            };
+            let (status, body) = match search_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let raw_hits = match crate::check_search_body(status, &what, &body) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if let Some(sid) = body.get("_scroll_id").and_then(Value::as_str) {
+                scroll_id = Some(sid.to_string());
+            }
+            if raw_hits.is_empty() {
+                break;
+            }
+            if scroll_id.is_none() {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: search response missing _scroll_id: {body}"
+                )));
+                break;
+            }
+            let mut hits = Vec::with_capacity(raw_hits.len());
+            let mut hit_err = None;
+            for hit in raw_hits {
+                let Some(found_in) = hit["_index"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _index: {hit}"
+                    )));
+                    break;
+                };
+                let Some(id) = hit["_id"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _id: {hit}"
+                    )));
+                    break;
+                };
+                hits.push((
+                    found_in.to_string(),
+                    id.to_string(),
+                    hit["_routing"].as_str().map(str::to_string),
+                ));
+            }
+            if let Some(e) = hit_err {
+                result = Err(e);
+                break;
+            }
+            let page_keys: Vec<(String, String)> = hits
+                .iter()
+                .map(|(i, id, _)| (i.clone(), id.clone()))
+                .collect();
+            if prev_page.as_ref() == Some(&page_keys) {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: scroll repeated the same page without progress"
+                )));
+                break;
+            }
+            prev_page = Some(page_keys);
             let mut ndjson = String::new();
             for (found_in, id, routing) in &hits {
                 ndjson.push_str(&format!(
@@ -204,34 +305,40 @@ impl ElasticsearchSink {
                     routing_field(routing.as_deref()),
                 ));
             }
-            let (status, body) = self
-                .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
-                .await?;
-            if status != 200 {
-                return Err(CoreError::Sink(format!("truncate {index}: {status}")));
-            }
-            let deleted = body["items"]
-                .as_array()
-                .map(|items| {
-                    items
+            let del_res = crate::retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ndjson = ndjson.clone();
+                    let expected: Vec<crate::ExpectedDelete<'_>> = hits
                         .iter()
-                        .filter(|item| {
-                            item["delete"]["status"]
-                                .as_u64()
-                                .is_some_and(|s| (200..300).contains(&s))
+                        .map(|(_, id, _)| crate::ExpectedDelete {
+                            id: id.as_str(),
+                            versioned: true,
                         })
-                        .count()
-                })
-                .unwrap_or(0);
-            if deleted == 0 {
-                return Ok(());
+                        .collect();
+                    let what = &what;
+                    async move {
+                        let (status, body) = self
+                            .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
+                            .await?;
+                        crate::count_bulk_deletes(status, what, &body, &expected)
+                    }
+                },
+            )
+            .await;
+            if let Err(e) = del_res {
+                result = Err(e);
+                break;
             }
         }
+        self.clear_scroll(scroll_id.as_deref()).await;
+        result
     }
 
-    /// Remove every child of one parent, at the parent's own position; the
-    /// same loop as `truncate_at_version`, scoped by the join field's
-    /// parent-id subfield and routed to the parent's shard.
+    /// Remove every child of one parent, at the parent's own position, walking
+    /// all matching hits via a `_doc`-sorted scroll.
     async fn delete_children(
         &self,
         index: &str,
@@ -241,6 +348,7 @@ impl ElasticsearchSink {
         version: Option<u64>,
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
+        crate::check_write_guard(&self.write_guard)?;
         // a search only sees refreshed segments, so a child written moments
         // ago — in this very batch, even — would outlive the parent that
         // owns it
@@ -250,30 +358,95 @@ impl ElasticsearchSink {
             "must_not": [{"term": {field: parent_name}}]
         }});
         let routing = query_string(&[("routing", parent_id)]);
+        let what = format!("find children of {index}/{parent_id}");
+        let delete_what = format!("delete children of {index}/{parent_id}");
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut scroll_id: Option<String> = None;
+        let mut prev_page: Option<Vec<(String, String)>> = None;
+        let mut result = Ok(());
         loop {
-            let (status, body) = self
-                .send(
-                    reqwest::Method::POST,
-                    &format!("/{index}/_search?{routing}"),
-                    Some(json!({"size": PAGE, "_source": false, "query": query}).to_string()),
-                )
-                .await?;
-            if status != 200 {
-                return Err(CoreError::Sink(format!(
-                    "find children of {index}/{parent_id}: {status} {body}"
+            if let Err(e) = crate::check_write_guard(&self.write_guard) {
+                result = Err(e);
+                break;
+            }
+            let search_res = match &scroll_id {
+                None => {
+                    self.send(
+                        reqwest::Method::POST,
+                        &format!("/{index}/_search?scroll=1m&{routing}"),
+                        Some(
+                            json!({
+                                "size": PAGE,
+                                "sort": ["_doc"],
+                                "_source": false,
+                                "query": query
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                }
+                Some(sid) => {
+                    self.send(
+                        reqwest::Method::POST,
+                        "/_search/scroll",
+                        Some(json!({"scroll": "1m", "scroll_id": sid}).to_string()),
+                    )
+                    .await
+                }
+            };
+            let (status, body) = match search_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let raw_hits = match crate::check_search_body(status, &what, &body) {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if let Some(sid) = body.get("_scroll_id").and_then(Value::as_str) {
+                scroll_id = Some(sid.to_string());
+            }
+            if raw_hits.is_empty() {
+                break;
+            }
+            if scroll_id.is_none() {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: search response missing _scroll_id: {body}"
                 )));
+                break;
             }
-            let ids: Vec<String> = body["hits"]["hits"]
-                .as_array()
-                .map(|hits| {
-                    hits.iter()
-                        .filter_map(|hit| hit["_id"].as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if ids.is_empty() {
-                return Ok(());
+            let mut ids = Vec::with_capacity(raw_hits.len());
+            let mut hit_err = None;
+            for hit in raw_hits {
+                let Some(id) = hit["_id"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _id: {hit}"
+                    )));
+                    break;
+                };
+                ids.push(id.to_string());
             }
+            if let Some(e) = hit_err {
+                result = Err(e);
+                break;
+            }
+            let page_keys: Vec<(String, String)> = ids
+                .iter()
+                .map(|id| (index.to_string(), id.clone()))
+                .collect();
+            if prev_page.as_ref() == Some(&page_keys) {
+                result = Err(CoreError::Sink(format!(
+                    "{what}: scroll repeated the same page without progress"
+                )));
+                break;
+            }
+            prev_page = Some(page_keys);
             let mut ndjson = String::new();
             for id in &ids {
                 // never `require_alias`: the index here is the concrete one a
@@ -289,47 +462,57 @@ impl ElasticsearchSink {
                     false,
                 ));
             }
-            let (status, body) = self
-                .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
-                .await?;
-            if status != 200 {
-                return Err(CoreError::Sink(format!(
-                    "delete children of {index}/{parent_id}: {status}"
-                )));
-            }
-            let deleted = body["items"]
-                .as_array()
-                .map(|items| {
-                    items
+            let del_res = crate::retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ndjson = ndjson.clone();
+                    let expected: Vec<crate::ExpectedDelete<'_>> = ids
                         .iter()
-                        .filter(|item| {
-                            item["delete"]["status"]
-                                .as_u64()
-                                .is_some_and(|s| (200..300).contains(&s))
+                        .map(|id| crate::ExpectedDelete {
+                            id: id.as_str(),
+                            versioned: version.is_some(),
                         })
-                        .count()
-                })
-                .unwrap_or(0);
-            if deleted == 0 {
-                return Ok(());
+                        .collect();
+                    let delete_what = &delete_what;
+                    async move {
+                        let (status, body) = self
+                            .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
+                            .await?;
+                        crate::count_bulk_deletes(status, delete_what, &body, &expected)
+                    }
+                },
+            )
+            .await;
+            if let Err(e) = del_res {
+                result = Err(e);
+                break;
             }
         }
+        self.clear_scroll(scroll_id.as_deref()).await;
+        result
     }
 
     async fn put_settings(&self, index: &str, body: serde_json::Value) -> Result<(), CoreError> {
-        let (status, body) = self
-            .send(
-                reqwest::Method::PUT,
-                &format!("/{index}/_settings"),
-                Some(body.to_string()),
-            )
-            .await?;
-        if status != 200 {
-            return Err(CoreError::Sink(format!(
-                "settings for {index}: {status} {body}"
-            )));
-        }
-        Ok(())
+        crate::run_guarded(&self.write_guard, async {
+            let (status, body) = self
+                .send(
+                    reqwest::Method::PUT,
+                    &format!("/{index}/_settings"),
+                    Some(body.to_string()),
+                )
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(crate::status_error(
+                    status,
+                    &format!("settings for {index}"),
+                    &body,
+                ));
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub fn new(cfg: ElasticsearchSinkConfig) -> Result<Self, CoreError> {
@@ -352,6 +535,13 @@ impl ElasticsearchSink {
             }
             _ => {}
         }
+        if !cfg.tls_verify {
+            tracing::warn!(
+                target: "pg2osync::sink",
+                "tls_verify is false: TLS certificate verification is disabled; \
+                 use only for local development, never in production"
+            );
+        }
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .danger_accept_invalid_certs(!cfg.tls_verify)
@@ -365,6 +555,8 @@ impl ElasticsearchSink {
             templates: Mutex::new(Vec::new()),
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
+            auth_observer: Mutex::new(None),
+            write_guard: Mutex::new(None),
         })
     }
 
@@ -393,16 +585,21 @@ impl ElasticsearchSink {
         // without a body the index takes whatever Elasticsearch infers, or
         // whatever index template the operator already manages
         let create = crate::create_body_for(mapping, alias).map(|body| body.to_string());
-        let (status, body) = self
-            .send(reqwest::Method::PUT, &format!("/{name}"), create)
-            .await?;
-        let already = body["error"]["type"] == json!("resource_already_exists_exception");
-        if !(status == 200 || already) {
-            return Err(CoreError::Sink(format!(
-                "create index {name}: {status} {body}"
-            )));
-        }
-        Ok(!already)
+        crate::run_guarded(&self.write_guard, async {
+            let (status, body) = self
+                .send(reqwest::Method::PUT, &format!("/{name}"), create)
+                .await?;
+            let already = crate::already_exists(&body);
+            if !((200..300).contains(&status) || already) {
+                return Err(crate::status_error(
+                    status,
+                    &format!("create index {name}"),
+                    &body,
+                ));
+            }
+            Ok(!already)
+        })
+        .await
     }
 
     /// Create any index this batch writes to that does not exist yet and that a
@@ -447,22 +644,57 @@ impl ElasticsearchSink {
         path: &str,
         body: Option<String>,
     ) -> Result<(u16, Value), CoreError> {
-        let url = format!("{}{}", self.base_url, path);
-        let mut req = self.http.request(method, &url);
-        if let Some(b) = body {
-            req = req.header("Content-Type", "application/json").body(b);
+        let is_lease = path.contains("/_doc/lease-");
+        let is_read_post = method == reqwest::Method::POST
+            && (path.contains("/_search")
+                || path.contains("/_mget")
+                || path.contains("/_refresh")
+                || path.contains("/_count"));
+        let is_clear_scroll =
+            method == reqwest::Method::DELETE && path.starts_with("/_search/scroll");
+        let guarded = matches!(
+            method,
+            reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::DELETE
+        ) && !is_lease
+            && !is_read_post
+            && !is_clear_scroll;
+        let fut = async {
+            let url = format!("{}{}", self.base_url, path);
+            let is_head = method == reqwest::Method::HEAD;
+            let mut req = self.http.request(method, &url);
+            if let Some(b) = body {
+                req = req.header("Content-Type", "application/json").body(b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| CoreError::Sink(format!("request failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| CoreError::Sink(e.to_string()))?;
+            let body = if is_head && text.trim().is_empty() {
+                Value::Null
+            } else if (200..300).contains(&status) {
+                serde_json::from_str(&text)
+                    .map_err(|e| CoreError::Sink(format!("invalid JSON from {path}: {e}")))?
+            } else {
+                serde_json::from_str(&text).unwrap_or_else(|_| {
+                    if text.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(text)
+                    }
+                })
+            };
+            Ok((status, body))
+        };
+        if guarded {
+            crate::run_guarded(&self.write_guard, fut).await
+        } else {
+            fut.await
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::Sink(format!("request failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok((status, body))
     }
 
     /// Make every write to `target` — an index, a glob, or a comma-separated
@@ -475,98 +707,78 @@ impl ElasticsearchSink {
         let (status, body) = self
             .send(reqwest::Method::POST, &format!("/{target}/_refresh"), None)
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(CoreError::Sink(format!(
-                "refresh {target}: {status} {body}"
-            )));
-        }
-        Ok(())
+        crate::check_refresh_body(status, &format!("refresh {target}"), &body)
     }
 
     /// One bulk request. Returns how far it got and, for each refused document,
     /// its position in `batch` and why — the position because there is exactly
     /// one action per operation, in order, so it identifies the operation even
     /// when a batch holds two writes for the same document.
-    async fn bulk_once(
-        &self,
-        batch: &[LsnOp],
-    ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
+    async fn bulk_once(&self, batch: &[LsnOp]) -> Result<crate::BulkAttempt, CoreError> {
         let ndjson = ndjson_body(batch, self.require_alias)?;
 
-        let resp = self
-            .http
-            .post(format!("{}/_bulk", self.base_url))
-            .header("Content-Type", "application/x-ndjson")
-            .body(ndjson)
-            .send()
-            .await
-            .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
-        let status = resp.status().as_u16();
-        if status == 429 || status >= 500 {
-            return Err(CoreError::SinkTransient(format!("http status {status}")));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
-        if body["errors"] != json!(true) {
-            return Ok((batch.last().expect("nonempty").position.clone(), vec![]));
-        }
-        let mut retryable = false;
-        let mut permanent = vec![];
-        for (nth, item) in body["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            // first key is the action name ("index"/"create"/"delete")
-            let entry = item
-                .as_object()
-                .and_then(|o| o.values().next())
-                .cloned()
-                .unwrap_or(Value::Null);
-            let s = entry["status"].as_u64().unwrap_or(0);
-            let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
-            if s == 429 || s >= 500 {
-                retryable = true;
-            } else if let Some(reason) = crate::require_alias_refusal(&entry) {
-                permanent.push((nth, reason));
-            } else if error_type == "version_conflict_engine_exception" {
-                // a later position already holds this document, so declining
-                // the write is the ordering rule working rather than a failure
-                tracing::trace!(target: "pg2osync::sink",
-                    "version conflict on {} left the newer document in place",
-                    entry["_id"].as_str().unwrap_or("?"));
-            } else if crate::is_absent(&item) {
-                // a delete with nothing to delete: the end state we wanted, and
-                // at-least-once delivery replays deletes after every restart;
-                // an index a row's template chose may not exist at all, which
-                // is the same end state
-                tracing::trace!(target: "pg2osync::sink",
-                    "{} was already absent", entry["_id"].as_str().unwrap_or("?"));
-            } else if !(200..300).contains(&s) {
-                let reason = match entry["error"]["reason"].as_str() {
-                    Some(reason) => format!("{error_type}: {reason}"),
-                    None => format!("http {s}"),
-                };
-                permanent.push((nth, reason));
-            }
-        }
-        if retryable {
-            return Err(CoreError::SinkTransient(
-                "item-level 429/5xx in bulk response".into(),
-            ));
-        }
-        Ok((batch.last().expect("nonempty").position.clone(), permanent))
+        let (status, body) = crate::run_guarded(&self.write_guard, async {
+            let resp = self
+                .http
+                .post(format!("{}/_bulk", self.base_url))
+                .header("Content-Type", "application/x-ndjson")
+                .body(ndjson)
+                .send()
+                .await
+                .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| CoreError::SinkTransient(format!("bulk response read failed: {e}")))?;
+            let body = if (200..300).contains(&status) {
+                serde_json::from_str(&text)
+                    .map_err(|e| CoreError::Sink(format!("bulk response invalid JSON: {e}")))?
+            } else {
+                serde_json::from_str(&text).unwrap_or_else(|_| {
+                    if text.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(text)
+                    }
+                })
+            };
+            Ok((status, body))
+        })
+        .await?;
+        crate::parse_bulk_response(status, &body, batch)
     }
 
     async fn bulk_with_retry(
         &self,
         batch: &[LsnOp],
     ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
-        crate::retry_transient(&self.retry, || self.bulk_once(batch)).await
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut permanent = Vec::new();
+        let mut pending: Vec<(usize, &[LsnOp])> = vec![(0, batch)];
+        while let Some((offset, slice)) = pending.pop() {
+            match crate::retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || self.bulk_once(slice),
+            )
+            .await?
+            {
+                crate::BulkAttempt::Ok { permanent: part } => {
+                    permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
+                }
+                crate::BulkAttempt::Split { .. } if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push((offset + mid, &slice[mid..]));
+                    pending.push((offset, &slice[..mid]));
+                }
+                crate::BulkAttempt::Split { reason } => {
+                    permanent.push((offset, reason));
+                }
+            }
+        }
+        Ok((batch.last().expect("nonempty").position.clone(), permanent))
     }
 }
 
@@ -646,7 +858,7 @@ impl ElasticsearchSink {
         if crate::lock(&self.known_indexes).contains(META_INDEX) {
             return Ok(());
         }
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::PUT,
                 &format!("/{META_INDEX}"),
@@ -658,9 +870,8 @@ impl ElasticsearchSink {
                 ),
             )
             .await?;
-        // 400 with resource_already_exists is fine
-        if !(status == 200 || status == 400) {
-            return Err(CoreError::Sink(format!("ensure meta index: {status}")));
+        if !((200..300).contains(&status) || crate::already_exists(&body)) {
+            return Err(crate::status_error(status, "ensure meta index", &body));
         }
         crate::lock(&self.known_indexes).insert(META_INDEX.to_string());
         Ok(())
@@ -679,6 +890,14 @@ impl Sink for ElasticsearchSink {
             .set(max_attempts, base_backoff_ms, max_elapsed_ms);
     }
 
+    fn set_auth_error_observer(&self, observer: crate::AuthObserver) {
+        *crate::lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
+        *crate::lock(&self.write_guard) = Some(guard);
+    }
+
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
         self.ensure_meta_index().await?;
         for spec in tables {
@@ -693,14 +912,27 @@ impl Sink for ElasticsearchSink {
                 .await?;
             crate::lock(&self.known_indexes).insert(spec.name.clone());
             if !created && let Some(mapping) = &spec.mapping {
-                let (_, live) = self
+                let (status, live) = self
                     .send(
                         reqwest::Method::GET,
                         &format!("/{}/_mapping", spec.name),
                         None,
                     )
                     .await?;
-                crate::report_mapping(&spec.name, mapping, &live[&spec.name])?;
+                if !(200..300).contains(&status) {
+                    return Err(crate::status_error(
+                        status,
+                        &format!("get mapping for {}", spec.name),
+                        &live,
+                    ));
+                }
+                let entry = live.get(&spec.name).ok_or_else(|| {
+                    CoreError::Sink(format!(
+                        "get mapping for {}: missing index entry in {live}",
+                        spec.name
+                    ))
+                })?;
+                crate::report_mapping(&spec.name, mapping, entry)?;
             }
         }
         Ok(())
@@ -721,16 +953,7 @@ impl Sink for ElasticsearchSink {
                 Some(crate::mget_body(ids).to_string()),
             )
             .await?;
-        if status != 200 {
-            return Err(CoreError::Sink(format!("mget failed: {status}")));
-        }
-        Ok(body["docs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.get("_source").cloned())
-            .collect())
+        crate::check_mget_docs(status, "mget", &body, ids.len())
     }
 
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
@@ -800,17 +1023,14 @@ impl Sink for ElasticsearchSink {
         if let Some(version) = crate::external_version(version) {
             return self.truncate_at_version(index, version, &query).await;
         }
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::POST,
                 &format!("/{index}/_delete_by_query?refresh=true&conflicts=proceed"),
                 Some(json!({"query": query}).to_string()),
             )
             .await?;
-        if status != 200 {
-            return Err(CoreError::Sink(format!("truncate {index}: {status}")));
-        }
-        Ok(())
+        crate::check_delete_by_query(status, &format!("truncate {index}"), &body)
     }
 
     async fn refresh(&self, indices: &[String]) -> Result<(), CoreError> {
@@ -824,13 +1044,21 @@ impl Sink for ElasticsearchSink {
         if indices.is_empty() {
             return Ok(BulkLoadSettings::default());
         }
-        let (_, body) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::GET,
                 &format!("/{}/_settings", indices.join(",")),
                 None,
             )
             .await?;
+        if !(200..300).contains(&status) {
+            return Err(crate::status_error(status, "get settings", &body));
+        }
+        if !body.is_object() {
+            return Err(CoreError::Sink(format!(
+                "get settings returned non-object body: {body}"
+            )));
+        }
         let mut saved = Vec::new();
         for index in indices {
             let settings = &body[index]["settings"]["index"];
@@ -900,26 +1128,142 @@ impl Sink for ElasticsearchSink {
                 Some(query.to_string()),
             )
             .await?;
-        if status != 200 {
-            return Err(CoreError::Sink(format!("scan {index}: {status} {body}")));
+        let hits = crate::check_search_body(status, &format!("scan {index}"), &body)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("scan {index}: hit missing _id: {hit}")))?;
+            let key = hit["sort"]
+                .as_array()
+                .and_then(|s| s.first())
+                .ok_or_else(|| {
+                    CoreError::Sink(format!("scan {index}: hit missing sort key: {hit}"))
+                })?;
+            let routing = hit["_routing"].as_str().map(str::to_string);
+            out.push((id.to_string(), key.clone(), routing));
         }
-        Ok(body["hits"]["hits"]
-            .as_array()
-            .map(|hits| {
-                hits.iter()
-                    .filter_map(|hit| {
-                        let id = hit["_id"].as_str()?.to_string();
-                        // the sort value rather than _source: it is what
-                        // search_after needs back, in the form the index holds
-                        let key = hit["sort"].as_array()?.first()?.clone();
-                        // present only on a routed document, which is where a
-                        // delete of it has to be routed too
-                        let routing = hit["_routing"].as_str().map(str::to_string);
-                        Some((id, key, routing))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(out)
+    }
+
+    async fn scan_keys_guarded(
+        &self,
+        index: &str,
+        key_field: &str,
+        only: Option<(&str, &str)>,
+        after: Option<&Value>,
+        size: usize,
+    ) -> Result<Vec<ScannedKey>, CoreError> {
+        let mut query = json!({
+            "size": size,
+            "sort": [{ key_field: "asc" }],
+            "_source": [key_field],
+            "seq_no_primary_term": true,
+        });
+        if let Some((field, value)) = only {
+            query["query"] = json!({"term": {field: value}});
+        }
+        if let Some(after) = after {
+            query["search_after"] = json!([after]);
+        }
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/{index}/_search"),
+                Some(query.to_string()),
+            )
+            .await?;
+        let hits = crate::check_search_body(status, &format!("scan {index}"), &body)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("scan {index}: hit missing _id: {hit}")))?;
+            let key = hit["sort"]
+                .as_array()
+                .and_then(|s| s.first())
+                .ok_or_else(|| {
+                    CoreError::Sink(format!("scan {index}: hit missing sort key: {hit}"))
+                })?;
+            let seq_no = hit["_seq_no"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("scan {index}: hit missing _seq_no: {hit}"))
+            })?;
+            let primary_term = hit["_primary_term"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("scan {index}: hit missing _primary_term: {hit}"))
+            })?;
+            let routing = hit["_routing"].as_str().map(str::to_string);
+            out.push(ScannedKey {
+                id: id.to_string(),
+                key: key.clone(),
+                routing,
+                concurrency: Some((seq_no, primary_term)),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn delete_if_unchanged(
+        &self,
+        deletes: Vec<ConditionalDelete>,
+    ) -> Result<ConditionalDeleteOutcome, CoreError> {
+        if deletes.is_empty() {
+            return Ok(ConditionalDeleteOutcome::default());
+        }
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut total = ConditionalDeleteOutcome::default();
+        let mut pending: Vec<&[ConditionalDelete]> = vec![deletes.as_slice()];
+        while let Some(slice) = pending.pop() {
+            let mut ndjson = String::new();
+            for d in slice {
+                ndjson.push_str(&format!(
+                    "{{\"delete\":{{\"_index\":{},\"_id\":{}{},\"if_seq_no\":{},\"if_primary_term\":{}}}}}\n",
+                    serde_json::to_string(&d.index).unwrap_or_default(),
+                    serde_json::to_string(&d.id).unwrap_or_default(),
+                    routing_field(d.routing.as_deref()),
+                    d.if_seq_no,
+                    d.if_primary_term,
+                ));
+            }
+            let result = crate::retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let ndjson = ndjson.clone();
+                    async move {
+                        let (status, body) = crate::run_guarded(
+                            &self.write_guard,
+                            self.send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson)),
+                        )
+                        .await?;
+                        crate::parse_conditional_bulk_deletes(status, &body, slice)
+                    }
+                },
+            )
+            .await?;
+            match result {
+                crate::ConditionalBulkAttempt::Done(part) => {
+                    total.deleted += part.deleted;
+                    total.conflicts += part.conflicts;
+                    total.rejected.extend(part.rejected);
+                }
+                crate::ConditionalBulkAttempt::Split if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push(&slice[mid..]);
+                    pending.push(&slice[..mid]);
+                }
+                crate::ConditionalBulkAttempt::Split => {
+                    let d = &slice[0];
+                    total.rejected.push((
+                        d.index.clone(),
+                        d.id.clone(),
+                        "http 413: payload too large (single delete exceeds target limit)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(total)
     }
 
     async fn list_indices(&self, pattern: &str) -> Result<Vec<String>, CoreError> {
@@ -935,9 +1279,16 @@ impl Sink for ElasticsearchSink {
                 None,
             )
             .await?;
-        if status != 200 {
+        if !(200..300).contains(&status) {
+            return Err(crate::status_error(
+                status,
+                &format!("list indices {pattern}"),
+                &body,
+            ));
+        }
+        if !body.is_object() {
             return Err(CoreError::Sink(format!(
-                "list indices {pattern}: {status} {body}"
+                "list indices {pattern}: non-object response: {body}"
             )));
         }
         Ok(crate::claimed_indices(pattern, &body))
@@ -948,13 +1299,40 @@ impl Sink for ElasticsearchSink {
             .send(reqwest::Method::GET, &alias_path(pattern), None)
             .await?;
         match status {
-            200 => Ok(crate::held_aliases(pattern, &body)),
+            200..=299 if body.is_object() => Ok(crate::held_aliases(pattern, &body)),
+            200..=299 => Err(CoreError::Sink(format!(
+                "list aliases {pattern}: non-object response: {body}"
+            ))),
             // nothing matching, with an error body whose keys are not index
             // names
             404 => Ok(Vec::new()),
-            other => Err(CoreError::Sink(format!(
-                "list aliases {pattern}: {other} {body}"
-            ))),
+            other => Err(crate::status_error(
+                other,
+                &format!("list aliases {pattern}"),
+                &body,
+            )),
+        }
+    }
+
+    async fn index_gc_deletes(
+        &self,
+        index: &str,
+    ) -> Result<Option<std::time::Duration>, CoreError> {
+        let (status, body) = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/{index}/_settings?include_defaults=true"),
+                None,
+            )
+            .await?;
+        match status {
+            404 => Ok(None),
+            200..=299 => Ok(crate::parse_gc_deletes(&body)),
+            other => Err(crate::status_error(
+                other,
+                &format!("get gc_deletes for {index}"),
+                &body,
+            )),
         }
     }
 
@@ -964,11 +1342,20 @@ impl Sink for ElasticsearchSink {
             .await?;
         match status {
             404 => Ok(None),
-            200 => body["count"]
-                .as_u64()
-                .map(Some)
-                .ok_or_else(|| CoreError::Sink(format!("count {index}: {body}"))),
-            other => Err(CoreError::Sink(format!("count {index}: {other} {body}"))),
+            200..=299 => {
+                if let Some(failed) = body["_shards"]["failed"].as_u64()
+                    && failed > 0
+                {
+                    return Err(CoreError::SinkTransient(format!(
+                        "count {index}: {failed} shard(s) failed"
+                    )));
+                }
+                body["count"]
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| CoreError::Sink(format!("count {index}: {body}")))
+            }
+            other => Err(crate::status_error(other, &format!("count {index}"), &body)),
         }
     }
 
@@ -977,11 +1364,13 @@ impl Sink for ElasticsearchSink {
             .send(reqwest::Method::HEAD, &format!("/{name}"), None)
             .await?;
         match status {
-            200 => Ok(true),
+            200..=299 => Ok(true),
             404 => Ok(false),
-            other => Err(CoreError::Sink(format!(
-                "does index {name} exist: {other} {body}"
-            ))),
+            other => Err(crate::status_error(
+                other,
+                &format!("check index {name}"),
+                &body,
+            )),
         }
     }
 
@@ -989,13 +1378,14 @@ impl Sink for ElasticsearchSink {
         let (status, body) = self
             .send(reqwest::Method::DELETE, &format!("/{name}"), None)
             .await?;
-        // gone already is the state the caller asked for
-        if status == 200 || status == 404 {
-            return Ok(());
+        if !(200..300).contains(&status) && status != 404 {
+            return Err(crate::status_error(
+                status,
+                &format!("delete index {name}"),
+                &body,
+            ));
         }
-        Err(CoreError::Sink(format!(
-            "delete index {name}: {status} {body}"
-        )))
+        Ok(())
     }
 
     async fn switch_alias(&self, alias: &str, index: &str) -> Result<(), CoreError> {
@@ -1015,12 +1405,19 @@ impl Sink for ElasticsearchSink {
                 .send(reqwest::Method::GET, &alias_path(alias), None)
                 .await?;
             let held = match status {
-                200 => crate::alias_holders(&current),
+                200..=299 if current.is_object() => crate::alias_holders(&current),
+                200..=299 => {
+                    return Err(CoreError::Sink(format!(
+                        "read alias {alias}: non-object response: {current}"
+                    )));
+                }
                 404 => Vec::new(),
                 other => {
-                    return Err(CoreError::Sink(format!(
-                        "read alias {alias}: {other} {current}"
-                    )));
+                    return Err(crate::status_error(
+                        other,
+                        &format!("read alias {alias}"),
+                        &current,
+                    ));
                 }
             };
             holders.insert(alias.clone(), held);
@@ -1037,8 +1434,15 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         if !(200..300).contains(&status) {
+            return Err(crate::status_error(
+                status,
+                &format!("switch {} alias(es)", holders.len()),
+                &body,
+            ));
+        }
+        if body.get("acknowledged").and_then(Value::as_bool) != Some(true) {
             return Err(CoreError::Sink(format!(
-                "switch {} alias(es): {status} {body}",
+                "switch {} alias(es) was not acknowledged: {body}",
                 holders.len()
             )));
         }
@@ -1054,9 +1458,10 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         match status {
-            200 => Ok(Some(body["_source"].clone())),
             404 => Ok(None),
-            other => Err(CoreError::Sink(format!("read state {key}: {other}"))),
+            other => Ok(Some(
+                crate::require_source_doc(other, &format!("read state {key}"), &body)?.clone(),
+            )),
         }
     }
 
@@ -1081,8 +1486,8 @@ impl Sink for ElasticsearchSink {
         self.create_index_if_absent(crate::REJECTS_INDEX, Some(&body), None)
             .await?;
         for r in rejected {
-            let id = crate::reject_doc_id(&r.index, &r.doc_id);
-            let (status, _) = self
+            let id = crate::reject_key_for(r);
+            let (status, body) = self
                 .send(
                     reqwest::Method::PUT,
                     &format!("/{}/_doc/{id}", crate::REJECTS_INDEX),
@@ -1090,11 +1495,17 @@ impl Sink for ElasticsearchSink {
                 )
                 .await?;
             if status != 200 && status != 201 {
-                return Err(CoreError::Sink(format!(
-                    "quarantine {}/{}: {status}",
-                    r.index, r.doc_id
-                )));
+                return Err(crate::status_error(
+                    status,
+                    &format!("quarantine {}/{}", r.index, r.doc_id),
+                    &body,
+                ));
             }
+            crate::check_index_write_body(
+                &body,
+                &id,
+                &format!("quarantine {}/{}", r.index, r.doc_id),
+            )?;
         }
         Ok(())
     }
@@ -1116,12 +1527,7 @@ impl Sink for ElasticsearchSink {
         if status == 404 {
             return Ok((Vec::new(), 0));
         }
-        if !(200..300).contains(&status) {
-            return Err(CoreError::Sink(format!(
-                "refresh {}: {status} {body}",
-                crate::REJECTS_INDEX
-            )));
-        }
+        crate::check_refresh_body(status, &format!("refresh {}", crate::REJECTS_INDEX), &body)?;
         let (status, body) = self
             .send(
                 reqwest::Method::POST,
@@ -1137,14 +1543,11 @@ impl Sink for ElasticsearchSink {
                 ),
             )
             .await?;
-        if status != 200 {
-            return Err(CoreError::Sink(format!("list rejects: {status}")));
-        }
-        let total = body["hits"]["total"]["value"].as_u64().unwrap_or(0);
-        let stored = body["hits"]["hits"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        let hits = crate::check_search_body(status, "list rejects", &body)?;
+        let total = body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| CoreError::Sink(format!("list rejects: missing total.value: {body}")))?;
+        let stored = hits
             .iter()
             .filter_map(|hit| {
                 crate::reject_from_doc(hit["_id"].as_str().unwrap_or_default(), &hit["_source"])
@@ -1154,7 +1557,7 @@ impl Sink for ElasticsearchSink {
     }
 
     async fn clear_reject(&self, id: &str) -> Result<(), CoreError> {
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::DELETE,
                 &format!("/{}/_doc/{id}", crate::REJECTS_INDEX),
@@ -1162,13 +1565,17 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         if status != 200 && status != 404 {
-            return Err(CoreError::Sink(format!("clear reject {id}: {status}")));
+            return Err(crate::status_error(
+                status,
+                &format!("clear reject {id}"),
+                &body,
+            ));
         }
         Ok(())
     }
 
     async fn write_state(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::PUT,
                 &format!("/{META_INDEX}/_doc/{key}"),
@@ -1176,13 +1583,17 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         if status != 200 && status != 201 {
-            return Err(CoreError::Sink(format!("write state {key}: {status}")));
+            return Err(crate::status_error(
+                status,
+                &format!("write state {key}"),
+                &body,
+            ));
         }
-        Ok(())
+        crate::check_index_write_body(&body, key, &format!("write state {key}"))
     }
 
     async fn clear_state(&self, key: &str) -> Result<(), CoreError> {
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::DELETE,
                 &format!("/{META_INDEX}/_doc/{key}"),
@@ -1190,14 +1601,18 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         if status != 200 && status != 404 {
-            return Err(CoreError::Sink(format!("clear state {key}: {status}")));
+            return Err(crate::status_error(
+                status,
+                &format!("clear state {key}"),
+                &body,
+            ));
         }
         Ok(())
     }
 
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError> {
         let doc_id = crate::checkpoint_doc_id(&checkpoint.stream);
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::PUT,
                 &format!("/{META_INDEX}/_doc/{doc_id}"),
@@ -1205,9 +1620,9 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         if status != 200 && status != 201 {
-            return Err(CoreError::Sink(format!("write checkpoint: {status}")));
+            return Err(crate::status_error(status, "write checkpoint", &body));
         }
-        Ok(())
+        crate::check_index_write_body(&body, &doc_id, "write checkpoint")
     }
 
     async fn read_checkpoint(
@@ -1225,26 +1640,144 @@ impl Sink for ElasticsearchSink {
         if status == 404 {
             return Ok(None);
         }
-        if status != 200 {
-            return Err(CoreError::Sink(format!("read checkpoint: {status}")));
-        }
-        Ok(crate::checkpoint_from_doc(&body["_source"]))
+        let src = crate::require_source_doc(status, "read checkpoint", &body)?;
+        Ok(crate::checkpoint_from_doc(src))
     }
 
     async fn write_lease(&self, lease: &Lease) -> Result<(), CoreError> {
         self.ensure_meta_index().await?;
         let doc_id = crate::lease_doc_id(&lease.stream);
-        let (status, _) = self
+        let (status, body) = self
             .send(
                 reqwest::Method::PUT,
                 &format!("/{META_INDEX}/_doc/{doc_id}"),
                 Some(crate::lease_doc(lease).to_string()),
             )
             .await?;
-        if status != 200 && status != 201 {
-            return Err(CoreError::Sink(format!("write lease: {status}")));
+        if !(200..300).contains(&status) {
+            return Err(crate::status_error(status, "write lease", &body));
         }
         Ok(())
+    }
+
+    async fn read_lease_guarded(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+    ) -> Result<(Option<Lease>, Option<LeaseToken>), CoreError> {
+        let doc_id = crate::lease_doc_id(stream);
+        let (status, body) = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/{META_INDEX}/_doc/{doc_id}"),
+                None,
+            )
+            .await?;
+        if status == 404 {
+            return Ok((None, None));
+        }
+        let src = crate::require_source_doc(status, "read lease", &body)?;
+        let seq_no = body
+            .get("_seq_no")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("read lease: missing _seq_no: {body}")))?;
+        let primary_term = body
+            .get("_primary_term")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("read lease: missing _primary_term: {body}")))?;
+        Ok((
+            crate::lease_from_doc(src),
+            Some(LeaseToken::SeqNo {
+                seq_no,
+                primary_term,
+            }),
+        ))
+    }
+
+    async fn write_lease_if_unchanged(
+        &self,
+        lease: &Lease,
+        expected: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, CoreError> {
+        self.ensure_meta_index().await?;
+        let doc_id = crate::lease_doc_id(&lease.stream);
+        let query = match expected {
+            Some(LeaseToken::SeqNo {
+                seq_no,
+                primary_term,
+            }) => {
+                format!("if_seq_no={seq_no}&if_primary_term={primary_term}")
+            }
+            None => "op_type=create".to_string(),
+            Some(other) => {
+                return Err(CoreError::Sink(format!(
+                    "write lease: incompatible token {other:?}"
+                )));
+            }
+        };
+        let (status, body) = self
+            .send(
+                reqwest::Method::PUT,
+                &format!("/{META_INDEX}/_doc/{doc_id}?{query}"),
+                Some(crate::lease_doc(lease).to_string()),
+            )
+            .await?;
+        if status == 409 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(crate::status_error(status, "write lease", &body));
+        }
+        let seq_no = body
+            .get("_seq_no")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Sink(format!("write lease: missing _seq_no: {body}")))?;
+        let primary_term = body
+            .get("_primary_term")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                CoreError::Sink(format!("write lease: missing _primary_term: {body}"))
+            })?;
+        Ok(Some(LeaseToken::SeqNo {
+            seq_no,
+            primary_term,
+        }))
+    }
+
+    async fn clear_lease_if_owner(
+        &self,
+        stream: &pg2osync_core::checkpoint::StreamId,
+        run: &str,
+    ) -> Result<bool, CoreError> {
+        let (existing, token) = self.read_lease_guarded(stream).await?;
+        let Some(existing) = existing else {
+            return Ok(true);
+        };
+        if existing.run != run {
+            return Ok(false);
+        }
+        let Some(LeaseToken::SeqNo {
+            seq_no,
+            primary_term,
+        }) = token
+        else {
+            return Ok(false);
+        };
+        let doc_id = crate::lease_doc_id(stream);
+        let (status, body) = self
+            .send(
+                reqwest::Method::DELETE,
+                &format!(
+                    "/{META_INDEX}/_doc/{doc_id}?if_seq_no={seq_no}&if_primary_term={primary_term}"
+                ),
+                None,
+            )
+            .await?;
+        match status {
+            409 => Ok(false),
+            404 => Ok(true),
+            s if (200..300).contains(&s) => Ok(true),
+            other => Err(crate::status_error(other, "clear lease", &body)),
+        }
     }
 
     async fn read_lease(
@@ -1260,9 +1793,12 @@ impl Sink for ElasticsearchSink {
             )
             .await?;
         match status {
-            200 => Ok(crate::lease_from_doc(&body["_source"])),
             404 => Ok(None),
-            other => Err(CoreError::Sink(format!("read lease: {other}"))),
+            other => Ok(crate::lease_from_doc(crate::require_source_doc(
+                other,
+                "read lease",
+                &body,
+            )?)),
         }
     }
 
@@ -1303,11 +1839,13 @@ impl Sink for ElasticsearchSink {
                 .await?;
             match status {
                 404 => continue,
-                200 => return Ok(crate::legacy_position_text(&body["_source"], stream)),
                 other => {
-                    return Err(CoreError::Sink(format!(
-                        "read 1.x checkpoint {doc_id}: {other}"
-                    )));
+                    let src = crate::require_source_doc(
+                        other,
+                        &format!("read 1.x checkpoint {doc_id}"),
+                        &body,
+                    )?;
+                    return Ok(crate::legacy_position_text(src, stream));
                 }
             }
         }
@@ -1660,7 +2198,9 @@ mod tests {
 
     fn assert_stopped_at_refresh(result: Result<(), CoreError>, seen: &[String]) {
         match result {
-            Err(CoreError::Sink(msg)) => assert!(msg.contains("refresh"), "{msg}"),
+            Err(CoreError::Sink(msg) | CoreError::SinkTransient(msg)) => {
+                assert!(msg.contains("refresh"), "{msg}")
+            }
             other => panic!("a refused refresh was not an error: {other:?}"),
         }
         assert_eq!(
@@ -1721,6 +2261,7 @@ mod tests {
             doc_id: "7".into(),
             reason: "mapper_parsing_exception".into(),
             position: crate::test_position(0x2A),
+            source_table: None,
             op: DocumentOp::Upsert {
                 index: "orders".into(),
                 id: "7".into(),
@@ -1743,7 +2284,10 @@ mod tests {
         .await;
         let result = target.sink().quarantine(&[a_rejection()]).await;
         assert!(
-            matches!(result, Err(CoreError::Sink(_))),
+            matches!(
+                result,
+                Err(CoreError::Sink(_) | CoreError::SinkTransient(_))
+            ),
             "an index that was never created took a document: {result:?}"
         );
         assert_eq!(
@@ -1765,7 +2309,10 @@ mod tests {
                 400,
                 r#"{"error":{"type":"resource_already_exists_exception"}}"#,
             ),
-            _ => (201, "{}"),
+            _ => (
+                201,
+                r#"{"_id":"orders-7-2cdc2e19fcdcd5dc697b737e072f836225ae52ca","result":"created","_shards":{"total":1,"successful":1,"failed":0}}"#,
+            ),
         })
         .await;
         target
@@ -1883,7 +2430,7 @@ mod tests {
             "HEAD /events-acme" => (404, ""),
             "POST /_bulk" => (
                 200,
-                r#"{"errors":false,"items":[{"index":{"status":201}}]}"#,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#,
             ),
             _ => (200, r#"{"acknowledged":true}"#),
         })
@@ -1927,7 +2474,7 @@ mod tests {
             "HEAD /events-acme" => (404, ""),
             "POST /_bulk" => (
                 200,
-                r#"{"errors":false,"items":[{"index":{"status":201}}]}"#,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#,
             ),
             _ => (200, r#"{"acknowledged":true}"#),
         })
@@ -1978,7 +2525,7 @@ mod tests {
                 ),
                 "POST /_bulk" => (
                     200,
-                    r#"{"errors":false,"items":[{"index":{"status":200}}]}"#,
+                    r#"{"errors":false,"items":[{"index":{"_id":"1","status":200}}]}"#,
                 ),
                 _ => (200, r#"{"acknowledged":true}"#),
             },
@@ -1986,7 +2533,7 @@ mod tests {
                 "GET /_alias/events-events-live" => (404, r#"{"status":404}"#),
                 "POST /_bulk" => (
                     200,
-                    r#"{"errors":false,"items":[{"index":{"status":200}}]}"#,
+                    r#"{"errors":false,"items":[{"index":{"_id":"1","status":200}}]}"#,
                 ),
                 _ => (200, r#"{"acknowledged":true}"#),
             },
@@ -2052,7 +2599,7 @@ mod tests {
             if sent.contains("search_after") {
                 (
                     200,
-                    r#"{"hits":{"hits":[
+                    r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
                         {"_id":"3","sort":[3],"_routing":"7"},
                         {"_id":"4","sort":[4]}
                     ]}}"#,
@@ -2060,7 +2607,7 @@ mod tests {
             } else {
                 (
                     200,
-                    r#"{"hits":{"hits":[
+                    r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
                         {"_id":"1","sort":[1],"_routing":"7"},
                         {"_id":"2","sort":[2]}
                     ]}}"#,
@@ -2113,7 +2660,7 @@ mod tests {
         let target = FakeTarget::start(|line, _sent| match line {
             "POST /_bulk" => (
                 200,
-                r#"{"errors":true,"items":[{"index":{"_index":"orders","status":404,
+                r#"{"errors":true,"items":[{"index":{"_index":"orders","_id":"1","status":404,
                    "error":{"type":"index_not_found_exception","index":"orders",
                    "reason":"no such index [orders] and [require_alias] request flag is [true] and [orders] is not an alias"}}}]}"#,
             ),
@@ -2266,6 +2813,505 @@ mod tests {
                 .read_legacy_position_text(&crate::tests::mysql_stream())
                 .await
                 .is_err()
+        );
+    }
+
+    async fn queued_target(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        use std::collections::VecDeque;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let queue = Arc::clone(&queue);
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let Some((line, sent)) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    crate::lock(&record).push((line, sent));
+                    let (status, body) = crate::lock(&queue)
+                        .pop_front()
+                        .unwrap_or((500, "{}".to_string()));
+                    let response = format!(
+                        "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn es_sink(url: String) -> ElasticsearchSink {
+        ElasticsearchSink::new(ElasticsearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            api_key: None,
+            tls_verify: true,
+            retry: crate::RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap()
+    }
+
+    fn two_upserts() -> Vec<LsnOp> {
+        vec![
+            LsnOp {
+                position: crate::test_position(1),
+                op: DocumentOp::Upsert {
+                    index: "users".into(),
+                    id: "1".into(),
+                    routing: None,
+                    doc: json!({"id": 1}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+            LsnOp {
+                position: crate::test_position(2),
+                op: DocumentOp::Upsert {
+                    index: "users".into(),
+                    id: "2".into(),
+                    routing: None,
+                    doc: json!({"id": 2}),
+                    version: Some(2),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn bulk_rejects_non_2xx_and_malformed_2xx_responses() {
+        let cases: Vec<(u16, &str)> = vec![
+            (401, "Unauthorized"),
+            (401, r#"{"error":{"type":"security_exception"}}"#),
+            (403, r#"{"error":{"type":"security_exception"}}"#),
+            (404, r#"{"error":{"type":"index_not_found_exception"}}"#),
+            (200, r#"{"items":[]}"#),
+            (
+                200,
+                r#"{"errors":"false","items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":201}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":500}}]}"#,
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"index":{"_id":"1","status":201}},{"index":{"_id":"2","status":403,"error":{"type":"security_exception"}}}]}"#,
+            ),
+        ];
+        for (status, body) in cases {
+            let (url, _) = queued_target(vec![(status, body.to_string())]).await;
+            let res = es_sink(url).write(two_upserts()).await;
+            assert!(
+                res.is_err(),
+                "status {status} body {body} was treated as written: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_413_splits_batch_in_order_and_refuses_oversized_single_doc() {
+        let (url, seen) = queued_target(vec![
+            (
+                413,
+                r#"{"error":{"type":"content_too_long_exception"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"2","status":201}}]}"#.into(),
+            ),
+        ])
+        .await;
+        let ack = es_sink(url)
+            .write(two_upserts())
+            .await
+            .expect("split halves succeed");
+        assert!(ack.rejected.is_empty());
+        let sent = crate::lock(&seen).clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[1].1.contains("\"id\":1"));
+        assert!(sent[2].1.contains("\"id\":2"));
+
+        let (url, _) = queued_target(vec![(413, String::new())]).await;
+        let ack = es_sink(url)
+            .write(vec![two_upserts().remove(0)])
+            .await
+            .expect("single 413 becomes a permanent rejection");
+        assert_eq!(ack.rejected.len(), 1);
+        assert_eq!(ack.rejected[0].doc_id, "1");
+    }
+
+    #[tokio::test]
+    async fn bulk_400_splits_batch_and_isolates_bad_document() {
+        let (url, seen) = queued_target(vec![
+            (
+                400,
+                r#"{"error":{"type":"invalid_index_name_exception","reason":"bad index"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}"#.into(),
+            ),
+            (
+                400,
+                r#"{"error":{"type":"invalid_index_name_exception","reason":"bad index"}}"#.into(),
+            ),
+        ])
+        .await;
+        let ack = es_sink(url)
+            .write(two_upserts())
+            .await
+            .expect("top-level 400 splits until the bad document stands alone");
+        assert_eq!(ack.rejected.len(), 1);
+        assert_eq!(ack.rejected[0].doc_id, "2");
+        assert!(
+            ack.rejected[0]
+                .reason
+                .contains("invalid_index_name_exception"),
+            "unexpected reason: {}",
+            ack.rejected[0].reason
+        );
+        let sent = crate::lock(&seen).clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[1].1.contains("\"id\":1"));
+        assert!(sent[2].1.contains("\"id\":2"));
+    }
+
+    #[tokio::test]
+    async fn es_non_bulk_endpoints_reject_bad_status_and_missing_fields() {
+        let (url, _) = queued_target(vec![(
+            400,
+            r#"{"error":{"type":"illegal_argument_exception"}}"#.into(),
+        )])
+        .await;
+        assert!(es_sink(url).ensure_meta_index().await.is_err());
+
+        let (url, _) = queued_target(vec![(200, r#"{"ok":true}"#.into())]).await;
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        assert!(es_sink(url).read_checkpoint(&stream).await.is_err());
+
+        let (url, _) = queued_target(vec![(200, r#"{"docs":[]}"#.into())]).await;
+        assert!(
+            es_sink(url)
+                .get_documents("users", &[("1".into(), None)])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn truncate_and_cascade_fail_on_bad_search_or_failed_delete_items() {
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (503, r#"{"error":"unavailable"}"#.into()),
+        ])
+        .await;
+        assert!(
+            es_sink(url)
+                .truncate_index("orders", Some(10), None)
+                .await
+                .is_err()
+        );
+
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":1},"hits":{"hits":[]}}"#.into(),
+            ),
+        ])
+        .await;
+        assert!(
+            es_sink(url)
+                .truncate_index("orders", Some(10), None)
+                .await
+                .is_err()
+        );
+
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":429,"error":{"type":"es_rejected_execution_exception"}}}]}"#.into(),
+            ),
+        ])
+        .await;
+        assert!(
+            es_sink(url)
+                .truncate_index("orders", Some(10), None)
+                .await
+                .is_err()
+        );
+
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_id":"1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":429,"error":{"type":"es_rejected_execution_exception"}}}]}"#.into(),
+            ),
+        ])
+        .await;
+        assert!(
+            es_sink(url)
+                .delete_children("orders", "relation", "customer", "7", Some(10))
+                .await
+                .is_err()
+        );
+
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (200, r#"{"timed_out":true,"failures":[]}"#.into()),
+        ])
+        .await;
+        assert!(
+            es_sink(url)
+                .truncate_index("orders", None, None)
+                .await
+                .is_err()
+        );
+
+        let (url, _) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"},{"_index":"orders","_id":"2"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"1","status":409,"error":{"type":"version_conflict_engine_exception"}}},{"delete":{"_id":"2","status":404,"result":"not_found"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        es_sink(url)
+            .truncate_index("orders", Some(10), None)
+            .await
+            .expect("proven conflict and absent doc count as done");
+    }
+
+    #[tokio::test]
+    async fn guarded_scan_and_conditional_delete_protect_changed_docs() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[
+                    {"_id":"1","sort":[1],"_routing":"acme","_seq_no":7,"_primary_term":2}
+                ]}}"#
+                .into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[
+                    {"delete":{"_id":"1","status":409,"error":{"type":"version_conflict_engine_exception"}}}
+                ]}"#
+                .into(),
+            ),
+        ])
+        .await;
+        let sink = es_sink(url);
+        let page = sink
+            .scan_keys_guarded("orders", "id", None, None, 10)
+            .await
+            .expect("guarded scan");
+        assert_eq!(page[0].concurrency, Some((7, 2)));
+        let outcome = sink
+            .delete_if_unchanged(vec![ConditionalDelete {
+                index: "orders".into(),
+                id: page[0].id.clone(),
+                routing: page[0].routing.clone(),
+                if_seq_no: 7,
+                if_primary_term: 2,
+            }])
+            .await
+            .expect("conflict spares changed doc");
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.conflicts, 1);
+        assert!(outcome.rejected.is_empty());
+        let recorded = crate::lock(&seen).clone();
+        assert!(recorded[0].1.contains("\"seq_no_primary_term\":true"));
+        assert!(recorded[1].1.contains("\"if_seq_no\":7"));
+        assert!(recorded[1].1.contains("\"if_primary_term\":2"));
+        assert!(recorded[1].1.contains("\"routing\":\"acme\""));
+    }
+
+    #[tokio::test]
+    async fn lease_cas_uses_op_type_create_and_seq_no_primary_term() {
+        let (url, seen) = queued_target(vec![
+            (404, r#"{"found":false}"#.into()),
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (201, r#"{"result":"created","_seq_no":9,"_primary_term":3}"#.into()),
+            (
+                200,
+                r#"{"found":true,"_seq_no":9,"_primary_term":3,"_source":{"source":"postgres","stream":"s","publication":"p","lease_run":"r1","lease_counter":1,"lease_interval_ms":5000,"instance_id":"h","updated_at_epoch":1}}"#
+                    .into(),
+            ),
+            (409, r#"{"error":{"type":"version_conflict_engine_exception"}}"#.into()),
+        ])
+        .await;
+        let sink = es_sink(url);
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        };
+        let (absent, token) = sink.read_lease_guarded(&stream).await.expect("absent");
+        assert!(absent.is_none());
+        assert!(token.is_none());
+        let lease = Lease {
+            stream: stream.clone(),
+            run: "r1".into(),
+            counter: 1,
+            interval_ms: 5000,
+            holder: "h".into(),
+            refreshed_at_epoch: 1,
+            released: false,
+        };
+        let created = sink
+            .write_lease_if_unchanged(&lease, None)
+            .await
+            .expect("create");
+        assert_eq!(
+            created,
+            Some(LeaseToken::SeqNo {
+                seq_no: 9,
+                primary_term: 3
+            })
+        );
+        let (found, token) = sink.read_lease_guarded(&stream).await.expect("present");
+        assert_eq!(found.unwrap().run, "r1");
+        assert_eq!(
+            token,
+            Some(LeaseToken::SeqNo {
+                seq_no: 9,
+                primary_term: 3
+            })
+        );
+        assert!(
+            sink.write_lease_if_unchanged(&lease, token.as_ref())
+                .await
+                .expect("conflict")
+                .is_none()
+        );
+        let recorded = crate::lock(&seen).clone();
+        assert!(
+            recorded[2].0.contains("op_type=create"),
+            "{:?}",
+            recorded[2].0
+        );
+        assert!(
+            recorded[4].0.contains("if_seq_no=9") && recorded[4].0.contains("if_primary_term=3"),
+            "{:?}",
+            recorded[4].0
+        );
+    }
+
+    #[tokio::test]
+    async fn truncate_and_cascade_scan_past_page_of_only_newer_docs() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"new-1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"delete":{"_id":"new-1","status":409,"error":{"type":"version_conflict_engine_exception"}}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"old-1"}]}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_id":"old-1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = es_sink(url);
+        sink.truncate_index("orders", Some(10), None)
+            .await
+            .expect("truncate must walk past newer page");
+        let recorded = crate::lock(&seen).clone();
+        assert!(
+            recorded.iter().any(|(_, b)| b.contains("old-1")),
+            "old-1 on page 2 must be deleted even though page 1 deleted 0: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cascade_refresh_fails_on_failed_shards() {
+        let (url, seen) = queued_target(vec![(
+            200,
+            r#"{"_shards":{"total":2,"successful":1,"failed":1}}"#.into(),
+        )])
+        .await;
+        let sink = es_sink(url);
+        let err = sink
+            .delete_children("orders", "relation", "customer", "7", Some(10))
+            .await
+            .expect_err("refresh with _shards.failed > 0 must fail before cascade search");
+        assert!(err.to_string().contains("shard"), "{err}");
+        assert_eq!(
+            crate::lock(&seen).len(),
+            1,
+            "must not issue search after failed refresh"
         );
     }
 }

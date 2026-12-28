@@ -348,8 +348,31 @@ pub async fn run(
     tx: Sender<ChangeEvent>,
     sink: &dyn pg2osync_core::sink::Sink,
     stream: &StreamId,
+    load_done: tokio::sync::watch::Receiver<u64>,
+    scope: &LoadScope,
+) -> Result<()> {
+    run_guarded(
+        cfg, source_url, tls, admin, children, aggregates, tx, sink, stream, load_done, scope, None,
+    )
+    .await
+}
+
+/// Like [`run`], arming a per-wave `PageGuard` with each wave's key range so a
+/// concurrent resnapshot stops immediately before `index.gc_deletes` expires.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_guarded(
+    cfg: &AppConfig,
+    source_url: &str,
+    tls: &pg2osync_source::tls::TlsSettings,
+    admin: &tokio_postgres::Client,
+    children: &HashMap<(String, String), Vec<ChildSpec>>,
+    aggregates: &HashMap<(String, String), Vec<AggregateSpec>>,
+    tx: Sender<ChangeEvent>,
+    sink: &dyn pg2osync_core::sink::Sink,
+    stream: &StreamId,
     mut load_done: tokio::sync::watch::Receiver<u64>,
     scope: &LoadScope,
+    page_guard: Option<&crate::resnapshot::PageGuard>,
 ) -> Result<()> {
     // A dedicated connection, but no transaction spanning the load: each range
     // is its own statement and its own snapshot. Holding one open for the whole
@@ -521,6 +544,16 @@ pub async fn run(
             // under a second's work at measured rates, so waiting for one to
             // finish costs nothing worth having.
             wait_for_slot_room(admin, &cfg.source.slot_name).await?;
+            if let Some(guard) = page_guard {
+                let label = format!(
+                    "{}..{}",
+                    wave.first()
+                        .and_then(|r| r.from.as_deref())
+                        .unwrap_or("start"),
+                    wave.last().and_then(|r| r.to.as_deref()).unwrap_or("end"),
+                );
+                guard.arm_range(&label);
+            }
             let read = wave
                 .iter()
                 .zip(readers.iter())
@@ -540,6 +573,9 @@ pub async fn run(
                 .wait_for(|written| *written >= mark)
                 .await
                 .map_err(|_| anyhow::anyhow!("engine stopped before the range was written"))?;
+            if let Some(guard) = page_guard {
+                guard.clear();
+            }
             if let LoadCursor::Ranges { done, .. } = &mut progress.cursor {
                 *done = wave_start + wave.len();
             }
@@ -996,7 +1032,7 @@ fn pg_quote_str(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

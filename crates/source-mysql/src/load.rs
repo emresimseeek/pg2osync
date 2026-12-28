@@ -39,6 +39,47 @@ pub async fn run(
     tx: &Sender<ChangeEvent>,
     sink: &dyn Sink,
     stream: &StreamId,
+    load_done: watch::Receiver<u64>,
+    scope: &LoadScope,
+    children: &std::collections::HashMap<(String, String), Vec<ChildSpec>>,
+    aggregates: &std::collections::HashMap<
+        (String, String),
+        Vec<pg2osync_core::aggregate::AggregateSpec>,
+    >,
+    version_base: u64,
+    append_only: &std::collections::HashSet<(String, String)>,
+    rate_cap: Option<u32>,
+) -> Result<()> {
+    run_with_hooks(
+        conn,
+        tables,
+        chunk_rows,
+        tx,
+        sink,
+        stream,
+        load_done,
+        scope,
+        children,
+        aggregates,
+        version_base,
+        append_only,
+        rate_cap,
+        &|_| {},
+        &|| {},
+    )
+    .await
+}
+
+/// Like [`run`], with chunk start/end hooks so a concurrent resnapshot can
+/// stop immediately with the active key range before `index.gc_deletes` expires.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_hooks(
+    conn: &mut MySqlConnection,
+    tables: &[(String, String)],
+    chunk_rows: u64,
+    tx: &Sender<ChangeEvent>,
+    sink: &dyn Sink,
+    stream: &StreamId,
     mut load_done: watch::Receiver<u64>,
     scope: &LoadScope,
     children: &std::collections::HashMap<(String, String), Vec<ChildSpec>>,
@@ -60,6 +101,8 @@ pub async fn run(
     // The engine enforces this; the loader only reports it, so a rate far below
     // what the server could give is explained on the line that shows it.
     rate_cap: Option<u32>,
+    on_chunk_start: &(dyn Fn(&str) + Sync),
+    on_chunk_done: &(dyn Fn() + Sync),
 ) -> Result<()> {
     // No explicit transaction, and READ COMMITTED so that an implicit one
     // cannot outlive its statement either. A read view held for the length of a
@@ -163,6 +206,11 @@ pub async fn run(
             // whichever order the two arrive in — which is what allows the load
             // to run beside the stream. It is a version only: these rows still
             // never advance the checkpoint.
+            let label = match cursor.as_deref() {
+                Some(keys) if !keys.is_empty() => format!("after {}", keys.join(",")),
+                _ => "start".into(),
+            };
+            on_chunk_start(&label);
             let (file, pos) = catalog::master_position(conn).await?;
             let version = Some(catalog::version(version_base, &file, pos));
             let sql = chunk_statement(
@@ -243,6 +291,7 @@ pub async fn run(
                         "engine stopped before the chunk was written".into(),
                     )
                 })?;
+            on_chunk_done();
 
             // A short chunk is the last one: there is nothing past its final
             // key that this statement could have left behind. A full chunk that

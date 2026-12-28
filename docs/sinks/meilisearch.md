@@ -20,8 +20,12 @@ beside it as `lease-<source>-<stream>.json`.
 
 Operational consequences:
 
-- **The checkpoint is tied to one machine.** Don't run two pg2osync instances
-  against the same Meilisearch target with a shared state dir.
+- **Run exactly one instance per stream.** Meilisearch has no atomic
+  conditional lease update over the local file in `state_dir`, so the lease
+  only reduces the risk of overlap. Don't run two pg2osync instances against
+  the same Meilisearch target with a shared state dir, and do not delete
+  `state_dir` while a pipeline is running because Meilisearch has no external
+  version fence against an overlapping writer.
 - Persist `state_dir` (a volume mount in Docker, `persistence.enabled` in the
   Helm chart). Losing it triggers a full re-sync, which is safe but expensive.
 - The file is written to a temporary name and renamed into place, so a crash
