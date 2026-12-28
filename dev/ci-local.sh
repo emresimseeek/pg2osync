@@ -141,8 +141,8 @@ done
 # Read out of the workflows, never repeated here, so this cannot drift from CI.
 first_match() { sed -n "$1" "$2" | head -1; }
 
-PG_IMAGE=$(first_match 's|^ *image: \(postgres:[^ ]*\)$|\1|p' "$CI_WF")
-OS_IMAGE=$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\)$|\1|p' "$CI_WF")
+PG_IMAGE=${PG_IMAGE:-$(first_match 's|^ *image: \(postgres:[^ ]*\)$|\1|p' "$CI_WF")}
+OS_IMAGE=${OS_IMAGE:-$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\)$|\1|p' "$CI_WF")}
 MYSQL_IMAGE=$(first_match 's|^ *image: \(mysql:[^ ]*\)$|\1|p' "$CI_WF")
 PGVECTOR_IMAGE=$(first_match 's|^ *image: \(pgvector/pgvector:[^ ]*\)$|\1|p' "$CI_WF")
 MSRV=$(first_match 's|^ *toolchain: "\([0-9.]*\)"$|\1|p' "$CI_WF")
@@ -774,9 +774,14 @@ job_audit() {
 # The heap is what dev/docker-compose.yml gives the dev stack's node: without
 # it OpenSearch sizes itself off the whole Docker VM and two stacks do not fit.
 cell_opensearch() {
+  local os_env=()
+  # Quorix plans memory from the container limit and takes no JVM heap flags.
+  case "$1" in
+    *quorix*) ;;
+    *) os_env=(-e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e "OPENSEARCH_JAVA_OPTS=${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}") ;;
+  esac
   docker run -d --name "$CELL_OS" -p "$CELL_OS_PORT:9200" \
-    -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
-    -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" \
+    ${os_env[@]+"${os_env[@]}"} \
     "$1" > /dev/null || return 1
   CELL_OS_PORT=$(published_port "$CELL_OS" 9200)
   CELL_OS_URL="http://localhost:$CELL_OS_PORT"

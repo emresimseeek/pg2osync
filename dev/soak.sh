@@ -66,7 +66,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BIN=./target/release/pg2osync
+BIN=${PG2OSYNC_BIN:-./target/release/pg2osync}
 PG_IMAGE=${PG_IMAGE:-postgres:17}
 OS_IMAGE=${OS_IMAGE:-opensearchproject/opensearch:2.19.6}
 DURATION=30m
@@ -125,6 +125,10 @@ CSV=$RUN_DIR/timeline.csv
 LOG=$RUN_DIR/pipeline.log
 PG=pg2osync-soak-$RUN_ID-pg
 OS_CONTAINER=pg2osync-soak-$RUN_ID-os
+if [ -n "${SOAK_PREFIX:-}" ]; then
+  PG=${SOAK_PREFIX}-pg
+  OS_CONTAINER=${SOAK_PREFIX}-os
+fi
 SLOT=pg2osync_soak
 TABLE=soak_load
 INDEX=soak_load
@@ -379,14 +383,21 @@ say "0. a stack of this run's own"
 note "run id     $RUN_ID"
 note "logs       $RUN_DIR"
 note "duration   ${TOTAL}s, chaos every ${CHAOS_INTERVAL}s, ${RATE} txn/s from $CLIENTS writers"
-docker run -d --name "$PG" -p 0:5432 \
+PG_EXTRA=()
+OS_EXTRA=()
+[ -n "${PG_DOCKER_ARGS:-}" ] && read -ra PG_EXTRA <<< "$PG_DOCKER_ARGS"
+[ -n "${OS_DOCKER_ARGS:-}" ] && read -ra OS_EXTRA <<< "$OS_DOCKER_ARGS"
+# Quorix plans memory from the container limit and takes no JVM heap flags.
+case "$OS_IMAGE" in
+  *quorix*) OS_ENV=() ;;
+  *) OS_ENV=(-e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e "OPENSEARCH_JAVA_OPTS=${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}") ;;
+esac
+docker run -d --name "$PG" -p 0:5432 ${PG_EXTRA[@]+"${PG_EXTRA[@]}"} \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sourcedb \
   "$PG_IMAGE" -c wal_level=logical -c max_wal_senders=10 -c max_replication_slots=10 > /dev/null
 # The heap dev/docker-compose.yml gives its node: without it OpenSearch sizes
 # itself off the whole Docker VM and this stack stops fitting beside the others.
-docker run -d --name "$OS_CONTAINER" -p 0:9200 \
-  -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
-  -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" "$OS_IMAGE" > /dev/null
+docker run -d --name "$OS_CONTAINER" -p 0:9200 ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} ${OS_ENV[@]+"${OS_ENV[@]}"} "$OS_IMAGE" > /dev/null
 PG_PORT=$(published_port "$PG" 5432)
 OS_PORT=$(published_port "$OS_CONTAINER" 9200)
 OS_URL=http://localhost:$OS_PORT

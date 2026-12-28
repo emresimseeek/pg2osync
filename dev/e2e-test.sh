@@ -29,7 +29,7 @@ source "$(dirname "$0")/e2e-pipeline.sh"
 e2e_lock
 
 cd "$(dirname "$0")/.."
-BIN=./target/release/pg2osync
+BIN=${PG2OSYNC_BIN:-./target/release/pg2osync}
 OS=${OS_URL:-http://localhost:9200}
 TARGET_FLAVOR=${TARGET_FLAVOR:-opensearch}
 PG_CONTAINER=${PG_CONTAINER:-dev-postgres-1}
