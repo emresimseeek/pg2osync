@@ -88,7 +88,19 @@ seeded, with a searchable row at the end of it — start from
 
 ## Kubernetes with Helm
 
-The chart lives in [deploy/helm/pg2osync](https://github.com/emresimseeek/pg2osync/tree/main/deploy/helm/pg2osync).
+Install the published OCI chart from GitHub Container Registry:
+
+<!-- x-release-please-start-version -->
+```sh
+helm install pg2osync oci://ghcr.io/emresimseeek/charts/pg2osync \
+  --version 2.0.1 \
+  --namespace pg2osync --create-namespace \
+  -f my-values.yaml
+```
+<!-- x-release-please-end -->
+
+To install from a checkout instead, the chart lives in
+[deploy/helm/pg2osync](https://github.com/emresimseeek/pg2osync/tree/main/deploy/helm/pg2osync):
 
 ```sh
 helm install pg2osync deploy/helm/pg2osync \

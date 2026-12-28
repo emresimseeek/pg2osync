@@ -17,8 +17,6 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -54,52 +52,97 @@ jobs:
       - name: Build
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cross build --release --locked -p pg2osync --target ${{ matrix.target }}
+            cross build --release --locked -p pg2osync -p pg2osync-operator --target ${{ matrix.target }}
           else
             cargo build --release --locked -p pg2osync --target ${{ matrix.target }}
           fi
       - name: Package
         run: |
-          tar -czf pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            -C target/${{ matrix.target }}/release pg2osync
-          shasum -a 256 pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            > pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+          mkdir -p "$RUNNER_TEMP/pkg" out
+          install -m 0755 "target/${{ matrix.target }}/release/pg2osync" "$RUNNER_TEMP/pkg/pg2osync"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.txt README.md "$RUNNER_TEMP/pkg/"
+          tar -C "$RUNNER_TEMP/pkg" -czf "out/pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+            pg2osync LICENSE NOTICE THIRD_PARTY_NOTICES.txt README.md
+          (cd out && shasum -a 256 "pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+            > "pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          files: |
-            pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
-            pg2osync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-          # Uploads only. GitHub's auto-notes are appended by the `notes` job
-          # below, once; generating them here would run once per matrix target
-          # and repeat the section four times, as it did in v1.0.0 and v1.1.0.
-          generate_release_notes: false
+          name: pg2osync-bin-${{ matrix.target }}
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: image-bin-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/pg2osync
+            target/${{ matrix.target }}/release/pg2osync-operator
+          retention-days: 1
+          if-no-files-found: error
 
-  # release-please creates the release with the changelog entry as its body.
-  # This appends GitHub's "What's Changed" list under it exactly once, after
-  # every upload has finished, so the body is complete when it is last touched.
-  notes:
-    name: release notes
+  # Combines the archives with an SPDX SBOM and one SHA256SUMS file, verifies
+  # them, publishes them to the release, and appends GitHub's "What's Changed"
+  # list once.
+  package:
+    name: sbom, checksums, and release assets
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     needs: binaries
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pg2osync-bin-*
+          path: dist
+          merge-multiple: true
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/pg2osync-${{ github.ref_name }}-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate and verify SHA256SUMS and binary
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- *.tar.gz *.spdx.json > SHA256SUMS && sha256sum -c SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/verify"
+          tar -xzf "dist/pg2osync-${{ github.ref_name }}-x86_64-unknown-linux-musl.tar.gz" -C "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify/pg2osync" --version
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
+          files: dist/*
+          # Appended once below after all assets are attached.
           generate_release_notes: true
 
+  # Packages the prebuilt Linux musl binaries into multi-architecture images
+  # (no QEMU Rust compilation) and verifies the published images start.
   image:
     name: container image
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 30
+    needs: binaries
     permissions:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-bin-x86_64-unknown-linux-musl
+          path: image-bin/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-bin-aarch64-unknown-linux-musl
+          path: image-bin/arm64
+      - name: Mark prebuilt binaries executable
+        run: chmod +x image-bin/amd64/* image-bin/arm64/*
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -110,21 +153,23 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: pipeline
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          build-args: |
+            PG2OSYNC_PIPELINE_BIN=prebuilt-pipeline
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Read the layers main already built; do not write back. A
-          # two-architecture mode=max cache is gigabytes, and the repository's
-          # 10 GB of Actions cache is worth more to the jobs that run on every
-          # pull request than to a build that happens once a release.
-          cache-from: type=gha
       # The operator, from the same Dockerfile and on the same tags: the
       # manifests in deploy/operator pin both images to the release, so a
       # version of one that has no matching other is an install that cannot
@@ -133,15 +178,31 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-operator
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: operator
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          build-args: |
+            PG2OSYNC_OPERATOR_BIN=prebuilt-operator
           tags: ${{ steps.meta-operator.outputs.tags }}
           labels: ${{ steps.meta-operator.outputs.labels }}
-          cache-from: type=gha
+      - name: Verify published images
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          for img in \
+            "ghcr.io/${{ github.repository }}:${version}" \
+            "ghcr.io/${{ github.repository }}-operator:${version}"; do
+            docker pull "$img"
+            docker run --rm "$img" --version
+            docker inspect --format '{{join .RepoDigests "\n"}}' "$img"
+          done

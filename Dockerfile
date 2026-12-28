@@ -1,4 +1,9 @@
 # Build a static musl binary so the runtime image needs no libc at all.
+# Pass PG2OSYNC_PIPELINE_BIN=prebuilt-pipeline / PG2OSYNC_OPERATOR_BIN=prebuilt-operator
+# to package binaries built earlier without compiling inside Docker.
+ARG PG2OSYNC_PIPELINE_BIN=builder
+ARG PG2OSYNC_OPERATOR_BIN=operator-builder
+
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 RUN apk add --no-cache musl-dev perl make cmake g++
 WORKDIR /build
@@ -59,11 +64,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && strip target/release/pg2osync-operator \
     && cp target/release/pg2osync-operator /build/pg2osync-operator
 
+FROM scratch AS prebuilt-pipeline
+ARG TARGETARCH
+COPY image-bin/${TARGETARCH}/pg2osync /build/pg2osync
+
+FROM ${PG2OSYNC_PIPELINE_BIN} AS pipeline-binary
+
+FROM scratch AS prebuilt-operator
+ARG TARGETARCH
+COPY image-bin/${TARGETARCH}/pg2osync-operator /build/pg2osync-operator
+
+FROM ${PG2OSYNC_OPERATOR_BIN} AS operator-binary
+
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS operator
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/licenses/pg2osync/
-COPY --from=operator-builder /build/pg2osync-operator /usr/local/bin/pg2osync-operator
+COPY --from=operator-binary /build/pg2osync-operator /usr/local/bin/pg2osync-operator
 
 LABEL org.opencontainers.image.title="pg2osync-operator" \
       org.opencontainers.image.description="Kubernetes operator reconciling Pg2osync resources into pipelines" \
@@ -80,10 +97,10 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 10001 pg2osync
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/licenses/pg2osync/
-COPY --from=builder /build/pg2osync /usr/local/bin/pg2osync
+COPY --from=pipeline-binary /build/pg2osync /usr/local/bin/pg2osync
 
 LABEL org.opencontainers.image.title="pg2osync" \
-      org.opencontainers.image.description="Real-time PostgreSQL/MySQL to OpenSearch, Elasticsearch and Meilisearch sync" \
+      org.opencontainers.image.description="Real-time PostgreSQL/MySQL to OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector and Qdrant sync" \
       org.opencontainers.image.source="https://github.com/emresimseeek/pg2osync" \
       org.opencontainers.image.licenses="Apache-2.0"
 
