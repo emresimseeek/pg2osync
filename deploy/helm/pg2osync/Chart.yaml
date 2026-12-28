@@ -1,9 +1,10 @@
 apiVersion: v2
 name: pg2osync
-description: Real-time PostgreSQL/MySQL to OpenSearch, Elasticsearch and Meilisearch sync
+description: Real-time PostgreSQL/MySQL to OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector and Qdrant sync
 type: application
 version: 2.0.1 # x-release-please-version
 appVersion: "2.0.1" # x-release-please-version
+icon: https://raw.githubusercontent.com/emresimseeek/pg2osync/main/assets/mark.svg
 home: https://github.com/emresimseeek/pg2osync
 sources:
   - https://github.com/emresimseeek/pg2osync

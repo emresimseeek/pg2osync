@@ -1,8 +1,13 @@
+<p class="pg2osync-logo">
+  <img class="logo-light" src="assets/logo.svg" alt="pg2osync" height="56">
+  <img class="logo-dark" src="assets/logo-dark.svg" alt="pg2osync" height="56">
+</p>
+
 # What pg2osync is
 
 pg2osync keeps a search index in sync with a database, in real time, from one
 binary. It reads changes straight from the database's replication stream —
-PostgreSQL's WAL or MySQL's binlog — and writes them to OpenSearch,
+PostgreSQL's WAL or MySQL's binlog — and writes them to OpenSearch, Quorix,
 Elasticsearch, Meilisearch, a pgvector table or Qdrant within milliseconds. No
 Logstash, no Kafka, no Redis, no JVM.
 
@@ -46,7 +51,8 @@ index = "users"
 ```
 
 Installing it is in the
-[README](https://github.com/emresimseeek/pg2osync#install). This site is the rest:
+[README](https://github.com/emresimseeek/pg2osync#quickstart) and
+[Deployment](deployment.md). This site is the rest:
 
 - **[The five-minute quickstart](https://github.com/emresimseeek/pg2osync/blob/main/examples/docker-compose.yml)**
   — PostgreSQL, OpenSearch and pg2osync in one `docker compose up`, seeded, with
@@ -57,7 +63,7 @@ Installing it is in the
 - **Sources** — what [PostgreSQL](sources/postgresql.md) and
   [MySQL/MariaDB](sources/mysql.md) each need switched on, and how much of the
   server's behaviour leaks into the pipeline.
-- **Sinks** — [OpenSearch](sinks/opensearch.md),
+- **Sinks** — [OpenSearch](sinks/opensearch.md), [Quorix](sinks/quorix.md),
   [Elasticsearch](sinks/elasticsearch.md), [Meilisearch](sinks/meilisearch.md),
   [PostgreSQL with pgvector](sinks/postgresql.md) and
   [Qdrant](sinks/qdrant.md), including where they differ in what they can
