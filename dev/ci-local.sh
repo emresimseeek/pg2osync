@@ -145,7 +145,7 @@ PG_IMAGE=${PG_IMAGE:-$(first_match 's|^ *image: \(postgres:[^ ]*\)$|\1|p' "$CI_W
 OS_IMAGE=${OS_IMAGE:-$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\)$|\1|p' "$CI_WF")}
 MYSQL_IMAGE=$(first_match 's|^ *image: \(mysql:[^ ]*\)$|\1|p' "$CI_WF")
 PGVECTOR_IMAGE=$(first_match 's|^ *image: \(pgvector/pgvector:[^ ]*\)$|\1|p' "$CI_WF")
-MSRV=$(first_match 's|^ *toolchain: "\([0-9.]*\)"$|\1|p' "$CI_WF")
+MSRV=$(awk '/^  msrv:/{f=1} f && /^ *toolchain: "/{sub(/^ *toolchain: "/,""); sub(/".*$/,""); print; exit}' "$CI_WF")
 CARGO_MSRV=$(first_match 's|^rust-version = "\([0-9.]*\)"$|\1|p' Cargo.toml)
 MDBOOK_VERSION=$(first_match 's|^ *MDBOOK_VERSION: "\([0-9.]*\)"$|\1|p' "$DOCS_WF")
 TITLE_PATTERN=$(first_match "s|^ *pattern='\(.*\)'\$|\\1|p" "$TITLE_WF")
