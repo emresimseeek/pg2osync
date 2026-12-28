@@ -190,9 +190,9 @@ jobs:
       quorix:
         image: ghcr.io/emresimseeek/quorix:1.1.0@sha256:082ced632472bfcf9a7a7d4133943f03584e5637a07c29eb5dbe139ec7748fe9
         ports: ["9200:9200"]
-        options: >-
-          --health-cmd "/usr/local/bin/quorix health"
-          --health-interval 10s --health-timeout 5s --health-retries 30
+        # The image has no shell, so --health-cmd cannot run in it; its own
+        # health check does the same without one. Only the interval changes.
+        options: --health-interval 5s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
