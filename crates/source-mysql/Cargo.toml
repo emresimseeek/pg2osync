@@ -23,7 +23,7 @@ url = "=2.5.9"
 tokio-rustls = "=0.26.6"
 rustls = { version = "=0.23.49", features = ["ring"] }
 rsa = "=0.10.0"
-rand = "=0.10.2"
+rand = "=0.10.5"
 
 [dev-dependencies]
 # The examples are small binaries, not library code: they may report with
