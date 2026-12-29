@@ -1210,25 +1210,63 @@ async fn wait_for_lease(
     }
 }
 
-/// Tracks when an attempt actually entered `Streaming`, so a long initial load
-/// or sweep that fails never resets the consecutive failure counter, while a
-/// stream that ran past `MAX_BACKOFF` resets it even when it ends with `Err`.
+#[derive(Default)]
+struct StreamingClockState {
+    load_done: bool,
+    connected: bool,
+    started: Option<tokio::time::Instant>,
+    stopped: Option<std::time::Duration>,
+}
+
+/// Tracks the time an attempt spent both past its initial load/sweep AND with
+/// an established replication handshake. Frozen when the stream ends so engine
+/// drain or checkpoint flush time never counts as healthy streaming.
 #[derive(Clone, Default)]
-struct StreamingSince(Arc<std::sync::Mutex<Option<tokio::time::Instant>>>);
+struct StreamingSince(Arc<std::sync::Mutex<StreamingClockState>>);
 
 impl StreamingSince {
-    fn mark(&self) {
-        let mut slot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert_with(tokio::time::Instant::now);
-    }
-
-    fn elapsed(&self) -> std::time::Duration {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamingClockState> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn maybe_start(state: &mut StreamingClockState) {
+        if state.load_done && state.connected && state.stopped.is_none() {
+            state.started.get_or_insert_with(tokio::time::Instant::now);
+        }
+    }
+
+    fn mark_load_done(&self) {
+        let mut state = self.lock();
+        state.load_done = true;
+        Self::maybe_start(&mut state);
+    }
+
+    fn mark_connected(&self) {
+        let mut state = self.lock();
+        state.connected = true;
+        Self::maybe_start(&mut state);
+    }
+
+    fn freeze(&self) {
+        let mut state = self.lock();
+        if state.stopped.is_none() {
+            state.stopped = Some(
+                state
+                    .started
+                    .map_or(std::time::Duration::ZERO, |since| since.elapsed()),
+            );
+        }
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        let state = self.lock();
+        if let Some(stopped) = state.stopped {
+            return stopped;
+        }
+        state
+            .started
             .map_or(std::time::Duration::ZERO, |since| since.elapsed())
     }
 }
@@ -1276,6 +1314,8 @@ where
             None => attempt(streaming_since.clone()).await,
         };
         metrics.set_source_connected(false);
+        streaming_since.freeze();
+        let streamed_for_attempt = streaming_since.elapsed();
 
         if *shutdown.borrow() {
             metrics.set_state(SourceState::Stopped);
@@ -1334,10 +1374,10 @@ where
             // stop, still means the stream is gone
             Ok(AttemptEnd::Ended { streamed_for }) => (
                 anyhow::anyhow!("the source closed the stream"),
-                streamed_for.max(streaming_since.elapsed()),
+                streamed_for.max(streamed_for_attempt),
                 false,
             ),
-            Err(e) => (e, streaming_since.elapsed(), false),
+            Err(e) => (e, streamed_for_attempt, false),
         };
 
         if policy.attempt_recovered(streamed_for) {
@@ -2363,7 +2403,8 @@ async fn attempt_postgres(
                     anyhow::anyhow!("engine stopped before poll initial load finished")
                 })?;
                 metrics.set_state(SourceState::Streaming);
-                streaming_since.mark();
+                streaming_since.mark_load_done();
+                streaming_since.mark_connected();
                 let mut poll = pg2osync_source::poll::PollSource::new(poll_config(
                     cfg,
                     source_url,
@@ -2375,10 +2416,12 @@ async fn attempt_postgres(
                     res = poll.stream(events_tx.clone(), shutdown_rx.clone()) => res?,
                     _ = events_tx.closed() => {}
                 }
+                streaming_since.freeze();
                 drop(events_tx);
                 Ok::<(), anyhow::Error>(())
             };
         let result = poll_runner.await;
+        streaming_since.freeze();
         live.load.close();
         drop(copy_tx);
         match engine.await {
@@ -2645,21 +2688,34 @@ async fn attempt_postgres(
         let operator_incomplete = load_state.lock().await.has_operator_incomplete();
         load_metrics.set_recovery_incomplete(operator_incomplete);
         load_metrics.set_state(SourceState::Streaming);
-        streaming_since.mark();
+        streaming_since.mark_load_done();
         Ok::<(), anyhow::Error>(())
     };
 
     let stream = async {
-        let mut source = WalSource::new(src_cfg.clone());
+        let (connected_tx, mut connected_rx) = watch::channel(false);
+        let mut wal_cfg = src_cfg.clone();
+        wal_cfg.on_connected = Some(connected_tx);
+        let mut source = WalSource::new(wal_cfg);
         let stream_closed = events_tx.clone();
-        tokio::select! {
+        let watch_connected = async {
+            if connected_rx.wait_for(|ready| *ready).await.is_ok() {
+                streaming_since.mark_connected();
+            }
+            std::future::pending::<()>().await;
+        };
+        let res = tokio::select! {
             biased;
-            res = source.stream(events_tx, shutdown_rx.clone(), Some(admin)) => res?,
-            _ = stream_closed.closed() => {}
-        }
+            res = source.stream(events_tx, shutdown_rx.clone(), Some(admin)) => res,
+            _ = stream_closed.closed() => Ok(()),
+            _ = watch_connected => Ok(()),
+        };
+        streaming_since.freeze();
+        res?;
         Ok(())
     };
     let result = futures::future::try_join(load, stream).await.map(|_| ());
+    streaming_since.freeze();
     live.load.close();
     drop(copy_tx);
     match engine.await {
@@ -2801,6 +2857,7 @@ fn wal_config(
         application_name: Some(cfg.source.sql_session_options().application_name),
         auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
+        on_connected: None,
     })
 }
 
@@ -3791,29 +3848,43 @@ async fn attempt_mysql(
             .await;
             copied?;
         }
-        load_metrics.set_state(SourceState::Streaming);
-        streaming_since.mark();
         // Said rather than implied by the channel closing: see the PostgreSQL
         // attempt.
         copy_tx
             .send(ChangeEvent::LoadFinished)
             .await
-            .map_err(|_| anyhow::anyhow!("the engine stopped before the load finished"))
+            .map_err(|_| anyhow::anyhow!("the engine stopped before the load finished"))?;
+        load_metrics.set_state(SourceState::Streaming);
+        streaming_since.mark_load_done();
+        Ok::<(), anyhow::Error>(())
     };
 
     let stream = async {
-        let mut streaming = MySqlSource::new(src_cfg.clone());
+        let (connected_tx, mut connected_rx) = watch::channel(false);
+        let mut mysql_cfg = src_cfg.clone();
+        mysql_cfg.on_connected = Some(connected_tx);
+        let mut streaming = MySqlSource::new(mysql_cfg);
         let stream_closed = events_tx.clone();
-        tokio::select! {
+        let watch_connected = async {
+            if connected_rx.wait_for(|ready| *ready).await.is_ok() {
+                streaming_since.mark_connected();
+            }
+            std::future::pending::<()>().await;
+        };
+        let res = tokio::select! {
             biased;
-            res = streaming.stream(events_tx, shutdown_rx.clone()) => res?,
-            _ = stream_closed.closed() => {}
-        }
+            res = streaming.stream(events_tx, shutdown_rx.clone()) => res,
+            _ = stream_closed.closed() => Ok(()),
+            _ = watch_connected => Ok(()),
+        };
+        streaming_since.freeze();
+        res?;
         Ok(())
     };
     // Either failing abandons the other: a stream error is a reconnect, and the
     // load picks up from its recorded progress on the next attempt.
     let result = futures::future::try_join(load, stream).await.map(|_| ());
+    streaming_since.freeze();
     // The attempt owns the load channel, so this is where it closes — and
     // closing both senders is what lets the engine drain and exit.
     // An engine halt closes the change channel, which the source then
@@ -3968,6 +4039,7 @@ pub fn mysql_config_for(
         gtid: None,
         gtid_resume: None,
         version_base: 0,
+        on_connected: None,
     })
 }
 
@@ -6400,61 +6472,91 @@ parent = "{element}"
             base_backoff_ms: 1000,
         };
 
-        // Long initial load that never enters Streaming must keep counting.
-        let load_metrics = metrics();
-        let (_tx1, load_shutdown) = watch::channel(false);
-        let load_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let load_calls_ref = load_calls.clone();
-        let load_err =
-            stream_with_reconnect(policy, load_metrics, &load_shutdown, None, move |_| {
-                load_calls_ref.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    tokio::time::advance(std::time::Duration::from_secs(60)).await;
-                    Err(unreachable_source())
-                })
+        // Load finished but replication handshake never succeeded: must keep counting.
+        let (_tx1, shutdown1) = watch::channel(false);
+        let calls1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls1_ref = calls1.clone();
+        let err1 = stream_with_reconnect(policy, metrics(), &shutdown1, None, move |since| {
+            calls1_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                since.mark_load_done();
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                Err(unreachable_source())
             })
-            .await
-            .expect_err("repeated failing long loads must give up");
-        assert_eq!(load_calls.load(Ordering::SeqCst), 3);
-        assert!(format!("{load_err:#}").contains("giving up after 3 consecutive source failures"));
+        })
+        .await
+        .expect_err("failing before handshake must give up");
+        assert_eq!(calls1.load(Ordering::SeqCst), 3);
+        assert!(format!("{err1:#}").contains("giving up after 3 consecutive source failures"));
 
-        // An attempt that streamed past MAX_BACKOFF resets the streak even on Err:
-        // attempt 0 fails during load (failures=1), attempt 1 streams 60s then fails
-        // (resets to 0, then failures=1), attempt 2 fails (failures=2), attempt 3 gives up.
-        let stream_metrics = metrics();
-        let (_tx2, stream_shutdown) = watch::channel(false);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_ref = calls.clone();
-        let err = stream_with_reconnect(
-            policy,
-            stream_metrics,
-            &stream_shutdown,
-            None,
-            move |since| {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    match n {
-                        0 => {
-                            tokio::time::advance(std::time::Duration::from_secs(60)).await;
-                            Err(unreachable_source())
-                        }
-                        1 => {
-                            since.mark();
-                            tokio::time::advance(std::time::Duration::from_secs(60)).await;
-                            Err(unreachable_source())
-                        }
-                        _ => Err(unreachable_source()),
+        // Handshake succeeded but initial load never finished: must keep counting.
+        let (_tx2, shutdown2) = watch::channel(false);
+        let calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2_ref = calls2.clone();
+        let err2 = stream_with_reconnect(policy, metrics(), &shutdown2, None, move |since| {
+            calls2_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                since.mark_connected();
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                Err(unreachable_source())
+            })
+        })
+        .await
+        .expect_err("failing long load after handshake must give up");
+        assert_eq!(calls2.load(Ordering::SeqCst), 3);
+        assert!(format!("{err2:#}").contains("giving up after 3 consecutive source failures"));
+
+        // Short stream followed by a long engine drain: frozen clock must not reset.
+        let (_tx3, shutdown3) = watch::channel(false);
+        let calls3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls3_ref = calls3.clone();
+        let err3 = stream_with_reconnect(policy, metrics(), &shutdown3, None, move |since| {
+            calls3_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                since.mark_load_done();
+                since.mark_connected();
+                tokio::time::advance(std::time::Duration::from_secs(5)).await;
+                since.freeze();
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                Err(unreachable_source())
+            })
+        })
+        .await
+        .expect_err("drain time after stream end must not reset failure streak");
+        assert_eq!(calls3.load(Ordering::SeqCst), 3);
+        assert!(format!("{err3:#}").contains("giving up after 3 consecutive source failures"));
+
+        // Both load done and handshake succeeded, idle stream healthy for 60s then fails:
+        // resets the streak even on Err (gives up at attempt 4 instead of 3).
+        let (_tx4, shutdown4) = watch::channel(false);
+        let calls4 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls4_ref = calls4.clone();
+        let err4 = stream_with_reconnect(policy, metrics(), &shutdown4, None, move |since| {
+            let n = calls4_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match n {
+                    0 => {
+                        since.mark_load_done();
+                        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                        Err(unreachable_source())
                     }
-                })
-            },
-        )
+                    1 => {
+                        since.mark_load_done();
+                        since.mark_connected();
+                        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                        Err(unreachable_source())
+                    }
+                    _ => Err(unreachable_source()),
+                }
+            })
+        })
         .await
         .expect_err("fresh streak of three failures must give up");
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            calls4.load(Ordering::SeqCst),
             4,
             "attempt 1's healthy stream error must reset the streak (without reset it gives up at 3)"
         );
-        assert!(format!("{err:#}").contains("giving up after 3 consecutive source failures"));
+        assert!(format!("{err4:#}").contains("giving up after 3 consecutive source failures"));
     }
 }

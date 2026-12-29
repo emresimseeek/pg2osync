@@ -61,6 +61,9 @@ pub struct WalSourceConfig {
     /// Stored version base for the current generation; every streamed write,
     /// delete, truncate, and child update encodes its LSN through this base.
     pub version_base: pg2osync_core::stream_state::VersionBase,
+    /// Signalled once the replication handshake succeeds so callers can measure
+    /// healthy streaming time separately from connection or load time.
+    pub on_connected: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The LSN a standby status may report for a stream that has read to `wal_end`.
@@ -227,6 +230,9 @@ impl WalSource {
                 SourceError::connect("replication connect failed", e)
             }
         })?;
+        if let Some(tx) = &self.cfg.on_connected {
+            let _ = tx.send(true);
+        }
 
         // RELATION messages arrive after every relcache invalidation, so the
         // registry is upserted rather than built once at startup.
@@ -1138,6 +1144,7 @@ mod tests {
             application_name: None,
             auto_recover_lost_slot: true,
             version_base: pg2osync_core::stream_state::VersionBase::ZERO,
+            on_connected: None,
         })
     }
 

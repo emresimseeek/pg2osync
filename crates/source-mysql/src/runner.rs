@@ -49,6 +49,9 @@ pub struct MySqlSourceConfig {
     /// coordinate space, and versions may only go up — so the generation lives
     /// here rather than being applied by whoever consumes the events.
     pub version_base: u64,
+    /// Signalled once the binlog dump handshake succeeds so callers can measure
+    /// healthy streaming time separately from connection or load time.
+    pub on_connected: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl MySqlSourceConfig {
@@ -187,6 +190,9 @@ impl MySqlSource {
             // coordinate goes over but the server ignores it once
             // `@slave_connect_state` is set, exactly as its own replica does.
             None => conn.send_binlog_dump(&current_file, start_pos).await?,
+        }
+        if let Some(tx) = &self.cfg.on_connected {
+            let _ = tx.send(true);
         }
         tracing::info!(target: "pg2osync::source", "binlog dump from {resumed_by}");
 
