@@ -92,16 +92,21 @@ pub struct LoadManifest {
 
 impl LoadManifest {
     pub fn to_doc(&self) -> Value {
+        // Use `manifest_tables` instead of `tables` because PostgreSQL's
+        // `stream-state-*` document stores `tables` as an array of objects in
+        // the same `.pg2osync_meta` index; sharing the field name triggers a
+        // mapper_parsing_exception under dynamic mapping when both coexist.
         json!({
-            "tables": self.tables,
+            "manifest_tables": self.tables,
             "finished": self.finished,
             "generation": self.generation,
         })
     }
 
     pub fn from_doc(src: &Value) -> Option<Self> {
+        let raw_tables = src.get("manifest_tables").or_else(|| src.get("tables"))?;
         Some(Self {
-            tables: strings(src.get("tables")?)?,
+            tables: strings(raw_tables)?,
             finished: src.get("finished")?.as_bool()?,
             generation: src.get("generation").and_then(Value::as_u64).unwrap_or(0),
         })
@@ -441,6 +446,25 @@ pub fn rate_cap_note(max_rows_per_sec: Option<u32>) -> String {
 mod tests {
     use super::*;
     use crate::checkpoint::StreamId;
+
+    #[test]
+    fn manifest_does_not_collide_with_stream_state_tables_field() {
+        let manifest = LoadManifest {
+            tables: vec!["db.a".into(), "db.b".into()],
+            finished: false,
+            generation: 0,
+        };
+        let doc = manifest.to_doc();
+        assert!(doc.get("tables").is_none(), "must not emit `tables`: {doc}");
+        assert_eq!(LoadManifest::from_doc(&doc), Some(manifest.clone()));
+        // Legacy manifests written with `tables` still parse.
+        let legacy = json!({
+            "tables": ["db.a", "db.b"],
+            "finished": false,
+            "generation": 0,
+        });
+        assert_eq!(LoadManifest::from_doc(&legacy), Some(manifest));
+    }
 
     #[test]
     fn progress_round_trips() {
