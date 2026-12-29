@@ -1264,6 +1264,7 @@ async fn sink_loop(
             "{quarantined} document(s) already quarantined of a limit of {max_rejects}; \
              `pg2osync rejects` lists them");
     }
+    sink.set_halt_on_rejection(policy == RejectionPolicy::Halt);
     let auth_metrics = metrics.clone();
     sink.set_auth_error_observer(Arc::new(move |error| match error {
         Some(reason) => {

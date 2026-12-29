@@ -616,6 +616,9 @@ impl Sink for FencedSink {
     fn set_auth_error_observer(&self, observer: pg2osync_core::sink::AuthErrorObserver) {
         self.inner.set_auth_error_observer(observer);
     }
+    fn set_halt_on_rejection(&self, halt: bool) {
+        self.inner.set_halt_on_rejection(halt);
+    }
 
     fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
         self.inner.set_write_guard(guard);

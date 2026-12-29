@@ -192,6 +192,8 @@ pub struct OpenSearchSink {
     require_alias: bool,
     /// Notified immediately on 401/403 responses and recovery during retries.
     auth_observer: Mutex<Option<AuthObserver>>,
+    /// Whether the configured policy halts on permanent document rejections.
+    halt_on_rejection: std::sync::atomic::AtomicBool,
     /// Highest source WAL LSN observed on this source (0 when unknown).
     source_lsn_ceiling: std::sync::atomic::AtomicU64,
     /// Checked before every mutating attempt to fence retries and split halves
@@ -264,16 +266,79 @@ pub(crate) fn check_index_write_body(
 
 pub(crate) type AuthObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
+#[derive(Debug)]
 pub(crate) enum BulkAttempt {
     Ok {
         permanent: Vec<(usize, String)>,
         /// Concrete `_index` names echoed by each bulk item response so an
         /// alias switched mid-request is claimed before the checkpoint moves.
         concrete_indices: Vec<String>,
+        /// True when the response also held a retryable item error and the
+        /// caller chose `halt`, so the permanent rejection wins immediately
+        /// without acknowledging any position or sending remaining slices.
+        incomplete: bool,
     },
     Split {
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkItemError {
+    Auth,
+    Transient,
+    PermanentDocument,
+}
+
+/// Classify a non-success bulk item error into auth, transient cluster/index
+/// state, or a fault of the document itself. Only `PermanentDocument` halts
+/// immediately (or enters quarantine).
+fn classify_bulk_item_error(item_status: u64, error_type: &str) -> BulkItemError {
+    match error_type {
+        "security_exception" | "authorization_exception" | "authentication_exception" => {
+            return BulkItemError::Auth;
+        }
+        "index_closed_exception"
+        | "cluster_block_exception"
+        | "index_not_found_exception"
+        | "unavailable_shards_exception"
+        | "es_rejected_execution_exception"
+        | "circuit_breaking_exception"
+        | "timeout_exception"
+        | "process_cluster_event_timeout_exception"
+        | "master_not_discovered_exception"
+        | "node_not_connected_exception"
+        | "no_shard_available_action_exception"
+        | "shard_lock_obtain_failed_exception"
+        | "snapshot_in_progress_exception"
+        | "primary_shard_not_active_exception" => {
+            return BulkItemError::Transient;
+        }
+        "mapper_parsing_exception"
+        | "strict_dynamic_mapping_exception"
+        | "document_parsing_exception"
+        | "illegal_argument_exception"
+        | "mapper_illegal_argument_exception"
+        | "mapper_exception"
+        | "parsing_exception"
+        | "json_parse_exception"
+        | "x_content_parse_exception"
+        | "number_format_exception"
+        | "date_time_parse_exception"
+        | "max_bytes_length_exceeded_exception"
+        | "document_source_missing_exception" => {
+            return BulkItemError::PermanentDocument;
+        }
+        _ => {}
+    }
+    match item_status {
+        401 | 403 => BulkItemError::Auth,
+        408 | 429 | 500..=599 => BulkItemError::Transient,
+        413 => BulkItemError::PermanentDocument,
+        // Unrecognised 4xx on a bulk item defaults to transient so an
+        // unexpected cluster/index state never halts or quarantines a good doc.
+        _ => BulkItemError::Transient,
+    }
 }
 
 fn bulk_split_reason(status: u16, body: &Value) -> String {
@@ -816,6 +881,7 @@ pub(crate) fn parse_bulk_response(
     body: &Value,
     ops: &[LsnOp],
     source_lsn_ceiling: u64,
+    halt_on_rejection: bool,
 ) -> Result<BulkAttempt, CoreError> {
     let expected = ops.len();
     if status == 400 || status == 413 {
@@ -843,7 +909,7 @@ pub(crate) fn parse_bulk_response(
         )));
     }
 
-    let mut retryable = false;
+    let mut retryable_reason: Option<String> = None;
     let mut permanent = Vec::new();
     let mut concrete_indices: Vec<String> = Vec::new();
     for (nth, item) in items.iter().enumerate() {
@@ -888,21 +954,7 @@ pub(crate) fn parse_bulk_response(
             concrete_indices.push(real_idx.to_string());
         }
         let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
-        if item_status == 401 || item_status == 403 {
-            return Err(CoreError::SinkAuth(format!(
-                "bulk item {nth} failed with http {item_status}: {entry}"
-            )));
-        } else if item_status == 408 || item_status == 429 || (500..600).contains(&item_status) {
-            retryable = true;
-        } else if item_status == 413 {
-            let reason = match entry["error"]["reason"].as_str() {
-                Some(reason) => format!("{error_type}: {reason}"),
-                None => "http 413: payload too large".to_string(),
-            };
-            permanent.push((nth, reason));
-        } else if let Some(reason) = require_alias_refusal(entry) {
-            permanent.push((nth, reason));
-        } else if item_status == 409 && error_type == "version_conflict_engine_exception" {
+        if item_status == 409 && error_type == "version_conflict_engine_exception" {
             let doc_id = entry["_id"].as_str().unwrap_or("?");
             let reason = entry["error"]["reason"].as_str().unwrap_or("?");
             if !is_versioned {
@@ -938,26 +990,63 @@ pub(crate) fn parse_bulk_response(
                 "{} was already absent",
                 entry["_id"].as_str().unwrap_or("?")
             );
-        } else if (400..500).contains(&item_status) {
-            let reason = match entry["error"]["reason"].as_str() {
-                Some(reason) => format!("{error_type}: {reason}"),
-                None => format!("http {item_status}"),
-            };
+        } else if let Some(reason) = require_alias_refusal(entry) {
             permanent.push((nth, reason));
+        } else if (400..600).contains(&item_status) {
+            match classify_bulk_item_error(item_status, error_type) {
+                BulkItemError::Auth => {
+                    return Err(CoreError::SinkAuth(format!(
+                        "bulk item {nth} failed with http {item_status}: {entry}"
+                    )));
+                }
+                BulkItemError::Transient => {
+                    if retryable_reason.is_none() {
+                        retryable_reason = Some(match entry["error"]["reason"].as_str() {
+                            Some(reason) => {
+                                format!("bulk item http {item_status} {error_type}: {reason}")
+                            }
+                            None => format!("bulk item http {item_status} {error_type}"),
+                        });
+                    }
+                }
+                BulkItemError::PermanentDocument => {
+                    let reason = match entry["error"]["reason"].as_str() {
+                        Some(reason) => format!("{error_type}: {reason}"),
+                        None if item_status == 413 => "http 413: payload too large".to_string(),
+                        None => format!("http {item_status} {error_type}"),
+                    };
+                    permanent.push((nth, reason));
+                }
+            }
         } else if !(200..300).contains(&item_status) {
             return Err(CoreError::Sink(format!(
                 "bulk item {nth} returned unexpected status {item_status}: {entry}"
             )));
         }
     }
-    if retryable {
-        return Err(CoreError::SinkTransient(
-            "item-level 408/429/5xx in bulk response".into(),
-        ));
+    if let Some(why) = retryable_reason {
+        if halt_on_rejection && !permanent.is_empty() {
+            return Ok(BulkAttempt::Ok {
+                permanent,
+                concrete_indices,
+                incomplete: true,
+            });
+        }
+        let msg = if permanent.is_empty() {
+            why
+        } else {
+            format!(
+                "{why} (batch also had {} permanent rejection(s), first: {})",
+                permanent.len(),
+                permanent[0].1
+            )
+        };
+        return Err(CoreError::SinkTransient(msg));
     }
     Ok(BulkAttempt::Ok {
         permanent,
         concrete_indices,
+        incomplete: false,
     })
 }
 
@@ -1481,6 +1570,7 @@ impl OpenSearchSink {
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
             auth_observer: Mutex::new(None),
+            halt_on_rejection: std::sync::atomic::AtomicBool::new(true),
             source_lsn_ceiling: std::sync::atomic::AtomicU64::new(0),
             write_guard: Mutex::new(None),
             index_claimer: Mutex::new(None),
@@ -2083,7 +2173,7 @@ impl OpenSearchSink {
             ]))
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(http_transport_err)?;
         match exists.status_code().as_u16() {
             200..=299 => return Ok(()),
             404 => {}
@@ -2104,7 +2194,7 @@ impl OpenSearchSink {
             }))
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(http_transport_err)?;
         check_created(resp, "create rejects index").await
     }
 
@@ -2161,7 +2251,10 @@ impl OpenSearchSink {
             .source_lsn_ceiling
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(ceiling);
-        parse_bulk_response(status, &body, batch, ceiling)
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
+        parse_bulk_response(status, &body, batch, ceiling, halt_on_rejection)
     }
 
     async fn bulk_with_retry(
@@ -2182,14 +2275,18 @@ impl OpenSearchSink {
                 BulkAttempt::Ok {
                     permanent: part,
                     concrete_indices,
+                    incomplete,
                 } => {
-                    if !concrete_indices.is_empty() {
+                    if !concrete_indices.is_empty() && !incomplete {
                         let claimer = lock(&self.index_claimer).clone();
                         if let Some(claimer) = claimer {
                             claimer(concrete_indices).await?;
                         }
                     }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
+                    if incomplete {
+                        return Ok((None, permanent));
+                    }
                 }
                 BulkAttempt::Split { .. } if slice.len() > 1 => {
                     let mid = slice.len() / 2;
@@ -2278,6 +2375,10 @@ fn is_retryable(e: &CoreError) -> bool {
 
 fn http_err(e: opensearch::Error) -> CoreError {
     CoreError::Sink(format!("http request failed: {}", format_error_chain(&e)))
+}
+
+fn http_transport_err(e: opensearch::Error) -> CoreError {
+    CoreError::SinkTransient(format!("http request failed: {e}"))
 }
 
 /// A create that lost a race is a create that succeeded.
@@ -2862,6 +2963,11 @@ impl Sink for OpenSearchSink {
 
     fn set_auth_error_observer(&self, observer: AuthObserver) {
         *lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_halt_on_rejection(&self, halt: bool) {
+        self.halt_on_rejection
+            .store(halt, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_write_guard(&self, guard: WriteGuard) {
@@ -3589,7 +3695,7 @@ impl Sink for OpenSearchSink {
                     .body(reject_doc(r))
                     .send()
                     .await
-                    .map_err(http_err)?;
+                    .map_err(http_transport_err)?;
                 check_json_status(resp, &format!("quarantine {}/{}", r.index, r.doc_id)).await
             })
             .await?;
@@ -3611,7 +3717,7 @@ impl Sink for OpenSearchSink {
             ]))
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(http_transport_err)?;
         // Nothing has ever been quarantined, which is not the same as an error
         match exists.status_code().as_u16() {
             200..=299 => {}
@@ -3629,7 +3735,7 @@ impl Sink for OpenSearchSink {
             ]))
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(http_transport_err)?;
         let (status, body) = read_opensearch_response(resp, "refresh rejects index").await?;
         check_refresh_body(status, "refresh rejects index", &body)?;
         let resp = self
@@ -3643,7 +3749,7 @@ impl Sink for OpenSearchSink {
             }))
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(http_transport_err)?;
         let (status, body) = read_opensearch_response(resp, "list rejects").await?;
         let hits = check_search_body(status, "list rejects", &body)?;
         let total = body["hits"]["total"]["value"]
@@ -6664,7 +6770,9 @@ mod retry_tests {
                 }
             }]
         });
-        assert!(parse_bulk_response(200, &wrong_id, std::slice::from_ref(&upsert_v1), 0).is_err());
+        assert!(
+            parse_bulk_response(200, &wrong_id, std::slice::from_ref(&upsert_v1), 0, true).is_err()
+        );
         let matching = json!({
             "errors": true,
             "items": [{
@@ -6675,7 +6783,7 @@ mod retry_tests {
                 }
             }]
         });
-        assert!(parse_bulk_response(200, &matching, &[upsert_unversioned], 0).is_err());
+        assert!(parse_bulk_response(200, &matching, &[upsert_unversioned], 0, true).is_err());
         let wrong_action = json!({
             "errors": true,
             "items": [{
@@ -6687,10 +6795,17 @@ mod retry_tests {
             }]
         });
         assert!(
-            parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert_v1), 0).is_err()
+            parse_bulk_response(
+                200,
+                &wrong_action,
+                std::slice::from_ref(&upsert_v1),
+                0,
+                true
+            )
+            .is_err()
         );
         assert!(matches!(
-            parse_bulk_response(200, &matching, &[upsert_v1], 0),
+            parse_bulk_response(200, &matching, &[upsert_v1], 0, true),
             Ok(BulkAttempt::Ok { permanent, .. }) if permanent.is_empty()
         ));
     }
@@ -6723,30 +6838,42 @@ mod retry_tests {
             "errors": false,
             "items": [{"delete": {"_id": "99", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_both, std::slice::from_ref(&upsert), 0).is_err());
+        assert!(
+            parse_bulk_response(200, &wrong_both, std::slice::from_ref(&upsert), 0, true).is_err()
+        );
         let wrong_action = json!({
             "errors": false,
             "items": [{"delete": {"_id": "42", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert), 0).is_err());
+        assert!(
+            parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert), 0, true)
+                .is_err()
+        );
         let wrong_id = json!({
             "errors": false,
             "items": [{"index": {"_id": "99", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_id, &[upsert], 0).is_err());
+        assert!(parse_bulk_response(200, &wrong_id, &[upsert], 0, true).is_err());
         let wrong_absent_id = json!({
             "errors": true,
             "items": [{"delete": {"_id": "99", "status": 404, "result": "not_found"}}]
         });
         assert!(
-            parse_bulk_response(200, &wrong_absent_id, std::slice::from_ref(&delete), 0).is_err()
+            parse_bulk_response(
+                200,
+                &wrong_absent_id,
+                std::slice::from_ref(&delete),
+                0,
+                true
+            )
+            .is_err()
         );
         let matching_absent = json!({
             "errors": true,
             "items": [{"delete": {"_id": "42", "status": 404, "result": "not_found"}}]
         });
         assert!(matches!(
-            parse_bulk_response(200, &matching_absent, &[delete], 0),
+            parse_bulk_response(200, &matching_absent, &[delete], 0, true),
             Ok(BulkAttempt::Ok { permanent, .. }) if permanent.is_empty()
         ));
     }
@@ -7775,6 +7902,7 @@ mod retry_tests {
             }),
             std::slice::from_ref(&op),
             100,
+            true,
         );
         assert!(
             err.is_err(),
@@ -7797,11 +7925,181 @@ mod retry_tests {
             }),
             &[op],
             100,
+            true,
         );
         assert!(ok.is_ok());
         assert_eq!(
             parse_conflict_version("current document has a higher version [12345]"),
             Some(12345)
         );
+    }
+
+    #[test]
+    fn bulk_4xx_classifies_document_faults_apart_from_cluster_state() {
+        let op = |id: &str| LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: "docs".into(),
+                id: id.into(),
+                routing: None,
+                doc: json!({"id": id}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let single_err = |status: u64, err_type: &str| {
+            parse_bulk_response(
+                200,
+                &json!({
+                    "errors": true,
+                    "items": [{
+                        "index": {
+                            "_id": "1",
+                            "status": status,
+                            "error": {"type": err_type, "reason": "detail"}
+                        }
+                    }]
+                }),
+                &[op("1")],
+                0,
+                true,
+            )
+        };
+        // Cluster/index state errors must retry instead of halting or quarantining.
+        for (status, err_type) in [
+            (400, "index_closed_exception"),
+            (403, "cluster_block_exception"),
+            (404, "index_not_found_exception"),
+            (400, "some_future_state_error"),
+        ] {
+            assert!(
+                matches!(
+                    single_err(status, err_type),
+                    Err(CoreError::SinkTransient(_))
+                ),
+                "expected transient for {status} {err_type}"
+            );
+        }
+        assert!(matches!(
+            single_err(403, "security_exception"),
+            Err(CoreError::SinkAuth(_))
+        ));
+        // Document faults halt / enter quarantine.
+        for (status, err_type) in [
+            (400, "mapper_parsing_exception"),
+            (400, "strict_dynamic_mapping_exception"),
+            (400, "illegal_argument_exception"),
+            (413, "request_entity_too_large"),
+        ] {
+            assert!(
+                matches!(
+                    single_err(status, err_type),
+                    Ok(BulkAttempt::Ok { permanent, incomplete: false, .. }) if permanent.len() == 1
+                ),
+                "expected permanent rejection for {status} {err_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_permanent_and_429_halts_under_halt_and_retries_under_quarantine() {
+        let ops = vec![
+            LsnOp {
+                position: None,
+                op: DocumentOp::Upsert {
+                    index: "docs".into(),
+                    id: "1".into(),
+                    routing: None,
+                    doc: json!({"id": 1}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+            LsnOp {
+                position: None,
+                op: DocumentOp::Upsert {
+                    index: "docs".into(),
+                    id: "2".into(),
+                    routing: None,
+                    doc: json!({"id": 2}),
+                    version: Some(1),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+        ];
+        let body = json!({
+            "errors": true,
+            "items": [
+                {
+                    "index": {
+                        "_id": "1",
+                        "status": 400,
+                        "error": {"type": "mapper_parsing_exception", "reason": "bad field"}
+                    }
+                },
+                {
+                    "index": {
+                        "_id": "2",
+                        "status": 429,
+                        "error": {"type": "es_rejected_execution_exception", "reason": "queue full"}
+                    }
+                }
+            ]
+        });
+        assert!(matches!(
+            parse_bulk_response(200, &body, &ops, 0, true),
+            Ok(BulkAttempt::Ok { permanent, incomplete: true, .. }) if permanent.len() == 1 && permanent[0].0 == 0
+        ));
+        let err = parse_bulk_response(200, &body, &ops, 0, false)
+            .expect_err("quarantine must not acknowledge a batch with a 429 item");
+        assert!(matches!(err, CoreError::SinkTransient(_)));
+        assert!(
+            err.to_string().contains("mapper_parsing_exception"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_and_list_rejects_transport_errors_are_transient() {
+        // Point at a closed local port so send() fails at the transport layer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cfg = OpenSearchSinkConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            tls_verify: false,
+            retry: RetryPolicy::new(0, 1, None),
+            require_alias: false,
+        };
+        let sink = OpenSearchSink::new(cfg).unwrap();
+        assert!(matches!(
+            sink.list_rejects(10).await,
+            Err(CoreError::SinkTransient(_))
+        ));
+        let rej = Rejection {
+            index: "docs".into(),
+            doc_id: "1".into(),
+            reason: "mapper_parsing_exception".into(),
+            position: None,
+            source_table: None,
+            op: DocumentOp::Upsert {
+                index: "docs".into(),
+                id: "1".into(),
+                routing: None,
+                doc: json!({"id": 1}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        assert!(matches!(
+            sink.quarantine(&[rej]).await,
+            Err(CoreError::SinkTransient(_))
+        ));
     }
 }

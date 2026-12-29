@@ -380,6 +380,11 @@ pub trait Sink: Send + Sync {
     /// retry budget runs out.
     fn set_auth_error_observer(&self, _observer: AuthErrorObserver) {}
 
+    /// Tell sinks that support mixed bulk triage whether the configured policy
+    /// halts on permanent document rejections, so a known permanent rejection
+    /// beats an item-level retryable error in the same bulk response.
+    fn set_halt_on_rejection(&self, _halt: bool) {}
+
     /// Install a lease guard checked before every mutating request (including
     /// retry attempts and split halves), capping each request timeout to the
     /// remaining lease window. Required (no default) so wrapper sinks cannot

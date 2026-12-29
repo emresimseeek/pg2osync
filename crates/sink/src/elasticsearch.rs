@@ -33,6 +33,8 @@ pub struct ElasticsearchSink {
     require_alias: bool,
     /// Notified immediately on 401/403 responses and recovery during retries.
     auth_observer: Mutex<Option<crate::AuthObserver>>,
+    /// Whether the configured policy halts on permanent document rejections.
+    halt_on_rejection: std::sync::atomic::AtomicBool,
     /// Highest source WAL LSN observed on this source (0 when unknown).
     source_lsn_ceiling: std::sync::atomic::AtomicU64,
     /// Checked before every mutating attempt to fence retries and split halves
@@ -593,6 +595,7 @@ impl ElasticsearchSink {
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
             auth_observer: Mutex::new(None),
+            halt_on_rejection: std::sync::atomic::AtomicBool::new(true),
             source_lsn_ceiling: std::sync::atomic::AtomicU64::new(0),
             write_guard: Mutex::new(None),
             index_claimer: Mutex::new(None),
@@ -705,7 +708,7 @@ impl ElasticsearchSink {
                 req = req.header("Content-Type", "application/json").body(b);
             }
             let resp = req.send().await.map_err(|e| {
-                CoreError::Sink(format!(
+                CoreError::SinkTransient(format!(
                     "request failed: {}",
                     crate::format_reqwest_error(e)
                 ))
@@ -720,7 +723,7 @@ impl ElasticsearchSink {
             let text = resp
                 .text()
                 .await
-                .map_err(|e| CoreError::Sink(crate::format_reqwest_error(e)))?;
+                .map_err(|e| CoreError::SinkTransient(crate::format_reqwest_error(e)))?;
             let body = if is_head && text.trim().is_empty() {
                 Value::Null
             } else if (200..300).contains(&status) {
@@ -832,7 +835,10 @@ impl ElasticsearchSink {
             .source_lsn_ceiling
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(ceiling);
-        crate::parse_bulk_response(status, &body, batch, ceiling)
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::parse_bulk_response(status, &body, batch, ceiling, halt_on_rejection)
     }
 
     async fn bulk_with_retry(
@@ -854,14 +860,18 @@ impl ElasticsearchSink {
                 crate::BulkAttempt::Ok {
                     permanent: part,
                     concrete_indices,
+                    incomplete,
                 } => {
-                    if !concrete_indices.is_empty() {
+                    if !concrete_indices.is_empty() && !incomplete {
                         let claimer = crate::lock(&self.index_claimer).clone();
                         if let Some(claimer) = claimer {
                             claimer(concrete_indices).await?;
                         }
                     }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
+                    if incomplete {
+                        return Ok((None, permanent));
+                    }
                 }
                 crate::BulkAttempt::Split { .. } if slice.len() > 1 => {
                     let mid = slice.len() / 2;
@@ -987,6 +997,11 @@ impl Sink for ElasticsearchSink {
 
     fn set_auth_error_observer(&self, observer: crate::AuthObserver) {
         *crate::lock(&self.auth_observer) = Some(observer);
+    }
+
+    fn set_halt_on_rejection(&self, halt: bool) {
+        self.halt_on_rejection
+            .store(halt, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
