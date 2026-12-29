@@ -495,9 +495,8 @@ pub async fn run_sweeps_due(
                     find_shared_index_conflict(&own_key, stream_id, target, &meta_docs)
                 {
                     blocked_msg = Some(format!(
-                        "{reason}; upgrade the conflicting stream (or delete its checkpoint \
-                         document if it no longer exists) or give {table} an exclusive index, \
-                         then run `pg2osync reindex --table {table}`"
+                        "{reason}; upgrade the conflicting stream or give {table} an exclusive \
+                         index, then run `pg2osync reindex --table {table}`"
                     ));
                     break;
                 }
@@ -547,8 +546,7 @@ pub async fn run_sweeps_due(
                                     &fresh_meta,
                                 ) {
                                     blocked_msg = Some(format!(
-                                        "{reason}; upgrade the conflicting stream (or delete its \
-                                         checkpoint document if it no longer exists) or give \
+                                        "{reason}; upgrade the conflicting stream or give \
                                          {table} an exclusive index, then run `pg2osync reindex \
                                          --table {table}`"
                                     ));

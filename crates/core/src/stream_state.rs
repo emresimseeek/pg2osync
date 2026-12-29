@@ -777,8 +777,8 @@ pub fn find_shared_index_conflict(
         if !known_streams_with_indices.contains(&stem) {
             return Some(format!(
                 "foreign stream {src}/{stream} has a checkpoint with no indices list (likely 2.0.1); \
-                 upgrade it — or, if that pipeline no longer exists, delete checkpoint document \
-                 {key:?} from the checkpoint store — so {index:?} can be swept safely"
+                 upgrade it — or, only after confirming that pipeline is gone for good, delete \
+                 checkpoint document {key:?} from the checkpoint store — so {index:?} can be swept safely"
             ));
         }
     }
@@ -1920,8 +1920,30 @@ mod tests {
                 json!({ "schema_version": 3, "indices": ["orders*"] }),
             ),
         ];
-        assert!(find_shared_index_conflict(&own_key, &own, "orders", &docs).is_some());
+        let overlap = find_shared_index_conflict(&own_key, &own, "orders", &docs)
+            .expect("overlapping stream must block sweep");
+        assert!(
+            !overlap.contains("delete checkpoint"),
+            "real overlap must not advise deleting a checkpoint: {overlap}"
+        );
         assert!(find_shared_index_conflict(&own_key, &own, "users", &docs).is_none());
+
+        let docs_missing_indices = vec![
+            (
+                own_key.clone(),
+                json!({ "schema_version": 3, "indices": ["orders"] }),
+            ),
+            (
+                "stream-state-postgres-slot_c".into(),
+                json!({ "schema_version": 3 }),
+            ),
+        ];
+        let missing = find_shared_index_conflict(&own_key, &own, "orders", &docs_missing_indices)
+            .expect("missing indices list must block sweep");
+        assert!(
+            !missing.contains("delete checkpoint"),
+            "missing stream-state indices list must not advise deleting a checkpoint: {missing}"
+        );
 
         let docs_201 = vec![
             (
@@ -1936,8 +1958,10 @@ mod tests {
         let conflict = find_shared_index_conflict(&own_key, &own, "orders", &docs_201)
             .expect("legacy foreign checkpoint must block sweep");
         assert!(
-            conflict.contains("postgres-slot_old") && conflict.contains("delete checkpoint"),
-            "conflict message must name the checkpoint document to delete: {conflict}"
+            conflict.contains("postgres-slot_old")
+                && conflict.contains("gone for good")
+                && conflict.contains("delete checkpoint"),
+            "conflict message must name the checkpoint document and warn first: {conflict}"
         );
     }
 

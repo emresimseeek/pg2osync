@@ -362,8 +362,9 @@ you to restore metadata or run `pg2osync reindex`.
   has no `indices` list, so after a failover another stream sharing the
   checkpoint store cannot prove its target index is exclusive and blocks its
   version-border sweep naming that checkpoint document. Upgrade the other
-  pipeline if it is still running; if it was removed, delete its stale
-  checkpoint document from the checkpoint store (on OpenSearch/Quorix:
+  pipeline if it is still running; only after confirming that the old pipeline
+  is gone for good, delete its stale checkpoint document from the checkpoint
+  store (on OpenSearch/Quorix:
   `curl -XDELETE "$TARGET_URL/.pg2osync_meta/_doc/<checkpoint-key>"`) so the
   sweep can finish on the next start.
 
