@@ -1083,11 +1083,19 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
         None
     };
 
-    let readded_non_empty: Option<String> = obs
-        .configured_tables
-        .iter()
-        .find(|(t, idx)| !state.tables.contains_key(t) && obs.non_empty_indices.contains(idx))
-        .map(|(t, idx)| format!("table {t} added into non-empty index {idx}"));
+    // Tables from an unfinished initial load (generation 0 with no table
+    // marked loaded yet) or an active recovery generation are not newly
+    // re-added (B4): a concurrent stream row or shared index can make them
+    // non-empty before their own load progress document exists.
+    let initial_load_in_progress = state.generation == 0 && state.tables.is_empty();
+    let readded_non_empty: Option<String> = if recovering_same_gen || initial_load_in_progress {
+        None
+    } else {
+        obs.configured_tables
+            .iter()
+            .find(|(t, idx)| !state.tables.contains_key(t) && obs.non_empty_indices.contains(idx))
+            .map(|(t, idx)| format!("table {t} added into non-empty index {idx}"))
+    };
 
     let mut bump_reasons: Vec<String> = Vec::new();
     let mut is_continuity_loss = false;
@@ -1483,6 +1491,104 @@ mod tests {
                 assert_eq!(next_state.generation, 0);
                 assert_eq!(next_state.version_base, 0);
                 assert!(!sweep_due);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initial_load_halt_with_non_empty_unstarted_table_keeps_generation_zero() {
+        let cfg = DecisionConfig::default();
+        // First start persisted accepted_slot_lsn before the initial load hit a
+        // permanent rejection; no table has finished loading yet, and a
+        // concurrent WAL row or shared index left the second table's index
+        // non-empty before its progress document existed.
+        let mut st = StreamState::new();
+        st.identity = Some(id("sys1", 1));
+        st.accepted_slot_lsn = Some(100);
+        let obs = Observation {
+            checkpoint_lsn: None,
+            current_wal_lsn: Some(120),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(100, 100, 120),
+            configured_tables: tables(&[
+                ("public.items_rich", "items_rich"),
+                ("public.items_simple", "items_simple"),
+            ]),
+            non_empty_indices: vec!["items_simple".into()],
+            now_epoch: 1000,
+            ..Default::default()
+        };
+        match decide(&st, &obs, &cfg) {
+            Decision::Run {
+                next_state,
+                tables_to_load,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(
+                    next_state.generation, 0,
+                    "unfinished initial load must not start a new generation"
+                );
+                assert_eq!(next_state.version_base, 0);
+                assert!(!sweep_due);
+                assert_eq!(
+                    tables_to_load,
+                    vec!["public.items_rich", "public.items_simple"]
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn active_recovery_with_non_empty_unstarted_table_keeps_current_generation() {
+        let cfg = DecisionConfig::default();
+        let mut st = StreamState::new();
+        st.generation = 1;
+        st.version_base = BASE_MARGIN;
+        st.identity = Some(id("sys1", 1));
+        st.accepted_slot_lsn = Some(100);
+        st.active_recovery = Some(ActiveRecovery {
+            generation: 1,
+            start_lsn: Some(100),
+            slot_name: Some("slot_a".into()),
+            timeline_id: Some(1),
+        });
+        st.sweeps_due.insert(
+            "public.items_simple".into(),
+            SweepDue {
+                border: BASE_MARGIN,
+                reason: "slot lost".into(),
+                blocked: None,
+                single_table: false,
+            },
+        );
+        let obs = Observation {
+            checkpoint_lsn: None,
+            current_wal_lsn: Some(100),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(100, 100, 100),
+            slot_name: Some("slot_a".into()),
+            configured_tables: tables(&[
+                ("public.items_rich", "items_rich"),
+                ("public.items_simple", "items_simple"),
+            ]),
+            non_empty_indices: vec!["items_simple".into()],
+            now_epoch: 1000,
+            ..Default::default()
+        };
+        match decide(&st, &obs, &cfg) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(
+                    next_state.generation, 1,
+                    "active recovery must not bump generation again on an unstarted table"
+                );
+                assert!(sweep_due);
             }
             other => panic!("expected Run, got {other:?}"),
         }
