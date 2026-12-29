@@ -17,7 +17,7 @@ rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/emresimseeek/pg2osync"
 authors = ["pg2osync contributors"]
-keywords = ["cdc", "postgresql", "mysql", "opensearch", "elasticsearch"]
+keywords = ["cdc", "postgresql", "mysql", "opensearch", "quorix", "elasticsearch"]
 categories = ["database", "command-line-utilities"]
 
 [workspace.dependencies]

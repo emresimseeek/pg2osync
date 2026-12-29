@@ -2752,10 +2752,6 @@ mod pipeline_tests {
             })
         }
 
-        fn can_quarantine(&self) -> bool {
-            true
-        }
-
         async fn quarantine(
             &self,
             rejected: &[pg2osync_core::sink::Rejection],
@@ -3995,9 +3991,6 @@ mod pipeline_tests {
 
         async fn health(&self) -> Result<Health, CoreError> {
             Ok(Health::Up)
-        }
-        fn can_quarantine(&self) -> bool {
-            false
         }
         async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
             Err(CoreError::Sink("no quarantine".into()))
@@ -7099,9 +7092,6 @@ mod pipeline_tests {
             async fn health(&self) -> Result<pg2osync_core::sink::Health, CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -7319,9 +7309,6 @@ mod pipeline_tests {
             }
             async fn health(&self) -> Result<pg2osync_core::sink::Health, CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,

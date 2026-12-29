@@ -7,9 +7,8 @@
 
 pg2osync keeps a search index in sync with a database, in real time, from one
 binary. It reads changes straight from the database's replication stream —
-PostgreSQL's WAL or MySQL's binlog — and writes them to OpenSearch, Quorix,
-Elasticsearch, Meilisearch, a pgvector table or Qdrant within milliseconds. No
-Logstash, no Kafka, no Redis, no JVM.
+PostgreSQL's WAL or MySQL's binlog — and writes them to OpenSearch, Quorix
+and Elasticsearch within milliseconds. No Logstash, no Kafka, no Redis, no JVM.
 
 ```sh
 export PG2OSYNC_SOURCE_URL="postgres://user:pass@db-host/mydb"
@@ -63,11 +62,8 @@ Installing it is in the
 - **Sources** — what [PostgreSQL](sources/postgresql.md) and
   [MySQL/MariaDB](sources/mysql.md) each need switched on, and how much of the
   server's behaviour leaks into the pipeline.
-- **Sinks** — [OpenSearch](sinks/opensearch.md), [Quorix](sinks/quorix.md),
-  [Elasticsearch](sinks/elasticsearch.md), [Meilisearch](sinks/meilisearch.md),
-  [PostgreSQL with pgvector](sinks/postgresql.md) and
-  [Qdrant](sinks/qdrant.md), including where they differ in what they can
-  guarantee.
+- **Sinks** — [OpenSearch](sinks/opensearch.md), [Quorix](sinks/quorix.md) and
+  [Elasticsearch](sinks/elasticsearch.md).
 - **[Deployment](deployment.md)** — Docker, Kubernetes, systemd, probes.
 - **[Kubernetes operator](operator.md)** — a `Pg2osync` per source database,
   reconciled into the deployment the page above describes.
@@ -109,10 +105,8 @@ not expressions) — if you need those, you want Kafka.
 | | Status |
 |---|---|
 | **PostgreSQL → OpenSearch** (logical replication) | ✅ full suite on every pull request (PostgreSQL 17, OpenSearch 2.19) |
+| PostgreSQL → Quorix 1.x | ✅ full suite nightly (Quorix 1.1.0) |
 | PostgreSQL → Elasticsearch 8.x | ✅ full suite nightly |
-| PostgreSQL → Meilisearch 1.x | ✅ smoke suite nightly (file-based checkpoint), [one known gap](compatibility.md) |
-| PostgreSQL → PostgreSQL with pgvector | ✅ full suite on every pull request (pgvector pg17); a table per section, bring-your-own-embedding |
-| PostgreSQL → Qdrant 1.x | ✅ suite of its own nightly (Qdrant v1.15); a collection per section, bring-your-own-embedding, the checkpoint in a state collection |
 | PostgreSQL-derived services | ✅ TimescaleDB and Supabase's image run the full suite nightly (plain tables; hypertables are not published); RDS, Aurora and Neon speak the same pgoutput and `validate` names each one's switch — CockroachDB is wire-compatible, not replication-compatible: [what is proven and what is argued](compatibility.md#postgresql-derived-services) |
 | **MySQL 8.0 / MariaDB 10.6+ → any of the above** | ✅ MySQL 8.0 on every pull request; MySQL 8.4 and MariaDB 10.6/11.8 nightly |
 | Consistent initial load, then live streaming | ✅ |
@@ -120,10 +114,8 @@ not expressions) — if you need those, you want Kafka.
 | Nested child collections (two levels) | ✅ PostgreSQL and MySQL/MariaDB; the parent document embeds child arrays, and each element may embed one more level of its own, resolved once per collection per transaction, with their own `columns` / `exclude_columns` projection, or `single = true` to embed a 1:1 relation as an object, or `flatten = true` with it to lift the element's columns onto the parent document |
 | Many-to-many children (`through`) | ✅ PostgreSQL and MySQL/MariaDB; a junction table is joined inside the same aggregation, and both the junction and the child are streamed |
 | Aggregate children (`aggregates`) | ✅ PostgreSQL and MySQL/MariaDB; a count from a child table lands on the parent document and is kept live by the same machinery, one grouped query per aggregate per transaction |
-| Vector columns on a pgvector target | ✅ bring-your-own-embedding: a vector the source database or the application produced is carried like any other column and orders a nearest-neighbour query in the target; the sink computes nothing |
-| Vectors on a Qdrant target | ✅ the collection's named vectors are the mapping: a document field of the same name becomes that vector and everything else becomes payload; a document id becomes a deterministic UUID point and is kept in the `_pg2osync_id` payload field; the sink computes nothing |
-| Parent-child as a join field (`join`) | ✅ OpenSearch and Elasticsearch; shared index, per-document routing, parent delete cascades to its children |
-| Per-document routing from a column (`routing = "tenant_id"`) | ✅ OpenSearch and Elasticsearch; co-locates a tenant on one shard; a changed value moves the document; non-key columns need `REPLICA IDENTITY FULL` |
+| Parent-child as a join field (`join`) | ✅ OpenSearch, Quorix and Elasticsearch; shared index, per-document routing, parent delete cascades to its children |
+| Per-document routing from a column (`routing = "tenant_id"`) | ✅ OpenSearch, Quorix and Elasticsearch; co-locates a tenant on one shard; a changed value moves the document; non-key columns need `REPLICA IDENTITY FULL` |
 | One index fed by several tables | ✅ each section declares an explicit id; reconcile refuses it, a TRUNCATE is skipped and counted |
 | A row chooses its index (`index = "events-{tenant}"`) | ✅ created on demand with your mapping; TRUNCATE clears the pattern; reconcile walks every matching index; old buckets expire through [ILM or ISM](configuration.md#retention) |
 | Column projection (`columns` / `exclude_columns`) | ✅ |

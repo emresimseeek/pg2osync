@@ -588,9 +588,6 @@ mod tests {
         async fn clear_lease(&self, _stream: &StreamId) -> Result<(), crate::error::CoreError> {
             Ok(())
         }
-        fn can_quarantine(&self) -> bool {
-            false
-        }
         async fn quarantine(
             &self,
             _rejected: &[crate::sink::Rejection],

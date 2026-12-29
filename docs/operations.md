@@ -203,7 +203,7 @@ needs no flag at all.
 | `resnapshot --table T` | Read one table again into its index, without reloading the rest |
 | `reconcile` | Name index documents whose row is gone; `--delete` removes them (PostgreSQL sources only) |
 | `rejects` | What the target refused, and `--replay` to submit it again |
-| `reindex --table T --alias A` | Rebuild the table's index under a fresh name and flip the alias onto it (a swap of the two names on Meilisearch, which has no aliases) |
+| `reindex --table T --alias A` | Rebuild the table's index under a fresh name and flip the alias onto it |
 | `switch-alias --alias A` | Point an alias at this config's index, atomically; refused while this stream's pipeline runs |
 | `drop-slot` | Drop the slot and publication when decommissioning |
 
@@ -575,10 +575,7 @@ scratch:
 
 ```sh
 # the document is named after the stream: <source>-<slot_name|server_id>
-curl -XDELETE "$OS/.pg2osync_meta/_doc/postgres-pg2osync"   # OpenSearch / Elasticsearch
-rm .pg2osync-state/checkpoint-postgres-pg2osync.json        # Meilisearch
-psql "$TARGET" -c \
-  "DELETE FROM pg2osync_state WHERE key = 'checkpoint-postgres-pg2osync'"  # PostgreSQL
+curl -XDELETE "$OS/.pg2osync_meta/_doc/postgres-pg2osync"
 ```
 
 **Source history expired** (WAL recycled, binlog purged). The next start detects
@@ -615,9 +612,8 @@ remove such a document. Stop the pipeline and rebuild the index with
 and use a smaller `load_chunk_rows` for the next `resnapshot`.
 
 `resnapshot` holds the stream lease, so the pipeline has to be stopped, for
-templated tables, when `index.gc_deletes` is unknown or shorter than two seconds,
-and on targets without delete tombstones such as PostgreSQL, Meilisearch, and
-Qdrant.
+templated tables and when `index.gc_deletes` is unknown or shorter than two
+seconds.
 
 One limit is shared by every writer that uses external versions: a bulk request
 that lost its connection, was repeated with success, and stayed queued inside the

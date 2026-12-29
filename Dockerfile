@@ -100,7 +100,7 @@ COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/licenses/pg2osync/
 COPY --from=pipeline-binary /build/pg2osync /usr/local/bin/pg2osync
 
 LABEL org.opencontainers.image.title="pg2osync" \
-      org.opencontainers.image.description="Real-time PostgreSQL/MySQL to OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector and Qdrant sync" \
+      org.opencontainers.image.description="Real-time PostgreSQL/MySQL to OpenSearch, Quorix and Elasticsearch sync" \
       org.opencontainers.image.source="https://github.com/emresimseeek/pg2osync" \
       org.opencontainers.image.licenses="Apache-2.0"
 

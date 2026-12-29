@@ -978,9 +978,6 @@ mod tests {
             ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -1167,9 +1164,6 @@ mod tests {
                 _: &pg2osync_core::checkpoint::StreamId,
             ) -> Result<(), pg2osync_core::CoreError> {
                 Ok(())
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,
@@ -1377,9 +1371,6 @@ mod tests {
                 _: &pg2osync_core::checkpoint::StreamId,
             ) -> Result<(), pg2osync_core::CoreError> {
                 Ok(())
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,

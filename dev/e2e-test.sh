@@ -484,9 +484,14 @@ check "an unreachable position times out" "$code" "408"
 say "12. crash recovery"
 sync_kill; sleep 1
 pg "INSERT INTO users (id,name,email) VALUES (8,'eve-during-downtime','eve@test.io');" > /dev/null
+# two transactions on one id: the replay coalesces them into one batch, where
+# the re-insert has to land after the delete
+pg "DELETE FROM users WHERE id=2;" > /dev/null
+pg "INSERT INTO users (id,name,email) VALUES (2,'bob-recreated','bob@test.io');" > /dev/null
 start_sync
 sleep 6; refresh
 check "row written while down is recovered" "$(os_field e2e_users 8 name)" "eve-during-downtime"
+check "row deleted and inserted again while down is present" "$(os_field e2e_users 2 name)" "bob-recreated"
 
 say "13. final consistency"
 check "row counts match" "$(pg "SELECT count(*) FROM users;")" "$(os_count e2e_users)"

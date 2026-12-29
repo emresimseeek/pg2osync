@@ -1,11 +1,8 @@
-//! Sink implementations: OpenSearch (reference), Elasticsearch, Meilisearch,
-//! PostgreSQL and Qdrant.
+//! Sink implementations: OpenSearch (reference, also used for Quorix) and
+//! Elasticsearch.
 
 pub mod elasticsearch;
 pub mod mapping;
-pub mod meilisearch;
-pub mod postgres;
-pub mod qdrant;
 
 use async_trait::async_trait;
 use opensearch::auth::Credentials;
@@ -1124,19 +1121,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, CoreError>>,
 {
-    retry_transient_observed(retry, None, attempt).await
-}
-
-pub(crate) async fn retry_transient_observed<T, F, Fut>(
-    retry: &RetryPolicy,
-    observer: Option<&AuthObserver>,
-    attempt: F,
-) -> Result<T, CoreError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, CoreError>>,
-{
-    retry_transient_guarded(retry, observer, None, attempt).await
+    retry_transient_guarded(retry, None, None, attempt).await
 }
 
 pub(crate) async fn retry_transient_guarded<T, F, Fut>(
@@ -1232,7 +1217,7 @@ impl OpenSearchSink {
                 "{} is an Amazon OpenSearch Serverless endpoint, which pg2osync does not \
                  support: every request to a collection must be signed with SigV4, and the \
                  service rejects the refresh and index-settings calls the pipeline needs. \
-                 Use a provisioned OpenSearch domain, Elasticsearch or Meilisearch",
+                 Use a provisioned OpenSearch, Quorix or Elasticsearch cluster",
                 cfg.url
             )));
         }
@@ -3349,10 +3334,6 @@ impl Sink for OpenSearchSink {
         Ok(())
     }
 
-    fn can_quarantine(&self) -> bool {
-        true
-    }
-
     async fn quarantine(&self, rejected: &[Rejection]) -> Result<(), CoreError> {
         if rejected.is_empty() {
             return Ok(());
@@ -4313,9 +4294,8 @@ mod tests {
 
     #[test]
     fn a_checkpoint_survives_the_json_text_every_sink_stores() {
-        // Meilisearch keeps the document in a file, PostgreSQL in jsonb,
-        // Qdrant in a payload and the search engines as _source: all of them
-        // hand back the serialized text, so the round trip goes through it
+        // Every sink hands back the serialized JSON text of `_source`, so the
+        // round trip goes through it.
         let text = serde_json::to_string(&checkpoint_doc(&checkpoint())).unwrap();
         let back: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(checkpoint_from_doc(&back), Some(checkpoint()));

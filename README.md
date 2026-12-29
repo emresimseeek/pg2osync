@@ -15,7 +15,7 @@
 </p>
 
 pg2osync reads changes straight from PostgreSQL's WAL or MySQL/MariaDB's binlog and writes them to
-OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector or Qdrant within milliseconds. One static
+OpenSearch, Quorix and Elasticsearch within milliseconds. One static
 binary, one TOML file — no Logstash, no Kafka, no Redis, no JVM.
 
 - PostgreSQL 15+, MySQL 8.0+ and MariaDB 10.6+ sources (including TimescaleDB and Supabase; see [compatibility](docs/compatibility.md))

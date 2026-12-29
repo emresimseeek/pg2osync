@@ -141,6 +141,21 @@ pub struct Invalid(pub String);
 /// readable by everyone with `get` on the resource and ends up in git.
 const CREDENTIAL_KEYS: [&str; 5] = ["password", "token", "api_key", "master_key", "secret"];
 
+fn check_target_flavor(file: &str, flavor: &str) -> Result<(), Invalid> {
+    match flavor {
+        "opensearch" | "elasticsearch" => Ok(()),
+        "meilisearch" | "qdrant" | "postgres" => Err(Invalid(format!(
+            "{file}: [target] flavor {flavor:?} was removed after 2.0.1; supported targets are \
+             OpenSearch, Quorix and Elasticsearch (flavor = \"opensearch\" or \"elasticsearch\"). \
+             Stay on 2.0.1 if you need {flavor}"
+        ))),
+        other => Err(Invalid(format!(
+            "{file}: [target] flavor {other:?} is not supported; supported targets are \
+             OpenSearch, Quorix and Elasticsearch (flavor = \"opensearch\" or \"elasticsearch\")"
+        ))),
+    }
+}
+
 fn valid_file_stem(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -265,12 +280,24 @@ impl ConfigTree {
                  listed under spec.secretRefs and name it with url_env"
             )));
         }
+        if let Some(target) = &self.target
+            && let Some(flavor) = target.get("flavor").and_then(Value::as_str)
+        {
+            check_target_flavor(file, flavor)?;
+        }
         // Parse extraConfig as TOML so quoted keys, escaped names, dotted
         // paths, and inline tables cannot bypass the credential checks.
         if let Some(extra) = &self.extra_config {
             let parsed: toml::Value = toml::from_str(extra)
                 .map_err(|e| Invalid(format!("{file}: extraConfig is not valid TOML: {e}")))?;
             check_toml_credentials(file, &parsed)?;
+            if let Some(flavor) = parsed
+                .get("target")
+                .and_then(|t| t.get("flavor"))
+                .and_then(toml::Value::as_str)
+            {
+                check_target_flavor(file, flavor)?;
+            }
         }
         Ok(())
     }
@@ -425,6 +452,33 @@ mod tests {
         let spec = spec(serde_json::json!({ "orders/eu": { "source": { "url_env": "A" } } }));
         let err = spec.files().expect_err("the key becomes a file name");
         assert!(err.0.contains("orders/eu.toml"), "{err}");
+    }
+
+    #[test]
+    fn removed_target_flavors_are_refused_with_version_and_supported_targets() {
+        for flavor in ["meilisearch", "qdrant", "postgres"] {
+            let structured = spec(serde_json::json!({
+                "orders": { "target": { "url": "http://t", "flavor": flavor } }
+            }));
+            let err = structured.files().expect_err(flavor);
+            assert!(err.0.contains(flavor), "{flavor}: {err}");
+            assert!(err.0.contains("2.0.1"), "{flavor}: {err}");
+            assert!(
+                err.0.contains("OpenSearch, Quorix and Elasticsearch"),
+                "{flavor}: {err}"
+            );
+
+            let extra = spec(serde_json::json!({
+                "orders": { "extraConfig": format!("[target]\nflavor = \"{flavor}\"\n") }
+            }));
+            let err = extra.files().expect_err(flavor);
+            assert!(err.0.contains(flavor), "{flavor}: {err}");
+            assert!(err.0.contains("2.0.1"), "{flavor}: {err}");
+            assert!(
+                err.0.contains("OpenSearch, Quorix and Elasticsearch"),
+                "{flavor}: {err}"
+            );
+        }
     }
 
     #[test]

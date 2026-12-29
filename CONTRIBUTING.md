@@ -54,7 +54,7 @@ crates/
 ├── source/        PostgreSQL: pgoutput decoder, catalog, poll fallback
 ├── source-mysql/  MySQL/MariaDB: wire protocol, binlog decoder, catalog
 ├── engine/        transaction buffering, batching, projections, metrics
-├── sink/          OpenSearch / Elasticsearch / Meilisearch / PostgreSQL / Qdrant writers
+├── sink/          OpenSearch (and Quorix) / Elasticsearch writers
 ├── tls/           TLS settings shared by every source
 ├── bin/           CLI and pipeline wiring
 └── operator/      the Kubernetes operator, a separate binary
@@ -76,23 +76,19 @@ tell you a change is red.
 It covers `fmt + clippy + unit tests`, the MSRV check, `e2e PostgreSQL to
 OpenSearch`, `e2e MySQL to OpenSearch`, `e2e several sources in one process`
 (both databases in one `run --config-dir`, which is where per-source metrics,
-health and isolation are proved), `e2e PostgreSQL to pgvector`, the container
+health and isolation are proved), the container
 image build, the helm
 lints, the book (`docs.yml`), your pull request title (`pr-title.yml`),
-`cargo audit` when a Cargo file moved, and the ten compatibility cells when
+`cargo audit` when a Cargo file moved, and the eight compatibility cells when
 CI would run them — that is, when you touched `.github/workflows/compat.yml`,
 `dev/e2e-*.sh`, a sink, the `Sink` contract, the operator or the `Dockerfile`.
 `--matrix` runs those cells anyway; `--no-matrix` skips
 them, which is worth it only when you know they cannot be affected. They are
 throwaway containers on ports of their own (PostgreSQL 15433, OpenSearch 9201,
-Elasticsearch 9202, Meilisearch 7701, Qdrant 6334, MySQL/MariaDB 13307), so the
+Elasticsearch 9202, MySQL/MariaDB 13307), so the
 dev stack keeps running beside them.
 
-The Meilisearch cell is advisory — `compat.yml` marks it `continue-on-error`
-while [#122](https://github.com/emresimseeek/pg2osync/issues/122) is open — so a
-failure there prints `!` and does not make your run red.
-
-Two other failures are known to be timing rather than breakage, and the
+Two failures are known to be timing rather than breakage, and the
 etiquette for both is the same: **re-run the job once before you start
 triaging**, and if it fails twice it is real. The first is the junction-DELETE
 assertion in `e2e MySQL to OpenSearch` — step 22, "a junction DELETE takes them
@@ -157,27 +153,11 @@ Deeper probes are not part of CI and stay manual:
 ./dev/soak.sh 4h                     # hours of sustained load with scheduled chaos, sampled and asserted
 ```
 
-`e2e-postgres-sink.sh` is the suite to run when the PostgreSQL sink changes.
-It is also where the sink conformance kit runs against that target; the same
-kit runs against OpenSearch as a step of the `e2e PostgreSQL to OpenSearch`
-job. Every target answers it, and answering it is what finishes a new sink:
-Elasticsearch and Meilisearch in the `sink conformance kit` job of
-`compat.yml` — one `cargo test` beside both containers, because their own
-cells run a prebuilt binary and would each have compiled the workspace for it
-— and Qdrant inside its own suite. So a change to `crates/core/src/testkit.rs`
-is answered by five targets, none of them the only witness.
-
-`e2e-qdrant.sh` is the suite to run when the Qdrant sink changes, and where the
-kit answers for that target. The full PostgreSQL suite cannot cover that
-target either — no mappings, no joins, no per-row collections — so this is
-where its load, its similarity search, its state collection and its versioned
-truncate are exercised.
-
-`e2e-meili-smoke.sh` is the suite to run when the Meilisearch sink changes.
-The full PostgreSQL suite cannot cover that target — it asserts over mappings,
-join fields and per-row indices, none of which Meilisearch has — so the smoke
-suite is the only place its load, its file checkpoint and its rebuild are
-exercised.
+The sink conformance kit (`crates/core/src/testkit.rs`) runs against OpenSearch
+as a step of the `e2e PostgreSQL to OpenSearch` job and against Elasticsearch in
+the `sink conformance kit` job of `compat.yml` (which runs a prebuilt binary in
+its own cell, so the kit lives in a job of its own). Answering it is what
+finishes a new sink.
 
 `failover-probe.sh` is separate because it is the only check that needs two
 servers: it promotes a replica and asserts that the stream resumes *and* that
@@ -219,15 +199,14 @@ request that crosses them will be sent back:
   binlog decoding in `crates/source-mysql`. No CDC framework dependency.
 - New targets implement `Sink`. The engine must never match on a sink kind.
   A new sink is not done until it answers `pg2osync_core::testkit` against a
-  live target; a check it cannot answer is gated in the trait (for example
-  `truncates_at_a_position` or a document the target refuses).
+  live target.
 - Delivery is at-least-once with idempotent writes: `_id` is the primary key,
   an id the configuration derives, or — for an `append_only` table — a content
   hash, so a replay overwrites rather than duplicates.
 - A partial transaction must never be visible as a complete one, and a
   position must never be acknowledged before the data is durable.
-- Checkpoint state lives in the target (a hidden index, a state table, or a
-  state file for Meilisearch), never in the source database.
+- Checkpoint state lives in the target (a hidden `.pg2osync_meta` index), never
+  in the source database.
 
 Design rationale lives in [docs/decisions.md](docs/decisions.md). If your
 change contradicts a recorded decision, update that document in the same pull

@@ -1700,10 +1700,6 @@ impl Sink for ElasticsearchSink {
         }
     }
 
-    fn can_quarantine(&self) -> bool {
-        true
-    }
-
     async fn quarantine(
         &self,
         rejected: &[pg2osync_core::sink::Rejection],

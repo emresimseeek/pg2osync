@@ -502,12 +502,7 @@ pub async fn run_sweeps_due(
                 }
             }
             if blocked_msg.is_none() && border.border() > 0 {
-                if !sink.orders_by_version() {
-                    blocked_msg = Some(format!(
-                        "target does not support version-border sweep; rebuild index \
-                         {cfg_idx} and restart"
-                    ));
-                } else if concrete.is_empty() {
+                if concrete.is_empty() {
                     let other_cfg_indices: Vec<&str> = configured
                         .iter()
                         .filter(|(t, _)| t != table)
@@ -1220,9 +1215,6 @@ mod tests {
             }
             Ok(false)
         }
-        fn can_quarantine(&self) -> bool {
-            false
-        }
         async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
             Ok(())
         }
@@ -1765,7 +1757,6 @@ mod tests {
             resolved_indices: None,
             checkpoint_generation: None,
             non_empty_indices: Vec::new(),
-            target_orders_by_version: true,
             rebuild_command: "reindex".into(),
             now_epoch: 10_000,
         };
@@ -1923,9 +1914,6 @@ mod tests {
             async fn clear_lease_if_owner(&self, s: &StreamId, r: &str) -> Result<bool, CoreError> {
                 self.0.clear_lease_if_owner(s, r).await
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -2029,7 +2017,6 @@ mod tests {
             resolved_indices: None,
             checkpoint_generation: None,
             non_empty_indices: Vec::new(),
-            target_orders_by_version: true,
             rebuild_command: "reindex".into(),
             now_epoch: 10_000,
         };
@@ -2112,7 +2099,6 @@ mod tests {
             resolved_indices: None,
             checkpoint_generation: None,
             non_empty_indices: Vec::new(),
-            target_orders_by_version: true,
             rebuild_command: "reindex".into(),
             now_epoch: 10_010,
         };
@@ -2166,7 +2152,6 @@ mod tests {
             resolved_indices: None,
             checkpoint_generation: None,
             non_empty_indices: Vec::new(),
-            target_orders_by_version: true,
             rebuild_command: "reindex".into(),
             now_epoch: 10_000,
         };

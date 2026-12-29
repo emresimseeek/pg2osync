@@ -361,8 +361,6 @@ pub async fn run_for(
         )
         .await;
     }
-    let swapped = alias_is_the_index(cfg);
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -404,14 +402,9 @@ pub async fn run_for(
     let lease_sink = run::build_sink(cfg, target_password)?;
     let left_hint = format!(
         "{fresh} is left as the load filled it and {index} is untouched; remove the rebuilt \
-         index with a {}",
-        delete_hint(swapped, &fresh)
+         index with a DELETE /{fresh}"
     );
-    let previous = if swapped {
-        fresh.clone()
-    } else {
-        index.clone()
-    };
+    let previous = index.clone();
     let fresh_for_run = fresh.clone();
     let prev_for_run = previous.clone();
     let index_for_run = index.clone();
@@ -481,8 +474,7 @@ pub async fn run_for(
                         "{fresh_for_run} holds {documents} document(s), which {qualified_owned} \
                          does not explain: {before} row(s) before the load, {after} after. Nothing \
                          was switched and {index_for_run} is untouched. Investigate, then remove \
-                         the rebuilt index with a {}",
-                        delete_hint(swapped, &fresh_for_run)
+                         the rebuilt index with a DELETE /{fresh_for_run}"
                     );
                 }
             }
@@ -499,41 +491,26 @@ pub async fn run_for(
             guarded.switch_alias(&alias_for_run, &fresh_for_run).await?;
             let elapsed = started.elapsed().as_secs_f64();
             if drop_old {
-                if !swapped {
-                    ensure_no_aliases_remain(guarded.as_ref(), &prev_for_run).await?;
-                }
+                ensure_no_aliases_remain(guarded.as_ref(), &prev_for_run).await?;
                 guarded.delete_index(&prev_for_run).await?;
             }
             Ok((documents, elapsed))
         },
     )
     .await?;
-    if swapped {
-        println!(
-            "{index} now holds the rebuilt documents ({documents} documents, {elapsed:.1}s); \
-             the ones it held before are now {fresh}"
-        );
-    } else {
-        println!("alias {alias} now points at {fresh} ({documents} documents, {elapsed:.1}s)");
-    }
+    println!("alias {alias} now points at {fresh} ({documents} documents, {elapsed:.1}s)");
     if drop_old {
         println!("{previous} deleted");
     }
     println!("Next:");
-    let mut step = 1;
-    if !swapped {
-        println!("  1. set index = \"{fresh}\" in [sync.{key}]");
-        step = 2;
-    }
+    println!("  1. set index = \"{fresh}\" in [sync.{key}]");
     println!(
-        "  {step}. start the pipeline again; the checkpoint did not move, so it replays \
+        "  2. start the pipeline again; the checkpoint did not move, so it replays \
          everything committed since the rebuild started"
     );
     if !drop_old {
         println!(
-            "  {}. once satisfied, delete the documents from before the rebuild: {}",
-            step + 1,
-            delete_hint(swapped, &previous)
+            "  3. once satisfied, delete the documents from before the rebuild: DELETE /{previous}"
         );
     }
     Ok(())
@@ -772,8 +749,8 @@ async fn count_all(sink: &dyn Sink, indices: &[String]) -> Result<u64> {
 ///
 /// Asked through [`refuse_unsupported`] itself, so advice that names the
 /// command can never name one the command then refuses. The alias is the one
-/// value each shape accepts: the section's own for a template, the index on a
-/// target whose alias is the index, and the operator's to choose otherwise.
+/// value each shape accepts: the section's own for a template, the index
+/// under `require_alias`, and the operator's to choose otherwise.
 /// Under `require_alias` the section's name is the only alias an operator
 /// could pass, and asking with it gets that refusal.
 pub(crate) fn rebuild_command(
@@ -784,7 +761,7 @@ pub(crate) fn rebuild_command(
     let index = tbl.index_name(key);
     let alias = if tbl.is_templated() {
         tbl.alias.clone().unwrap_or_else(|| "<alias>".into())
-    } else if alias_is_the_index(cfg) || cfg.target.require_alias {
+    } else if cfg.target.require_alias {
         index
     } else {
         "<alias>".into()
@@ -806,18 +783,6 @@ fn refuse_unsupported(
 ) -> Result<()> {
     let index = tbl.index_name(key);
     let index = index.as_str();
-    // A rebuild ends in an atomic switch of the name readers use, and this
-    // target has neither an alias namespace to move a pointer inside nor a
-    // swap that exchanges two names in one step. Refused rather than
-    // approximated with a rename: the window where the name resolves to
-    // nothing is exactly what a zero-downtime rebuild exists to avoid.
-    if cfg.target.flavor == "postgres" {
-        bail!(
-            "a rebuild switches the name readers use onto a freshly filled one in a single \
-             step, and a PostgreSQL target has no such step. Build the new table beside this \
-             one with a second instance of the whole config, then point your readers at it"
-        );
-    }
     if cfg.shared_indexes().contains(index) {
         let what = if cfg.is_join_index(index) {
             "is a join pair's index"
@@ -842,15 +807,7 @@ fn refuse_unsupported(
     if tbl.is_templated() {
         return refuse_templated(cfg, key, tbl, alias, drop_old);
     }
-    if alias_is_the_index(cfg) {
-        if alias != index {
-            bail!(
-                "--alias {alias}: this target has no aliases, so a rebuild swaps the fresh index \
-                 into the name readers already use, and that name is {index} for [sync.{key}]. \
-                 Any other value would build an index nothing reads"
-            );
-        }
-    } else if alias == index {
+    if alias == index {
         // With require_alias the section names the alias by construction —
         // validate proves it is one — so this is the *only* invocation an
         // operator could reach for, and it is still not one a rebuild can do:
@@ -882,12 +839,6 @@ fn refuse_templated(
     alias: &str,
     drop_old: bool,
 ) -> Result<()> {
-    if !matches!(cfg.target.flavor.as_str(), "opensearch" | "elasticsearch") {
-        bail!(
-            "[sync.{key}] chooses its index per row, which only OpenSearch and Elasticsearch \
-             targets support"
-        );
-    }
     let Some(configured) = &tbl.alias else {
         bail!(
             "[sync.{key}] chooses its index per row and has no alias: a rebuild fills a fresh \
@@ -922,27 +873,6 @@ fn refuse_templated(
         );
     }
     Ok(())
-}
-
-/// Whether the name readers use is an index of the target rather than a pointer
-/// to one.
-///
-/// Meilisearch has no alias namespace: `switch_alias` there exchanges the
-/// contents of the two names, so the live index uid *is* the alias, and after
-/// the swap the fresh name holds the documents from before the rebuild. Nothing
-/// about the rebuild itself changes — only which name `--alias` may be, which
-/// name holds the rollback, and what there is left to do afterwards.
-fn alias_is_the_index(cfg: &AppConfig) -> bool {
-    cfg.target.flavor == "meilisearch"
-}
-
-/// How a reader of a printed message would remove `index` by hand.
-fn delete_hint(swapped: bool, index: &str) -> String {
-    if swapped {
-        format!("DELETE /indexes/{index}")
-    } else {
-        format!("DELETE /{index}")
-    }
 }
 
 /// Refuse unless the stream's replication slot is inactive.
@@ -1385,24 +1315,6 @@ mod tests {
     }
 
     #[test]
-    fn where_the_alias_is_the_index_only_that_name_is_accepted() {
-        let plain = "[sync.users]\ntable = \"public.users\"\nindex = \"users\"\n";
-        let meili = toml::from_str::<AppConfig>(&format!(
-            "[source]\nurl = \"postgres://u@h/db\"\n\
-             [target]\nurl = \"http://t\"\nflavor = \"meilisearch\"\n{plain}"
-        ))
-        .expect("parses");
-        let err = refuse_unsupported(&meili, "users", &meili.sync["users"], "live", false)
-            .expect_err("refused");
-        assert!(err.to_string().contains("nothing reads"), "{err}");
-        // and the value the other targets refuse is the only one this one takes
-        refuse_unsupported(&meili, "users", &meili.sync["users"], "users", false)
-            .expect("the live index uid is the name a swap moves the documents into");
-        assert_eq!(delete_hint(true, "users-1"), "DELETE /indexes/users-1");
-        assert_eq!(delete_hint(false, "users-1"), "DELETE /users-1");
-    }
-
-    #[test]
     fn an_alias_that_is_the_index_is_refused() {
         let plain = "[sync.users]\ntable = \"public.users\"\nindex = \"users\"\n";
         let cfg = config(plain);
@@ -1587,30 +1499,6 @@ mod tests {
     }
 
     #[test]
-    fn a_templated_rebuild_needs_a_target_that_creates_indices_on_demand() {
-        let meili = toml::from_str::<AppConfig>(
-            "[source]\nurl = \"postgres://u@h/db\"\n\
-             [target]\nurl = \"http://t\"\nflavor = \"meilisearch\"\n\
-             [sync.events]\ntable = \"public.events\"\nindex = \"events-{tenant}\"\n\
-             alias = \"{tenant}-live\"\n",
-        )
-        .expect("parses");
-        let err = refuse_unsupported(
-            &meili,
-            "events",
-            &meili.sync["events"],
-            "{tenant}-live",
-            false,
-        )
-        .expect_err("refused");
-        assert!(
-            err.to_string()
-                .contains("only OpenSearch and Elasticsearch"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn a_count_is_accepted_only_where_the_source_explains_it() {
         assert_eq!(verdict(100, 100, 100, false), Verdict::Exact);
         assert_eq!(verdict(100, 103, 101, false), Verdict::WithinDrift);
@@ -1686,9 +1574,6 @@ mod tests {
                 _: &str,
             ) -> Result<Vec<(String, String)>, pg2osync_core::CoreError> {
                 Ok(self.0.clone())
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,

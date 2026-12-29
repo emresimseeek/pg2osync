@@ -23,70 +23,40 @@ so a regression there would ship unnoticed.
 | [Quorix](sinks/quorix.md) | 1.1.0 | nightly, full suite |
 | Elasticsearch | 8.19.20 | nightly, full suite |
 | Elasticsearch | 7.x | not tested, known gaps |
-| pgvector | pg17 (PostgreSQL 17) | every pull request |
-| pgvector | other PostgreSQL majors | not tested |
-| Meilisearch | v1.53.1 | nightly, smoke suite only |
-| Qdrant | v1.15.1 | nightly, suite of its own |
-| Qdrant | other 1.x | not tested |
 
 ## What the nightly suite runs
 
 `.github/workflows/compat.yml` builds the release binary once and hands it to
-every cell. Three scripts do the work:
+every cell. Two scripts do the work:
 
 - `dev/e2e-test.sh` — the full PostgreSQL suite. `TARGET_FLAVOR` picks
   OpenSearch (also used for Quorix) or Elasticsearch; everything else is identical, because the two
   differ only in REST dialect details the sink hides.
 - `dev/e2e-mysql-test.sh` — the full MySQL/MariaDB suite. `MYSQL_CLIENT`
   picks the client binary the container ships.
-- `dev/e2e-meili-smoke.sh` — Meilisearch. Not the full suite: that one
-  asserts over mappings, join fields and per-row indices, none of which
-  Meilisearch has. The smoke suite covers the initial load, live
-  INSERT/UPDATE/DELETE, the file-based checkpoint resuming after a restart,
-  and a `reindex` swapping a rebuilt index into the live name.
-
-- `dev/e2e-qdrant.sh` — Qdrant, for the same reason: no mappings, no joins, no
-  per-row collections. It covers the initial load, live INSERT/UPDATE/DELETE, an
-  embedding the source produced answering a similarity search, a fanned list
-  that really deletes the elements it drops, a `kill -9` resuming from the state
-  collection, `TRUNCATE` at a position, the refusal of an OpenSearch-only
-  option, and the sink conformance kit with only the index-template checks
-  skipped. That last section
-  is a `cargo test`, which is why this cell needs a toolchain where the others
-  need only the binary.
-
-A fifth script, `dev/e2e-postgres-sink.sh`, runs on every pull request rather
-than nightly: the PostgreSQL target is exercised by the `e2e PostgreSQL to
-pgvector` job in `ci.yml`, so it has no cell here.
 
 Beside the cells there is one job that runs no script at all. `sink
-conformance kit` starts an Elasticsearch and a Meilisearch side by side and
-runs the kit against both in a single `cargo test`: the kit is a test rather
-than a section of a suite, and the two cells above run a prebuilt binary, so
-asking them for it would have compiled the workspace once per cell for what
-compiles once here. With OpenSearch and pgvector answering it on every pull
-request and Qdrant inside its own cell, all five targets answer the same
-contract.
+conformance kit` starts an Elasticsearch and runs the kit against it in a
+single `cargo test`: the kit is a test rather than a section of the suite, and
+the Elasticsearch cell runs a prebuilt binary. With OpenSearch answering it on
+every pull request, the targets answer the same contract.
 
 No cell is marked advisory. One with a known gap would be, and kept red
-rather than trimmed, because the gap is the finding. The Meilisearch cell was advisory
-until the sink could start twice against one index
-([#122](https://github.com/emresimseeek/pg2osync/issues/122)), and the
-Elasticsearch cell until the last write it could not make went green: a
-section pointed at an alias, which `require_alias` makes the normal shape,
-halted before its first write
-([#178](https://github.com/emresimseeek/pg2osync/issues/178)).
+rather than trimmed, because the gap is the finding. The Elasticsearch cell was
+advisory until the last write it could not make went green: a section pointed
+at an alias, which `require_alias` makes the normal shape, halted before its
+first write ([#178](https://github.com/emresimseeek/pg2osync/issues/178)).
 
 The matrix also runs on a pull request that touches the workflow, those
 scripts, a sink crate or the `Sink` contract, so the change that would break it
 is tested before the night it would be reported — and a sink change is answered
 by the cells that are the only witness of that target.
 
-`./dev/ci-local.sh` runs the same ten cells and that job on your machine, and
+`./dev/ci-local.sh` runs the same eight cells and that job on your machine, and
 runs them automatically for exactly the changes a pull request would;
 `--matrix` forces them. Each cell is a throwaway container on a port of its
-own — PostgreSQL 15433, OpenSearch 9201, Elasticsearch 9202, Meilisearch 7701,
-Qdrant 6334, MySQL/MariaDB 13307 — so the dev stack on 15432/9200/13306 keeps
+own — PostgreSQL 15433, OpenSearch 9201, Elasticsearch 9202, MySQL/MariaDB
+13307 — so the dev stack on 15432/9200/13306 keeps
 running beside it, and the containers are removed however the cell ends. Those
 ports are one set, so the cells go one at a time. `--isolated` gives every cell
 containers and ports of its own instead, which lets the run take two at a time

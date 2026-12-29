@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "pg2osync",
     version,
-    about = "Real-time PostgreSQL/MySQL to OpenSearch, Elasticsearch and Meilisearch sync"
+    about = "Real-time PostgreSQL/MySQL to OpenSearch, Quorix and Elasticsearch sync"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -207,10 +207,8 @@ enum Command {
         /// Qualified table name, as it appears in the config.
         #[arg(long, value_name = "SCHEMA.TABLE")]
         table: String,
-        /// The alias to point at the rebuilt index. On Meilisearch, which has
-        /// no aliases, this is the configured index itself: the rebuilt one is
-        /// swapped into that name. For a templated table, the section's
-        /// `alias` template, verbatim.
+        /// The alias to point at the rebuilt index. For a templated table, the
+        /// section's `alias` template, verbatim.
         #[arg(long)]
         alias: String,
         /// Delete whichever index is left holding the documents from before the
@@ -1686,12 +1684,6 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     fn set_auth_error_observer(&self, observer: pg2osync_core::sink::AuthErrorObserver) {
         self.inner.set_auth_error_observer(observer);
     }
-    fn can_quarantine(&self) -> bool {
-        self.inner.can_quarantine()
-    }
-    fn truncates_at_a_position(&self) -> bool {
-        self.inner.truncates_at_a_position()
-    }
     async fn quarantine(
         &self,
         rejections: &[pg2osync_core::sink::Rejection],
@@ -1831,12 +1823,6 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     }
     async fn is_alias(&self, name: &str) -> Result<bool, pg2osync_core::CoreError> {
         self.inner.is_alias(name).await
-    }
-    fn orders_by_version(&self) -> bool {
-        self.inner.orders_by_version()
-    }
-    fn supports_atomic_lease(&self) -> bool {
-        self.inner.supports_atomic_lease()
     }
     async fn read_state(
         &self,
@@ -2293,7 +2279,6 @@ async fn validate_source(cfg: config::AppConfig) -> Result<()> {
         }
         println!("✓ require_alias: every configured index is an alias");
     }
-    run::check_rejection_policy(&cfg, sink.as_ref())?;
     for note in run::embedded_children_with_own_section(&cfg)
         .into_iter()
         .chain(run::nested_amplification(&cfg))
