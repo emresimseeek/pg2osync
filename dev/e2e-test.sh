@@ -681,11 +681,15 @@ pg "INSERT INTO reject_probe VALUES (1, '100');" > /dev/null
 
 # halt is the default: no progress past the bad row, nothing recorded, and the
 # single-source process exits non-zero immediately without retrying.
+log_start=$(wc -l < "$LOG" | tr -d ' ')
 sync_spawn "$HCONFIG"
 halt_pid=$SYNC_PID
-sleep 5
-halts_before=$(grep -c "halting pipeline: permanent rejection" "$LOG" || true)
-retries_before=$(grep -c "source stream failed" "$LOG" || true)
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_status e2e_reject 1)" = "200" ] && break
+  sleep 1
+done
+check "first valid document loaded before testing halt" "$(os_status e2e_reject 1)" "200"
 pg "INSERT INTO reject_probe VALUES (2, 'not-a-number');" > /dev/null
 halt_exit=0
 for _ in $(seq 1 20); do
@@ -695,10 +699,11 @@ for _ in $(seq 1 20); do
   fi
   sleep 1
 done
-if [ "$(grep -c 'halting pipeline: permanent rejection' "$LOG" || true)" -gt "$halts_before" ]; then
-  ok "halt is the default: the refused document stops the pipeline, naming itself"
+halt_log=$(tail -n +"$((log_start + 1))" "$LOG")
+if [ "$(grep -c 'halting pipeline: permanent rejection' <<< "$halt_log" || true)" -eq 1 ]; then
+  ok "halt is the default: the refused document stops the pipeline once, naming itself"
 else
-  bad "a refused document did not halt the pipeline with on_permanent_rejection unset"
+  bad "expected exactly one permanent rejection halt line in the new process log"
 fi
 if [ "$halt_exit" -ne 0 ]; then
   ok "halt exits non-zero immediately (exit $halt_exit)"
@@ -706,11 +711,14 @@ else
   bad "pipeline did not exit non-zero on permanent rejection (exit $halt_exit)"
 fi
 check "halt did not retry the source stream" \
-  "$(grep -c "source stream failed" "$LOG" || true)" "$retries_before"
-if grep -q 'e2e_reject/2' "$LOG" && grep -q 'on_permanent_rejection = "halt"' "$LOG"; then
-  ok "final halt error names index/id and on_permanent_rejection"
+  "$(grep -c "source stream failed" <<< "$halt_log" || true)" "0"
+final_halt_line=$(grep -E 'source [^ ]+ halted:' <<< "$halt_log" || true)
+if [ "$(wc -l <<< "$final_halt_line" | tr -d ' ')" -eq 1 ] \
+  && grep -q 'e2e_reject/2' <<< "$final_halt_line" \
+  && grep -q 'on_permanent_rejection = "halt"' <<< "$final_halt_line"; then
+  ok "final halt error line names index/id and on_permanent_rejection"
 else
-  bad "final halt error missing index/id or on_permanent_rejection"
+  bad "final halt error line missing or incomplete: $final_halt_line"
 fi
 refresh
 check "the refused row is not indexed under halt" "$(os_status e2e_reject 2)" "404"
