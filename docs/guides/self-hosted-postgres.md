@@ -358,6 +358,14 @@ you to restore metadata or run `pg2osync reindex`.
   index** (`pg2osync reindex`). `v2.0.1` has no forward-schema check for
   `stream-state-*` and rejects raw-LSN writes against `version_base`-encoded
   documents as older (`version_conflict_engine_exception`).
+- **Checkpoints left by removed 2.0.1 pipelines:** a checkpoint written by 2.0.1
+  has no `indices` list, so after a failover another stream sharing the
+  checkpoint store cannot prove its target index is exclusive and blocks its
+  version-border sweep naming that checkpoint document. Upgrade the other
+  pipeline if it is still running; if it was removed, delete its stale
+  checkpoint document from the checkpoint store (on OpenSearch/Quorix:
+  `curl -XDELETE "$TARGET_URL/.pg2osync_meta/_doc/<checkpoint-key>"`) so the
+  sweep can finish on the next start.
 
 To reload an already-completed table by hand, rebuild it into a new index and
 switch the alias:

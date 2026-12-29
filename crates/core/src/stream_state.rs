@@ -777,7 +777,8 @@ pub fn find_shared_index_conflict(
         if !known_streams_with_indices.contains(&stem) {
             return Some(format!(
                 "foreign stream {src}/{stream} has a checkpoint with no indices list (likely 2.0.1); \
-                 upgrade it so {index:?} can be swept safely"
+                 upgrade it — or, if that pipeline no longer exists, delete checkpoint document \
+                 {key:?} from the checkpoint store — so {index:?} can be swept safely"
             ));
         }
     }
@@ -1932,7 +1933,12 @@ mod tests {
                 json!({ "source": "postgres", "slot_name": "slot_old", "schema_version": 3 }),
             ),
         ];
-        assert!(find_shared_index_conflict(&own_key, &own, "orders", &docs_201).is_some());
+        let conflict = find_shared_index_conflict(&own_key, &own, "orders", &docs_201)
+            .expect("legacy foreign checkpoint must block sweep");
+        assert!(
+            conflict.contains("postgres-slot_old") && conflict.contains("delete checkpoint"),
+            "conflict message must name the checkpoint document to delete: {conflict}"
+        );
     }
 
     #[test]
