@@ -75,6 +75,10 @@ resources exist.
 | `secretRefs` | Secrets in the same namespace whose keys become environment variables on the pod |
 | `targetCa` | Existing Secret (`secretName`) or ConfigMap (`configMapName`) and `key` (default `ca.crt`) mounted read-only at `/etc/pg2osync-ca` and wired into `[target] sslrootcert` |
 | `env` | plain environment variables, such as `RUST_LOG` |
+| `resources` | `core/v1` `ResourceRequirements` for the pipeline container |
+| `nodeSelector` | node selector labels passed to the pod |
+| `tolerations` | `core/v1` `Toleration` list passed to the pod |
+| `affinity` | `core/v1` `Affinity` passed to the pod |
 | `image` | overrides the operator's pipeline image for this resource |
 | `serviceMonitor` | ask Prometheus to scrape it |
 | `reloadOnChange` | `restart` (default) or `signal` |
