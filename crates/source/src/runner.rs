@@ -51,6 +51,16 @@ pub struct WalSourceConfig {
     /// beyond it lets PG recycle WAL for events we have not indexed yet,
     /// which loses data on crash-restart.
     pub durable: Option<tokio::sync::watch::Receiver<Option<pg2osync_core::Position>>>,
+    /// `application_name` sent on the replication connection so administrators
+    /// can identify the walsender in `pg_stat_activity`.
+    pub application_name: Option<String>,
+    /// Automatically drop and recreate an invalidated replication slot
+    /// (preserving `failover = true` when set) before running a full reload
+    /// and stale-document sweep.
+    pub auto_recover_lost_slot: bool,
+    /// Stored version base for the current generation; every streamed write,
+    /// delete, truncate, and child update encodes its LSN through this base.
+    pub version_base: pg2osync_core::stream_state::VersionBase,
 }
 
 /// The LSN a standby status may report for a stream that has read to `wal_end`.
@@ -59,7 +69,7 @@ pub struct WalSourceConfig {
 /// LSN reports `0/0`, since over-acknowledging loses data and under-acknowledging
 /// only retains WAL until the next checkpoint. Only a stream nobody checkpoints
 /// (`durable` is `None`) acknowledges what it read.
-pub(crate) fn feedback_lsn(
+pub fn feedback_lsn(
     wal_end: Lsn,
     durable: Option<&tokio::sync::watch::Receiver<Option<pg2osync_core::Position>>>,
 ) -> Lsn {
@@ -88,6 +98,10 @@ pub struct WalSource {
 /// straight out.
 const PENDING_FLUSH_ROWS: usize = 5_000;
 
+/// Approximate byte ceiling for rows held in `pending`, so wide rows flush
+/// before count alone allows gigabytes to accumulate in memory.
+const PENDING_FLUSH_BYTES: usize = 32 * 1024 * 1024;
+
 impl WalSource {
     pub fn new(cfg: WalSourceConfig) -> Self {
         Self {
@@ -112,16 +126,50 @@ impl WalSource {
     /// Idempotent bootstrap: wal_level check, publication aligned to config
     /// (drift is an error, never auto-applied) and slot created if missing.
     pub async fn bootstrap(&self, admin: &tokio_postgres::Client) -> Result<()> {
+        self.bootstrap_checked(admin).await.map(|_| ())
+    }
+
+    /// Validate `wal_level`, publication, and idle/standby warnings without
+    /// creating or replacing the replication slot.
+    ///
+    /// `run` calls this during startup so history-divergence checks and the
+    /// 24-hour auto-recovery cap run before any invalidated slot is touched.
+    pub async fn bootstrap_publication(&self, admin: &tokio_postgres::Client) -> Result<()> {
         catalog::check_wal_level(admin).await?;
-        catalog::ensure_publication(
+        let snap = self.cfg.tables.snapshot();
+        let all_append_only = self.cfg.children.is_empty()
+            && self.cfg.aggregates.is_empty()
+            && !snap.tables.is_empty()
+            && snap.tables.iter().all(|t| snap.append_only.contains(t));
+        catalog::ensure_publication_with_mode(
             admin,
             &self.cfg.publication,
-            &self.cfg.tables.snapshot().qualified(),
+            &snap.qualified(),
+            all_append_only,
         )
         .await?;
-        catalog::ensure_slot(admin, &self.cfg.slot_name).await?;
         catalog::warn_about_idle_slots(admin, &self.cfg.slot_name).await;
+        if let Ok(waiting) = catalog::standby_wait_walsenders(admin).await
+            && !waiting.is_empty()
+        {
+            tracing::warn!(target: "pg2osync::catalog",
+                "walsender(s) blocked in WaitForStandbyConfirmation ({waiting:?}); \
+                 check synchronized_standby_slots (after promoting a standby, run: \
+                 ALTER SYSTEM RESET synchronized_standby_slots; SELECT pg_reload_conf();)");
+        }
         Ok(())
+    }
+
+    /// Same as [`Self::bootstrap`], returning `true` when the replication slot
+    /// was created fresh or replaced because it had been invalidated.
+    pub async fn bootstrap_checked(&self, admin: &tokio_postgres::Client) -> Result<bool> {
+        self.bootstrap_publication(admin).await?;
+        catalog::ensure_slot_with_policy(
+            admin,
+            &self.cfg.slot_name,
+            self.cfg.auto_recover_lost_slot,
+        )
+        .await
     }
 
     /// Stream committed row changes until error or shutdown signal fires.
@@ -147,23 +195,38 @@ impl WalSource {
         use pgwire_replication::client::ReplicationEvent;
         use pgwire_replication::{ReplicationClient, ReplicationConfig};
 
-        let mut client = ReplicationClient::connect(
-            ReplicationConfig::new(
-                &self.cfg.host,
-                &self.cfg.user,
-                &self.cfg.password,
-                &self.cfg.database,
-                &self.cfg.slot_name,
-                self.cfg.publication.clone(),
-            )
-            .with_port(self.cfg.port)
-            .with_start_lsn(pgwire_replication::Lsn(
-                self.cfg.start_lsn.unwrap_or(Lsn(0)).0,
-            ))
-            .with_tls(crate::tls::replication_config(&self.cfg.tls)),
+        let start_lsn = self.cfg.start_lsn.unwrap_or(Lsn(0));
+        let mut repl_cfg = ReplicationConfig::new(
+            &self.cfg.host,
+            &self.cfg.user,
+            &self.cfg.password,
+            &self.cfg.database,
+            &self.cfg.slot_name,
+            self.cfg.publication.clone(),
         )
-        .await
-        .connect_ctx(|| "replication connect failed".into())?;
+        .with_port(self.cfg.port)
+        .with_start_lsn(pgwire_replication::Lsn(start_lsn.0))
+        .with_tls(crate::tls::replication_config(&self.cfg.tls));
+        if self.cfg.durable.is_some() {
+            // Never report start_lsn as flushed before the engine persists it.
+            let initial_ack = feedback_lsn(start_lsn, self.cfg.durable.as_ref());
+            repl_cfg = repl_cfg.with_ack_lsn(pgwire_replication::Lsn(initial_ack.0));
+        }
+        if let Some(app) = &self.cfg.application_name
+            && !app.is_empty()
+        {
+            repl_cfg = repl_cfg.with_application_name(app.clone());
+        }
+        let mut client = ReplicationClient::connect(repl_cfg).await.map_err(|e| {
+            if SourceError::is_pg_slot_lost_error(&e) {
+                SourceError::SlotLost(format!(
+                    "replication slot {:?} was invalidated and can no longer be read: {e}",
+                    self.cfg.slot_name
+                ))
+            } else {
+                SourceError::connect("replication connect failed", e)
+            }
+        })?;
 
         // RELATION messages arrive after every relcache invalidation, so the
         // registry is upserted rather than built once at startup.
@@ -173,6 +236,11 @@ impl WalSource {
         // have not reached yet.
         let mut in_transaction = false;
         let mut pending = crate::children::Pending::default();
+        let mut key_types = crate::children::ColumnTypeCache::new();
+        // Parent tables whose child/aggregate/junction was truncated in the
+        // open transaction without truncating the parent itself.
+        let mut truncated_child_parents: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         // The commit position of the open transaction, stamped onto each row it
         // produces so the engine never has to infer it from event order.
         let mut txn_version: Option<u64> = None;
@@ -203,14 +271,29 @@ impl WalSource {
                         tracing::warn!(target: "pg2osync::source", "stream ended normally");
                         return Ok(());
                     }
-                    Err(e) => return Err(e).connect_ctx(|| "replication stream failed".into()),
+                    Err(e) => {
+                        return Err(if SourceError::is_pg_slot_lost_error(&e) {
+                            SourceError::SlotLost(format!(
+                                "replication slot {:?} was invalidated and can no longer be read: {e}",
+                                self.cfg.slot_name
+                            ))
+                        } else {
+                            SourceError::connect("replication stream failed", e)
+                        });
+                    }
                 },
             };
             tracing::trace!(target: "pg2osync::source", "raw event");
             match ev {
                 ReplicationEvent::Begin { final_lsn, .. } => {
                     in_transaction = true;
-                    txn_version = Some(to_core_lsn(final_lsn).0);
+                    truncated_child_parents.clear();
+                    txn_version = Some(
+                        self.cfg
+                            .version_base
+                            .encode(to_core_lsn(final_lsn).0)
+                            .map_err(|e| SourceError::Config(e.to_string()))?,
+                    );
                     // pgoutput reports the commit position before the rows, so
                     // every document this transaction produces can be versioned
                     // by the position it becomes visible at
@@ -231,7 +314,28 @@ impl WalSource {
                     // the boundary that flushes the batch — one query per
                     // collection for the whole group rather than two per row.
                     if let Some(admin) = admin_client {
-                        flush_pending(&self.cfg, &mut pending, admin, &tx, txn_version).await?;
+                        flush_pending(
+                            &self.cfg,
+                            &mut pending,
+                            admin,
+                            &tx,
+                            txn_version,
+                            &mut key_types,
+                        )
+                        .await?;
+                        for parent in std::mem::take(&mut truncated_child_parents) {
+                            refresh_all_parents(
+                                &self.cfg,
+                                &parent,
+                                admin,
+                                &tx,
+                                txn_version,
+                                &mut key_types,
+                            )
+                            .await?;
+                        }
+                    } else {
+                        truncated_child_parents.clear();
                     }
                     in_transaction = false;
                     txn_version = None;
@@ -252,45 +356,56 @@ impl WalSource {
                         .protocol_ctx(|| "pgoutput decode failed".into())?;
                     match msg {
                         crate::pgoutput::Message::Relation(rel) => {
-                            if let Some(previous) = relations.get(&rel.rel_id)
-                                && let Some(drift) = crate::pgoutput::column_drift(previous, &rel)
+                            let table_key = (rel.schema.clone(), rel.name.clone());
+                            if let Some(previous) = relations.get(&rel.rel_id) {
+                                if previous.replica_identity != rel.replica_identity {
+                                    tracing::warn!(target: "pg2osync::source",
+                                        "{}.{} changed replica identity from {:?} to {:?}",
+                                        rel.schema, rel.name, previous.replica_identity,
+                                        rel.replica_identity);
+                                }
+                                if let Some(drift) = crate::pgoutput::column_drift(previous, &rel) {
+                                    // documents written before this point keep the
+                                    // old shape until the index is rebuilt, which
+                                    // is why the index name is configuration
+                                    tracing::warn!(target: "pg2osync::source",
+                                        "{}.{} changed shape: {drift}. Documents already in \
+                                         the index keep the old shape until it is rebuilt",
+                                        rel.schema, rel.name);
+                                    // A log line is not alertable; the engine
+                                    // counts this one.
+                                    tx.send(ChangeEvent::SchemaDrift {
+                                        schema: rel.schema.clone(),
+                                        table: rel.name.clone(),
+                                        detail: drift,
+                                    })
+                                    .await
+                                    .map_err(|_| SourceError::ChannelClosed)?;
+                                }
+                            }
+                            if self.is_configured(&rel.schema, &rel.name)
+                                && !self.cfg.child_parents.contains_key(&table_key)
                             {
-                                // documents written before this point keep the
-                                // old shape until the index is rebuilt, which
-                                // is why the index name is configuration
-                                tracing::warn!(target: "pg2osync::source",
-                                    "{}.{} changed shape: {drift}. Documents already in \
-                                     the index keep the old shape until it is rebuilt",
-                                    rel.schema, rel.name);
-                                // A log line is not alertable; the engine
-                                // counts this one.
-                                tx.send(ChangeEvent::SchemaDrift {
-                                    schema: rel.schema.clone(),
-                                    table: rel.name.clone(),
-                                    detail: drift,
-                                })
-                                .await
-                                .map_err(|_| SourceError::ChannelClosed)?;
+                                let admitted = self.cfg.tables.snapshot();
+                                crate::docbuild::check_replica_identity(
+                                    &rel,
+                                    admitted.key_columns.get(&table_key).map(Vec::as_slice),
+                                    admitted.append_only.contains(&table_key),
+                                )
+                                .map_err(|e| SourceError::Config(e.to_string()))?;
                             }
                             relations.insert(rel.rel_id, rel.clone());
                         }
                         crate::pgoutput::Message::Truncate(tr) => {
-                            // one event per relation: the engine clears each
-                            // mapped index independently
-                            for rel_id in &tr.rel_ids {
-                                let Some(rel) = relations.get(rel_id) else {
-                                    return Err(SourceError::protocol(format!(
-                                        "TRUNCATE for unknown relation oid {rel_id}"
-                                    )));
-                                };
-                                tx.send(ChangeEvent::TableTruncated {
-                                    schema: rel.schema.clone(),
-                                    table: rel.name.clone(),
-                                    version: txn_version,
-                                })
-                                .await
-                                .map_err(|_| SourceError::ChannelClosed)?;
-                            }
+                            self.handle_truncate(
+                                &tr.rel_ids,
+                                &relations,
+                                &mut pending,
+                                &mut truncated_child_parents,
+                                &tx,
+                                txn_version,
+                            )
+                            .await?;
                         }
                         msg @ (crate::pgoutput::Message::Insert(_)
                         | crate::pgoutput::Message::Update(_)
@@ -323,11 +438,19 @@ impl WalSource {
                             // pieces rather than held whole: the engine already
                             // splits an oversized transaction, and holding one
                             // in memory here would be the same mistake twice.
-                            if pending.len() >= PENDING_FLUSH_ROWS
+                            if (pending.len() >= PENDING_FLUSH_ROWS
+                                || pending.byte_len() >= PENDING_FLUSH_BYTES)
                                 && let Some(admin) = admin_client
                             {
-                                flush_pending(&self.cfg, &mut pending, admin, &tx, txn_version)
-                                    .await?;
+                                flush_pending(
+                                    &self.cfg,
+                                    &mut pending,
+                                    admin,
+                                    &tx,
+                                    txn_version,
+                                    &mut key_types,
+                                )
+                                .await?;
                             }
                         }
                         _ => {}
@@ -380,6 +503,54 @@ impl WalSource {
 }
 
 impl WalSource {
+    /// Order a `TRUNCATE` against rows held in `pending`.
+    ///
+    /// Discarding buffered writes for any truncated parent table prevents an
+    /// earlier `INSERT`/`UPDATE` in the same transaction from resurrecting a
+    /// row at `COMMIT` after `TableTruncated` already cleared the index. When
+    /// only a child/aggregate/junction table is truncated, its parent is marked
+    /// for a full refresh at `COMMIT` so embedded arrays and counts do not keep
+    /// deleted rows.
+    async fn handle_truncate(
+        &self,
+        rel_ids: &[u32],
+        relations: &HashMap<u32, crate::pgoutput::Relation>,
+        pending: &mut crate::children::Pending,
+        truncated_child_parents: &mut std::collections::BTreeSet<(String, String)>,
+        tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+        txn_version: Option<u64>,
+    ) -> Result<()> {
+        let mut resolved = Vec::with_capacity(rel_ids.len());
+        let mut truncated_tables = std::collections::HashSet::with_capacity(rel_ids.len());
+        for rel_id in rel_ids {
+            let Some(rel) = relations.get(rel_id) else {
+                return Err(SourceError::protocol(format!(
+                    "TRUNCATE for unknown relation oid {rel_id}"
+                )));
+            };
+            resolved.push(rel);
+            truncated_tables.insert((rel.schema.clone(), rel.name.clone()));
+        }
+        for rel in resolved {
+            let table = (rel.schema.clone(), rel.name.clone());
+            pending.discard_table(&table);
+            truncated_child_parents.remove(&table);
+            if let Some(parent) = self.cfg.child_parents.get(&table)
+                && !truncated_tables.contains(parent)
+            {
+                truncated_child_parents.insert(parent.clone());
+            }
+            tx.send(ChangeEvent::TableTruncated {
+                schema: rel.schema.clone(),
+                table: rel.name.clone(),
+                version: txn_version,
+            })
+            .await
+            .map_err(|_| SourceError::ChannelClosed)?;
+        }
+        Ok(())
+    }
+
     /// What one Insert/Update/Delete message means for the documents.
     ///
     /// Rows of tables with no children configured become their document
@@ -677,11 +848,12 @@ async fn flush_pending(
     admin: &tokio_postgres::Client,
     tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
     version: Option<u64>,
+    key_types: &mut crate::children::ColumnTypeCache,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    resolve_through(cfg, pending, admin).await?;
+    resolve_through(cfg, pending, admin, key_types).await?;
     for table in pending.tables() {
         let (mut emitted, named) = pending.take(&table);
         let specs = cfg.children.get(&table).cloned().unwrap_or_default();
@@ -689,9 +861,10 @@ async fn flush_pending(
         let missing = crate::children::keys_needing_refetch(&emitted, named);
         if !missing.is_empty() {
             let pk_column = cfg.parent_pk_column(&table.0, &table.1);
-            let found =
-                crate::children::refetch_parents(admin, &table.0, &table.1, &pk_column, &missing)
-                    .await?;
+            let found = crate::children::refetch_parents(
+                admin, &table.0, &table.1, &pk_column, &missing, key_types,
+            )
+            .await?;
             for key in missing {
                 // a parent that no longer exists emits nothing, as before: the
                 // delete of the parent itself is what removes the document
@@ -717,8 +890,8 @@ async fn flush_pending(
                 r.doc_mut().map(|doc| (pk, doc))
             })
             .collect();
-        crate::children::attach_children_batch(&mut docs, &specs, admin).await?;
-        crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin).await?;
+        crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+        crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types).await?;
         drop(docs);
 
         for mut change in emitted {
@@ -727,6 +900,155 @@ async fn flush_pending(
         }
     }
     pending.clear_seen();
+    Ok(())
+}
+
+/// Refresh every row of a parent table after one of its child, junction or
+/// aggregate tables was truncated without truncating the parent itself.
+///
+/// Paginates by primary key in chunks of `PENDING_FLUSH_ROWS` using the
+/// columns' native types so memory stays bounded and indexes remain usable.
+async fn refresh_all_parents(
+    cfg: &WalSourceConfig,
+    table: &(String, String),
+    admin: &tokio_postgres::Client,
+    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    version: Option<u64>,
+    key_types: &mut crate::children::ColumnTypeCache,
+) -> Result<()> {
+    let specs = cfg.children.get(table).cloned().unwrap_or_default();
+    let aggregates = cfg.aggregates.get(table).cloned().unwrap_or_default();
+    if specs.is_empty() && aggregates.is_empty() {
+        return Ok(());
+    }
+    let pk_cols = {
+        let admitted = cfg.tables.snapshot();
+        match admitted.key_columns.get(table) {
+            Some(cols) if !cols.is_empty() => cols.clone(),
+            _ => vec![cfg.parent_pk_column(&table.0, &table.1)],
+        }
+    };
+    let types = crate::catalog::column_types(admin, &table.0, &table.1, &pk_cols).await?;
+    let mut cast_types = Vec::with_capacity(pk_cols.len());
+    for col in &pk_cols {
+        let Some(ty) = types.get(col) else {
+            return Err(SourceError::Config(format!(
+                "cannot refresh {}.{} after child TRUNCATE: primary key column {col} not found",
+                table.0, table.1
+            )));
+        };
+        cast_types.push(ty.scalar.clone());
+    }
+
+    tracing::warn!(target: "pg2osync::source",
+        "child table of {}.{} was truncated; refreshing parent documents in chunks of {}",
+        table.0, table.1, PENDING_FLUSH_ROWS);
+
+    let quoted_table = format!(
+        "{}.{}",
+        crate::children::pg_quote_ident(&table.0),
+        crate::children::pg_quote_ident(&table.1)
+    );
+    let quoted_pks: Vec<String> = pk_cols
+        .iter()
+        .map(|c| format!("t.{}", crate::children::pg_quote_ident(c)))
+        .collect();
+    let key_select = quoted_pks
+        .iter()
+        .map(|c| format!("{c}::text"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let order_by = quoted_pks.join(", ");
+    let mut cursor: Option<Vec<String>> = None;
+
+    loop {
+        let (where_clause, params): (String, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) =
+            match &cursor {
+                None => (String::new(), Vec::new()),
+                Some(vals) => {
+                    let binds: Vec<String> = cast_types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ty)| format!("${}::text::{ty}", i + 1))
+                        .collect();
+                    let clause = if quoted_pks.len() == 1 {
+                        format!(" WHERE {} > {}", quoted_pks[0], binds[0])
+                    } else {
+                        format!(
+                            " WHERE ({}) > ({})",
+                            quoted_pks.join(", "),
+                            binds.join(", ")
+                        )
+                    };
+                    let ps: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vals
+                        .iter()
+                        .map(|v| v as &(dyn tokio_postgres::types::ToSql + Sync))
+                        .collect();
+                    (clause, ps)
+                }
+            };
+        let sql = format!(
+            "SELECT to_jsonb(t), {key_select} FROM {quoted_table} t{where_clause} \
+             ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}"
+        );
+        let rows = admin
+            .query(&sql, &params)
+            .await
+            .catalog_ctx(|| format!("parent refresh failed for {}.{}", table.0, table.1))?;
+        if rows.is_empty() {
+            break;
+        }
+        let last = rows.last().expect("checked non-empty above");
+        cursor = Some(
+            (0..pk_cols.len())
+                .map(|i| last.get::<_, String>(i + 1))
+                .collect(),
+        );
+        let fetched_len = rows.len();
+        let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::with_capacity(fetched_len);
+        for row in rows {
+            let doc: serde_json::Value = row.get(0);
+            let pk = if pk_cols.len() == 1 {
+                doc.get(&pk_cols[0])
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Object(
+                    pk_cols
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.clone(),
+                                doc.get(c).cloned().unwrap_or(serde_json::Value::Null),
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            emitted.push(pg2osync_core::event::RowChange {
+                schema: table.0.clone(),
+                table: table.1.clone(),
+                kind: pg2osync_core::event::RowKind::Insert { pk, doc },
+                version,
+            });
+        }
+        let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = emitted
+            .iter_mut()
+            .filter_map(|r| {
+                let pk = r.pk().clone();
+                r.doc_mut().map(|doc| (pk, doc))
+            })
+            .collect();
+        crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+        crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types).await?;
+        drop(docs);
+        for change in emitted {
+            send_change(tx, change).await?;
+        }
+        if fetched_len < PENDING_FLUSH_ROWS {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -742,6 +1064,7 @@ async fn resolve_through(
     cfg: &WalSourceConfig,
     pending: &mut crate::children::Pending,
     admin: &tokio_postgres::Client,
+    key_types: &mut crate::children::ColumnTypeCache,
 ) -> Result<()> {
     for ((table, field), child_keys) in pending.take_by_child() {
         let Some(spec) = cfg
@@ -751,7 +1074,8 @@ async fn resolve_through(
         else {
             continue;
         };
-        for key in crate::children::parents_of_children(admin, spec, &child_keys).await? {
+        for key in crate::children::parents_of_children(admin, spec, &child_keys, key_types).await?
+        {
             pending.name_parent(table.clone(), key);
         }
     }
@@ -811,6 +1135,9 @@ mod tests {
             child_parents: HashMap::new(),
             parent_pk_columns: HashMap::new(),
             durable: None,
+            application_name: None,
+            auto_recover_lost_slot: true,
+            version_base: pg2osync_core::stream_state::VersionBase::ZERO,
         })
     }
 
@@ -1149,5 +1476,103 @@ mod tests {
             "a child row is not a document, but dropping it would stop its parent \
              from being re-read"
         );
+    }
+
+    #[tokio::test]
+    async fn truncate_discards_earlier_pending_parent_and_tracks_child_truncate() {
+        let (src, relations) = orders_child_source(ReplicaIdentity::Full);
+        let customers = ("public".to_string(), "customers".to_string());
+        let parent_rel = crate::pgoutput::Relation {
+            rel_id: 10,
+            schema: "public".into(),
+            name: "customers".into(),
+            replica_identity: ReplicaIdentity::Full,
+            columns: vec![crate::pgoutput::RelationColumn {
+                name: "id".into(),
+                type_oid: 20,
+                typmod: -1,
+                in_replica_identity: true,
+            }],
+        };
+        let mut relations = relations;
+        relations.insert(10, parent_rel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut pending = crate::children::Pending::default();
+        let mut child_parents_truncated = std::collections::BTreeSet::new();
+
+        // INSERT parent(1); TRUNCATE parent; -> pending parent is discarded and
+        // cannot resurrect after TableTruncated.
+        pending.hold_parent(
+            customers.clone(),
+            pg2osync_core::event::RowChange {
+                schema: "public".into(),
+                table: "customers".into(),
+                kind: pg2osync_core::event::RowKind::Insert {
+                    pk: json!(1),
+                    doc: json!({"id": 1}),
+                },
+                version: Some(1),
+            },
+        );
+        pending.name_parent(customers.clone(), json!(2));
+        src.handle_truncate(
+            &[10],
+            &relations,
+            &mut pending,
+            &mut child_parents_truncated,
+            &tx,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty(), "earlier parent/child writes cleared");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ChangeEvent::TableTruncated { ref table, .. } if table == "customers"
+        ));
+
+        // Same key written AFTER TRUNCATE must not be dropped by stale `seen`.
+        pending.name_parent(customers.clone(), json!(2));
+        assert_eq!(pending.len(), 1);
+
+        // TRUNCATE child alone marks parent for refresh at COMMIT.
+        src.handle_truncate(
+            &[7],
+            &relations,
+            &mut pending,
+            &mut child_parents_truncated,
+            &tx,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert!(child_parents_truncated.contains(&customers));
+        let _ = rx.try_recv().unwrap();
+
+        // TRUNCATE parent CASCADE drops both and clears the child-truncate refresh.
+        pending.hold_parent(
+            customers.clone(),
+            pg2osync_core::event::RowChange {
+                schema: "public".into(),
+                table: "customers".into(),
+                kind: pg2osync_core::event::RowKind::Insert {
+                    pk: json!(3),
+                    doc: json!({"id": 3}),
+                },
+                version: Some(3),
+            },
+        );
+        src.handle_truncate(
+            &[10, 7],
+            &relations,
+            &mut pending,
+            &mut child_parents_truncated,
+            &tx,
+            Some(3),
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        assert!(child_parents_truncated.is_empty());
     }
 }

@@ -278,7 +278,7 @@ await_count 4
 check "a row added while down arrived" "$(field 5 title)" "epsilon"
 await_field 2 title beta-while-down
 check "a row updated while down is current" "$(field 2 title)" "beta-while-down"
-if grep -q "resuming from checkpoint" "$LOG"; then
+if grep -qE "resuming generation [0-9]+ .* at checkpoint" "$LOG"; then
   ok "the pipeline resumed from the checkpoint in the target"
 else
   bad "the pipeline did not resume from the checkpoint in the target"

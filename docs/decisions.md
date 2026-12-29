@@ -1359,6 +1359,228 @@ pipeline that cannot quarantine halts. A record 1.x wrote is read with no
 position rather than dropped: it is the only copy of that document, and its
 version alone is enough to replay it.
 
+**Document versions carry the generation; one counter drives load, recovery, and sweep.**
+Combining recovery phases, `verify_wait_lsn`, `proven_failover_gen`,
+`max_version_written`, and PostgreSQL-lookup sweeps left cross-product gaps
+(B1–B9 in the fifth review). Encoding the generation into the external document
+version removes the entire 409-wait subsystem and makes sweeps independent of
+source lookups, routing, fan-out, and join structure.
+
+*Encoding.* Every PostgreSQL writer (initial load, stream, deletes, `TRUNCATE`,
+`DeleteChildren`, `resnapshot`, `rejects --replay`) computes its document
+version through one type, `VersionBase`:
+
+```text
+version = version_base + lsn
+```
+
+- There is no fixed stride. `generation = 0` starts with `version_base = 0`
+  (identical to 2.0.1). Whenever the generation is raised, the same durable
+  write computes:
+
+  ```text
+  version_base = old_base
+      + max(checkpoint_lsn, accepted_slot_lsn, current_server_lsn, highest_handed_lsn)
+      + (1 << 44)
+  ```
+
+  The `2^44` margin covers writes handed to the sink past the last durable
+  checkpoint. Every pre-recovery version is strictly below the new
+  `version_base`; every post-recovery write (`lsn >= 0`) is at or above it.
+  A cluster with a very high LSN never overflows into another generation, and
+  no fixed generation count is wasted.
+- `VersionBase::encode(lsn)` is the **only** constructor of a document version
+  and returns an error before anything is written if `version_base + lsn`
+  exceeds `i64::MAX`. `external_version()` never falls back to `None` on
+  overflow (fixing `crates/sink/src/lib.rs:1923`).
+- If `stream-state-*` is lost while target indices are non-empty (e.g.
+  `.pg2osync_meta` deleted by hand), `load_state` reads
+  `_meta.pg2osync.version_base` from every configured target index via
+  `resolve_indices_with_base`. If any index carries a base `> 0`, the stream
+  starts at `generation = 1`, sets `version_base = max_meta_base + (1 << 44)`,
+  and queues every configured table in `sweeps_due`. Only when no target index
+  carries `_meta.pg2osync.version_base` does the stream fall back to
+  `generation = 0` / `version_base = 0`; any existing document above
+  `version_base + current_server_lsn` then stays in place and raises a hard 409
+  error naming the remedy (`pg2osync reindex` into new indices or restore
+  metadata) rather than being skipped silently.
+- Fresh installs and streams upgraded from 2.0.1 start at `generation = 0`, so
+  versions match 2.0.1 bit-for-bit with no sweep and no count-based migration.
+- `version_type` stays `external_gte`: crash replay writes the exact same
+  `(generation, lsn)` again, which `external` would reject.
+- OpenSearch, Elasticsearch, and Quorix (which uses the OpenSearch sink; verified
+  in `crates/quorix-index/src/dwpt/version_map.rs:1796-1915` and
+  `crates/quorix-http/src/engine.rs:1730-1732`) enforce `external_gte` on both
+  upserts and deletes, retain delete tombstones for `index.gc_deletes` (default
+  60 s), and return `_version`, `_seq_no`, and `_primary_term` from `_search`.
+  `gc_deletes` does not affect border sweeps (which scan live documents only);
+  stale pre-recovery writers after `gc_deletes` expires are fenced by the lease.
+- `append_only` (deterministic content hash or `id` template), `where`,
+  `soft_delete`, `TRUNCATE`, and `DeleteChildren` all hold: surviving rows are
+  rewritten at `>= version_base`; rows dropped by `where`/`soft_delete`/delete
+  stay `< version_base` and are swept. pg2osync never sends `_update`/scripts;
+  an external writer sharing an index breaks the border invariant (same as
+  another stream).
+- `resnapshot`, `rejects --replay` (which on `t3/no-lost-documents` replays by
+  key through the load path), and every other command read `generation` and
+  `version_base` from `stream-state-*` and encode exclusively through
+  `VersionBase::encode(lsn)`.
+- Targets without external ordering: PostgreSQL sink has `_version bigint` with
+  `<=` guards on upserts and deletes (`crates/sink/src/postgres.rs:102,332`), so
+  `encode_version` works and sweep can `DELETE ... WHERE _version < border` (no
+  tombstones; lease prevents stale writers). Qdrant
+  (`crates/sink/src/qdrant.rs:601`) and Meilisearch
+  (`crates/sink/src/meilisearch.rs:219`) set `orders_by_version() == false`: on
+  continuity loss, stop with an error naming the rebuild command (clear/rebuild
+  collection or index and restart). MySQL stays at generation 0 and keeps its
+  own `GENERATION_MARGIN = 1 << 40` (`crates/bin/src/run.rs:3257`).
+- Rollback to 2.0.1 stays open while `generation == 0`. After the first
+  recovery (`generation >= 1`), rollback requires a new target. `v2.0.1` has no
+  sentinel that halts startup: `checkpoint_from_doc` returns `None` for any
+  `schema_version != 3` (`v2.0.1:crates/sink/src/lib.rs:78-83`), which triggers
+  a full raw-LSN reload rather than an error, and `v2.0.1` ignores unknown
+  documents in `.pg2osync_meta`. Do not mutate `checkpoint.schema_version`.
+
+*State document (`stream-state-<source>-<stream>`, `schema_version = 3`).*
+Fixed-schema JSON in `.pg2osync_meta`; missing required fields or
+`schema_version > 3` halt startup with a clear error; unknown fields are
+preserved in `extra` across round-trips:
+
+- `schema_version`: `3` (required).
+- `generation`: `u64` (required; starts at `0`, raised durably before any write
+  or slot action using it; single counter per stream).
+- `version_base`: `u64` (required; `0` at `generation = 0`, raised in the same
+  durable write as `generation`; sweep border is `version_base`).
+- `generation_reason`: `Option<String>`.
+- `identity`: `Option<{ system_identifier, timeline_id }>`.
+- `publication_fingerprint`: `Option<String>` (hash of sorted publication
+  membership; checked on every reconnect, recreated/changed bumps `generation`).
+- `accepted_slot_lsn`: `Option<u64>` (persisted when adopting a slot so an older
+  checkpoint before the first commit is not re-counted as a loss).
+- `indices`: `[String]` (concrete names resolved from configured indices plus
+  template glob patterns; rebuilt at start, keeping previously recorded names
+  as a union if any non-glob name cannot resolve, and grow-only during a run).
+  Pre-write claiming resolves aliases, mirrors `_meta.pg2osync.version_base`
+  via the shared 3-attempt `ensure_meta_version_base` helper (OpenSearch and
+  Elasticsearch), and writes `indices` with `refresh=true`; each `_bulk`
+  response's concrete `_index` is also claimed before the checkpoint moves,
+  leaving at most one request as the residual window on an in-flight alias
+  switch.
+- `tables`: `[{ table, index, loaded_generation }]` (dropped atomically when a
+  table leaves config; a new/re-added table starts at `0`).
+- `sweeps_due`: `{ table: { border, reason, blocked, single_table } }` (written
+  before the table load starts for both recovery and hot-add/re-add; removed
+  only after the sweep finishes; kept with `blocked` on shared-index,
+  non-versioned, or `"index or alias not found"` conflicts when a previously
+  claimed target cannot resolve, and retried on every start).
+- `active_recovery`: `Option<{ generation, start_lsn, slot_name, timeline_id }>`
+  (stored with the new generation and identity so a restart mid-recovery resumes
+  that generation instead of comparing the pre-recovery checkpoint; cleared once
+  all pending loads finish. A second slot loss during recovery is detected by
+  comparing slot/timeline and `confirmed_flush_lsn`/`restart_lsn` against the
+  larger of `start_lsn` and any durable checkpoint written in the running
+  generation via `Checkpoint.generation: Option<u64>`, omitted at gen 0).
+- `recovery_history`: `[{ gen, started_at }]` (continuity losses only,
+  deduplicated by `gen`, 24 h cap overridden by `--allow-recovery`).
+- `recovery_blocked`: `Option<String>`.
+- `extra`: unknown JSON fields preserved verbatim on write.
+
+*Generation scope (B4 trade-off).* One `generation` per stream keeps one border
+and avoids glob-overlap bugs. When a removed table is re-added into an empty
+index, it loads at `generation` with no sweep; when re-added into a non-empty
+index, `generation` bumps so stale deleted rows are swept (reloading sibling
+tables too). Per-table generation is unsafe on shared indices because raising
+only table B's generation would delete table A's live documents; avoiding sibling
+reloads would require per-index-group connected components.
+
+*Sweep and shared indices (B2, B3, B5).* After all configured tables of this
+stream writing into an index `I` reach `loaded_generation == generation`, scan
+`I` with `version: true, seq_no_primary_term: true` and delete documents with
+`_version < version_base` using `if_seq_no` / `if_primary_term`. Before
+sweeping `I`, list `.pg2osync_meta` (`Sink::list_state`): if any other
+`stream-state-*` lists `I` (or an overlapping glob), or any foreign
+`checkpoint-*` exists without a `stream-state-*` `indices` list (e.g. a 2.0.1
+stream), skip sweeping `I` and keep its tables in `sweeps_due` as blocked with
+the conflicting stream id and remediation command. This check is re-evaluated on
+every start, so upgrading the other 2.0.1 stream clears the incomplete state
+automatically without manual intervention.
+
+*Durable write sequence.* Every state write executes under `DeferredLease`
+(merged from `t3/no-lost-documents`, post-preflight callback covering
+publication check and `prepare_attempt`) and one shared
+`Arc<Mutex<StreamState>>` (including SIGHUP):
+
+| # | Durable operation | Crash before | Crash after / answer lost |
+|---|---|---|---|
+| 1 | `state`: bump `generation` + `version_base`, `reason`, `identity`, `indices` (rebuilt or union on unresolved alias), `active_recovery`, `sweeps_due`, `publication_fingerprint`, `recovery_history`, drop removed tables; mirror `_meta.pg2osync.version_base` | Old state re-evaluated | Same `generation` / `version_base` resumed (`accepted_slot_lsn` unset) |
+| 2 | Publication `CREATE` / check + slot `DROP`/`CREATE` (preserving configured `failover` on PG 17+) | Re-run at step 2 | Slot read back; `accepted_slot_lsn` still pending |
+| 3 | `state`: write `accepted_slot_lsn` and `active_recovery.{start_lsn, slot_name, timeline_id}` | Slot re-read and recorded | `max(checkpoint, accepted_slot_lsn)` prevents double loss |
+| 4 | Load cursor init (`load-*-g<G>`) | Recomputed | Same boundaries reused |
+| 5 | Claim index (`indices` + `_meta.pg2osync.version_base`), bulk wave (`VersionBase::encode(lsn)`) + `LoadMark`, claim concrete `_index` from `_bulk` response | Wave retried | `external_gte` makes replay idempotent |
+| 6 | Load cursor progress | Wave retried | Next wave |
+| 7 | `state`: `loaded_generation = G` for table (and `publication_fingerprint` on hot-add); clear `active_recovery` once all loads finish | Last wave retried | Table skipped |
+| 8 | Cursor cleanup | Orphan cursor ignored | Authority is `tables` |
+| 9 | `run_sweeps_due`: refresh, scan page, re-read `.pg2osync_meta` owners by concrete name, conditional delete (`_version < entry.border`, `if_seq_no`/`if_primary_term`) | Sweep retried | Remaining old docs rescanned |
+| 10 | `state`: remove table from `sweeps_due` (or set `blocked`, including `"index or alias not found"`) | Sweep retried | Sweep done |
+| 11 | Checkpoint (`generation` recorded when `> 0`) + slot feedback | WAL replayed | Durable checkpoint kept |
+
+*Operational rules.*
+- **Poll mode (B7):** initial load uses `COPY` as in 2.0.1 for keyless tables;
+  keyset paging runs only with a unique PK; warn/refuse at startup, never post-load.
+- **Readiness:** `/readyz` returns `503` while self-completing work (load,
+  sweep) keeps the source in `starting` or `loading`; `200` when streaming
+  resumes with only operator-blocked `sweeps_due` entries remaining (reported in
+  error logs and `pg2osync status`).
+- **Sink contract:** safety-critical `Sink` methods (`set_index_claimer`,
+  `read_state`, `write_state`, `clear_state`, `list_state`,
+  `read_lease_guarded`, `write_lease_if_unchanged`, `clear_lease_if_owner`,
+  `resolve_indices_with_base`, `write_index_version_base`) have no silent
+  defaults so wrapper sinks cannot omit them. Writing paths (`run`,
+  `resnapshot`, and `reindex`) attach the claimer through one helper,
+  `attach_writing_sink`.
+- **WAL retention (S4):** `pg2osync status` and docs report retained bytes per
+  slot; `wait_for_slot_room` has a visible waiting state and a bounded deadline.
+- **Executor (S1):** one production executor driven through source/target
+  traits; crash tests drive that exact code against a fake target enforcing
+  external versions, partial bulk failures, and lost responses.
+- **Merge plan with `t3/no-lost-documents` (`a7b2523`):** keep `DeferredLease`,
+  move publication check and `prepare_attempt` inside its post-preflight
+  callback, keep `raw_sink` off the state path, and include `load-*-g*` in the
+  state probe list.
+
+*B1–B9 invariants.*
+- **B1** (loss/promotion before first checkpoint): nothing is proven yet, so
+  `generation` bumps and reloads; lineage is never required without a checkpoint.
+- **B2** (two streams in one index): `indices` in `stream-state-*` plus foreign
+  2.0.1 `checkpoint-*` detection refuse sweep and keep entries blocked in `sweeps_due`.
+- **B3** (routing/parent change): old copy keeps `_version < version_base` and is
+  deleted by border sweep without a source lookup.
+- **B4** (removed/re-added table): removal drops `loaded_generation` in the same
+  write; re-add into a non-empty index bumps `generation` and sweeps.
+- **B5** (fan-out, joins, multi-table same index): border sweep works for all of
+  them once every table of this stream in the index reaches `G`.
+- **B6** (2.0.1 migration / swallowed errors): 2.0.1 starts at `generation = 0`
+  with no `_count` guess; real errors retry and never mark a table loaded.
+- **B7** (poll keyless load): `COPY` runs for keyless tables as in 2.0.1; unique
+  PK is checked at startup.
+- **B8** (infinite failover WAL wait): gone with `VersionBase::encode(lsn)`.
+- **B9** (malformed/future state doc): missing required fields or higher
+  `schema_version` halt startup; unknown fields round-trip in `extra`.
+
+*Deletions and size estimate (measured against `origin/main...HEAD` = +14,499/-1,525).*
+Delete from the current branch: `verify_wait_lsn`, `proven_failover_gen`,
+`record_failover_version_ahead`, `in_proven_failover_window`, WAL nudge and
+wait loop, `source_lsn_ceiling`/`parse_conflict_version`/`note_source_lsn`
+(25–46 refs across `sink`/`core`/`bin`, plus ~120 lines in `run.rs`),
+v1/2.0.1 `_count` migration in `stream_state.rs` (~170 lines),
+PG-lookup `sweep_stale_documents` (`run.rs:2060-2190`, ~130 lines) and
+reconcile-based sweep wiring (`reconcile.rs` keeps CLI `reconcile`),
+`run_generation_cycle` + `unreachable!` stubs (`recovery.rs:159-209`,
+`run.rs:2051-2056`), `slot_recreated`, unused `state_key`, and
+`_assert_identity_type`. Estimate after rewrite: `stream_state.rs` ~600–700 lines
+(down from 1,223), `recovery.rs` ~800–950 lines (down from 1,232, with full
+fake target/source), `run.rs` net −350 to −450 lines.
+
 ## Types
 
 **`numeric` and `decimal` become JSON strings.** A float round-trip loses

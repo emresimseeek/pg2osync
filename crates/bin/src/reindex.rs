@@ -1770,6 +1770,43 @@ mod tests {
             ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = AliasSink(vec![

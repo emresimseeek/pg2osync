@@ -8,7 +8,9 @@
 
 pub use pg2osync_core::aggregate::{AggregateSpec, apply_count};
 
-use crate::children::{any_predicate, key_lookup, pg_quote_ident, pg_quote_literal};
+use crate::children::{
+    ColumnTypeCache, any_predicate, array_type_of, key_lookup, pg_quote_ident, pg_quote_literal,
+};
 use crate::error::{Context as _, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -68,12 +70,24 @@ pub async fn fetch_counts(
     spec: &AggregateSpec,
     client: &Client,
     keys: &[Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<HashMap<String, i64>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let (predicate, param) =
-        any_predicate(&format!("t.{}", pg_quote_ident(&spec.foreign_key)), keys);
+    let array_type = array_type_of(
+        client,
+        key_types,
+        &spec.schema,
+        &spec.table,
+        &spec.foreign_key,
+    )
+    .await?;
+    let (predicate, param) = any_predicate(
+        &format!("t.{}", pg_quote_ident(&spec.foreign_key)),
+        keys,
+        Some(&array_type),
+    );
     // to_jsonb of the key rather than its text: the caller matches on the JSON
     // form, so a number and its rendering cannot drift apart
     let sql = format!(
@@ -99,13 +113,14 @@ pub async fn attach_aggregates_batch(
     docs: &mut [(Value, &mut Value)],
     aggregates: &[AggregateSpec],
     client: &Client,
+    key_types: &mut ColumnTypeCache,
 ) -> Result<()> {
     if docs.is_empty() {
         return Ok(());
     }
     let keys: Vec<Value> = docs.iter().map(|(key, _)| key.clone()).collect();
     for spec in aggregates {
-        let by_key = fetch_counts(spec, client, &keys).await?;
+        let by_key = fetch_counts(spec, client, &keys, key_types).await?;
         for (key, doc) in docs.iter_mut() {
             let count = by_key.get(&key_lookup(key)).copied().unwrap_or(0);
             apply_count(doc, spec, count);

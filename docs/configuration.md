@@ -52,7 +52,15 @@ startup. Secrets never appear in logs or error messages.
 | `server_id` | `424242` | MySQL: replica id, unique across the server's replicas |
 | `poll_column` | `"updated_at"` | Poll mode: default timestamp column |
 | `poll_interval_secs` | `30` | Poll mode: seconds between cycles |
-| `poll_page_size` | `5000` | Poll mode: rows per table per cycle |
+| `poll_page_size` | `5000` | Poll mode: rows per table per page |
+| `poll_overlap_secs` | `5` | Poll mode: seconds to rewind temporal (`timestamp`/`timestamptz`) watermarks each cycle. Covers late-committing transactions within that window only; rows committing later with an older timestamp, clock skew, and hard deletes are not covered. Poll mode loads the full table via `to_jsonb` at every start and keeps no durable watermark |
+| `auto_recover_lost_slot` | `true` | PostgreSQL WAL mode: when `false`, stops on an invalidated slot (`wal_status = 'lost'` or `invalidation_reason` set) instead of replacing it. When `true`, continuity loss (invalidated/missing slot, timeline change, publication change, or re-added table into a non-empty index) bumps `generation` and `version_base`, recreates the slot, reloads into the live index, and runs a version-border sweep (`_version < version_base` with `if_seq_no`/`if_primary_term`), capped at once per 24 hours for continuity losses. Non-versioned targets (Qdrant, Meilisearch) stop and print the rebuild command |
+| `slot_failover` | unset | PostgreSQL 17+: explicit `failover` property when creating or recreating the logical replication slot. When unset, recreating an invalidated slot preserves its previous `failover` value |
+| `lock_timeout_ms` | `5000` | PostgreSQL SQL connections: `lock_timeout` in ms (`0` disables) |
+| `statement_timeout_ms` | `30000` | PostgreSQL SQL connections: `statement_timeout` in ms (`0` disables; always `0` on `COPY` readers) |
+| `maintenance_statement_timeout_ms` | `1800000` | PostgreSQL maintenance SQL connections (`key_bounds`, `reconcile`, recovery sweeps): `statement_timeout` in ms (default 30 min; `0` disables) |
+| `idle_in_transaction_session_timeout_ms` | `60000` | PostgreSQL SQL connections: `idle_in_transaction_session_timeout` in ms (`0` disables) |
+| `application_name` | `"pg2osync"` or `"pg2osync:<name>"` | PostgreSQL `application_name` visible in `pg_stat_activity` |
 
 URL formats:
 
@@ -1955,11 +1963,13 @@ never calls this and pays nothing.
 | `bind` | `127.0.0.1:9100` | Listen address; use `0.0.0.0:9100` in a container |
 | `token_env` | unset | Variable holding a bearer token required on `/metrics` |
 
-Only `GET /metrics`, `GET /healthz` and `GET /healthz/<name>` are served;
-anything else is a 404. Neither health endpoint is ever authenticated, because
-a kubelet probe has nowhere to keep a token and a liveness check that fails on
-a missing one would restart a healthy pipeline. `/healthz` is the process
-being up and nothing more; `/healthz/<name>` is one source's readiness — see
+Only `GET /metrics`, `GET /healthz`, `GET /healthz/<name>`, `GET /readyz` and
+`GET /readyz/<name>` are served; anything else is a 404. None of the health or
+readiness endpoints is ever authenticated, because a kubelet probe has nowhere
+to keep a token and a probe that fails on a missing one would disrupt a healthy
+pipeline. `/healthz` is liveness only; `/healthz/<name>` is per-source
+liveness; `/readyz` and `/readyz/<name>` return `503` while a source is not
+`streaming` or its replication slot is invalidated — see
 [operations](operations.md#health) for what each answers.
 
 With `token_env` set, Prometheus sends the same token:

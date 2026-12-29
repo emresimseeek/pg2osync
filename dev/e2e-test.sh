@@ -3846,6 +3846,9 @@ curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$ADSLOT" > /dev/null
 # section is about
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-postgres-${ADSLOT}-public_add_late" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-postgres-${ADSLOT}-public_add_anchor" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-postgres-${ADSLOT}-public_add_late-g1" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-postgres-${ADSLOT}-public_add_anchor-g1" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/stream-state-postgres-${ADSLOT}" > /dev/null
 
 ad_write_config ""
 sync_spawn "$ADCONFIG" "$ADLOG"

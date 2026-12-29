@@ -16,6 +16,18 @@ pub enum BuildError {
     )]
     NoReplicaIdentity { schema: String, name: String },
 
+    #[error(
+        "table {schema}.{name} has REPLICA IDENTITY USING INDEX omitting primary key \
+         column(s) {missing}; snapshots key documents by primary key while streamed \
+         updates/deletes only carry the identity index. Run: \
+         ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT"
+    )]
+    ReplicaIdentityMismatch {
+        schema: String,
+        name: String,
+        missing: String,
+    },
+
     #[error("column '{col}' of {schema}.{name}: {source}")]
     ColumnConvert {
         col: String,
@@ -51,22 +63,70 @@ fn convert_column(
     })
 }
 
+/// Guard for a `RELATION` message (at start or after a live `ALTER TABLE`):
+/// a non-append-only table must carry its primary key in the replica identity.
+pub fn check_replica_identity(
+    rel: &Relation,
+    key_columns: Option<&[String]>,
+    append_only: bool,
+) -> Result<(), BuildError> {
+    if append_only {
+        return Ok(());
+    }
+    if rel.replica_identity == ReplicaIdentity::None {
+        return Err(BuildError::NoReplicaIdentity {
+            schema: rel.schema.clone(),
+            name: rel.name.clone(),
+        });
+    }
+    if rel.replica_identity == ReplicaIdentity::Index
+        && let Some(keys) = key_columns
+        && !keys.is_empty()
+    {
+        let missing: Vec<&str> = keys
+            .iter()
+            .filter(|k| {
+                !rel.columns
+                    .iter()
+                    .any(|c| c.name == **k && c.in_replica_identity)
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(BuildError::ReplicaIdentityMismatch {
+                schema: rel.schema.clone(),
+                name: rel.name.clone(),
+                missing: missing.join(", "),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Render the primary key as the document identity value:
 /// scalar when single-column, object keyed by column names when composite.
 ///
 /// `key_columns` is the table's primary key as the catalogue reports it.
 /// Under REPLICA IDENTITY FULL pgoutput flags *every* column as part of the
-/// identity, so the flags alone would turn the whole row into the key — a
-/// document id that changes with any column, never matching what the initial
-/// load filed the row under. The flags are the fallback for a relation the
-/// caller knows no key for.
+/// identity, and under USING INDEX a covering unique index may flag extra
+/// columns beyond the primary key — so the flags alone would give a row a
+/// different id from what the initial load filed it under. The flags are the
+/// fallback only for a relation the caller knows no key for.
 fn extract_pk(
     rel: &Relation,
     tuple: &Tuple,
     key_columns: Option<&[String]>,
 ) -> Result<Value, BuildError> {
+    if rel.replica_identity == ReplicaIdentity::Index {
+        check_replica_identity(rel, key_columns, false)?;
+    }
     let is_key = |col: &crate::pgoutput::RelationColumn| match key_columns {
-        Some(keys) if rel.replica_identity == ReplicaIdentity::Full && !keys.is_empty() => {
+        Some(keys)
+            if matches!(
+                rel.replica_identity,
+                ReplicaIdentity::Full | ReplicaIdentity::Index
+            ) && !keys.is_empty() =>
+        {
             keys.iter().any(|k| k == &col.name)
         }
         _ => col.in_replica_identity,
@@ -690,5 +750,37 @@ mod tests {
             RowKind::Delete { before, .. } => assert_eq!(before, None),
             other => panic!("unexpected kind {other:?}"),
         }
+    }
+
+    #[test]
+    fn replica_identity_index_missing_pk_is_rejected_and_superset_maps_to_pk() {
+        let mut wrong = users_relation(pgoutput::ReplicaIdentity::Index);
+        wrong.columns[0].in_replica_identity = false;
+        wrong.columns[1].in_replica_identity = true;
+        let keys = vec!["id".to_string()];
+        let err = check_replica_identity(&wrong, Some(&keys), false)
+            .expect_err("index on email omits pk id");
+        assert!(
+            err.to_string().contains("REPLICA IDENTITY DEFAULT"),
+            "{err}"
+        );
+
+        let row = tuple(vec![
+            TupleValue::Text(b"42".to_vec()),
+            TupleValue::Text(b"a@x.io".to_vec()),
+            TupleValue::Null,
+            TupleValue::Null,
+        ]);
+        assert!(
+            build_row_change(&wrong, Incoming::Insert(row.clone()), Some(&keys), false).is_err()
+        );
+
+        // Covering unique index on (id, email) still keys documents by id.
+        let mut superset = wrong;
+        superset.columns[0].in_replica_identity = true;
+        check_replica_identity(&superset, Some(&keys), false).expect("pk is covered");
+        let change = build_row_change(&superset, Incoming::Delete(row), Some(&keys), false)
+            .expect("uses pk column");
+        assert!(matches!(change.kind, RowKind::Delete { pk, .. } if pk == serde_json::json!(42)));
     }
 }

@@ -5,6 +5,7 @@ mod backfill;
 mod config;
 mod lease;
 mod reconcile;
+mod recovery;
 mod reindex;
 mod reload;
 mod resnapshot;
@@ -63,6 +64,10 @@ enum Command {
         /// names.
         #[arg(long, value_name = "NAME")]
         source: Option<String>,
+        /// Allow one automatic recovery even if the 24-hour cap was reached.
+        /// History divergence checks remain enforced.
+        #[arg(long)]
+        allow_recovery: bool,
     },
     /// Validate the config and check both connections.
     ///
@@ -523,7 +528,12 @@ async fn main() -> Result<()> {
 
 async fn run_command(command: Command) -> Result<()> {
     match command {
-        Command::Run { config, source } => {
+        Command::Run {
+            config,
+            source,
+            allow_recovery,
+        } => {
+            run::set_allow_recovery(allow_recovery);
             pipeline(chosen_sources(&config, source.as_deref())?, run::Mode::Run).await
         }
         Command::Bootstrap { config, source } => {
@@ -1030,7 +1040,7 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
     }
     let secrets = cfg.resolve_secrets()?;
     let sink = run::build_sink(&cfg, secrets.target_password)?;
-    let client = connect_pg(&cfg, &secrets.source_url).await?;
+    let client = connect_pg_maintenance(&cfg, &secrets.source_url).await?;
 
     let shared = cfg.shared_indexes();
     let mut total_orphans = 0usize;
@@ -1839,6 +1849,25 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
         stream: &pg2osync_core::checkpoint::StreamId,
     ) -> Result<Option<String>, pg2osync_core::CoreError> {
         self.inner.read_legacy_position_text(stream).await
+    }
+    fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+    async fn list_state(
+        &self,
+    ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError> {
+        Ok(Vec::new())
+    }
+    async fn resolve_indices_with_base(
+        &self,
+        _index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+        Ok(Vec::new())
+    }
+    async fn write_index_version_base(
+        &self,
+        _index: &str,
+        _version_base: u64,
+    ) -> Result<(), pg2osync_core::error::CoreError> {
+        Ok(())
     }
 }
 
@@ -2938,6 +2967,16 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
             .split_once('.')
             .context("table must be schema-qualified")?;
         let info = pg2osync_source::catalog::table_info(&client, schema, name).await?;
+        pg2osync_source::catalog::check_no_array_pk(&client, schema, name, &info.pk_columns)
+            .await?;
+        if cfg.source.mode == "wal" {
+            pg2osync_source::catalog::check_table_replica_identity(
+                schema,
+                name,
+                &info,
+                table.append_only,
+            )?;
+        }
         // the load would say the same thing later; here it also says what
         // to do about it
         if info.pk_columns.is_empty() && !table.append_only {
@@ -3082,7 +3121,20 @@ async fn report_privileges(
         );
     }
     if pre.publication_exists {
-        println!("✓ publication {} exists", cfg.source.publication);
+        let all_append_only = !cfg.sync.is_empty()
+            && cfg.sync.values().all(|t| t.append_only)
+            && tables.len() == cfg.sync.len();
+        pg2osync_source::catalog::check_publication_with_mode(
+            client,
+            &cfg.source.publication,
+            tables,
+            all_append_only,
+        )
+        .await?;
+        println!(
+            "✓ publication {} exists and matches config",
+            cfg.source.publication
+        );
     }
     if pre.slot_exists {
         println!("✓ replication slot {} exists", cfg.source.slot_name);
@@ -3359,7 +3411,7 @@ async fn status(
         let result = if caught_up {
             wait_until_caught_up(source.cfg.clone(), timeout).await
         } else {
-            status_of(source.cfg.clone(), max_retained_mb).await
+            status_of(source.cfg.clone(), &source.path, max_retained_mb).await
         };
         if let Err(e) = result {
             if total == 1 {
@@ -3372,7 +3424,11 @@ async fn status(
     every_source(&failed, total, "reported a problem")
 }
 
-async fn status_of(cfg: config::AppConfig, max_retained_mb: Option<u64>) -> Result<()> {
+async fn status_of(
+    cfg: config::AppConfig,
+    _config_path: &Path,
+    max_retained_mb: Option<u64>,
+) -> Result<()> {
     let secrets = cfg.resolve_secrets()?;
     let sink = run::build_sink(&cfg, secrets.target_password)?;
     match sink.read_checkpoint(&cfg.stream_id()).await? {
@@ -3386,6 +3442,59 @@ async fn status_of(cfg: config::AppConfig, max_retained_mb: Option<u64>) -> Resu
         "{}",
         lease::status_line(sink.read_lease(&cfg.stream_id()).await?.as_ref())
     );
+    if cfg.source.flavor != "mysql" && cfg.source.mode != "poll" {
+        let configured = run::configured_table_indices(&cfg);
+        let ckpt = sink.read_checkpoint(&cfg.stream_id()).await?.is_some();
+        let (st, _) = pg2osync_core::stream_state::load_state(
+            sink.as_ref(),
+            &cfg.stream_id(),
+            &configured,
+            ckpt,
+        )
+        .await?;
+        if let Some(id) = &st.identity {
+            println!(
+                "continuity: system_identifier={} timeline={}",
+                id.system_identifier, id.timeline_id
+            );
+        }
+        let pending = st.tables_to_load(&configured);
+        println!(
+            "continuity: generation={} version_base={} sweeps_due={}{}",
+            st.generation,
+            st.version_base,
+            st.sweeps_due.len(),
+            st.generation_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        );
+        if !pending.is_empty() {
+            println!("continuity: tables pending load: {}", pending.join(", "));
+        }
+        let blocked: Vec<_> = st
+            .sweeps_due
+            .iter()
+            .filter_map(|(t, s)| s.blocked.as_deref().map(|b| (t, s.border, b)))
+            .collect();
+        if !blocked.is_empty() {
+            println!("continuity: recovery INCOMPLETE — operator action needed for:");
+            for (table, border, msg) in blocked {
+                println!("  - {table} (border={border}): {msg}");
+            }
+        } else if st.has_pending_sweep() {
+            println!("continuity: version-border sweep PENDING");
+        }
+        if let Some(blocked) = &st.recovery_blocked {
+            println!("continuity: recovery BLOCKED: {blocked}");
+        }
+        if !st.recovery_history.is_empty() {
+            println!(
+                "continuity: {} continuity-loss recovery(ies) recorded",
+                st.recovery_history.len()
+            );
+        }
+    }
 
     if cfg.source.flavor == "mysql" {
         let source = mysql_source(&cfg, &secrets.source_url)?;
@@ -3408,24 +3517,32 @@ async fn status_of(cfg: config::AppConfig, max_retained_mb: Option<u64>) -> Resu
         } else {
             ""
         };
-        // A slot past `reserved` is on its way to being unusable, and `lost`
-        // already is: printing a big number without the server's own verdict
-        // leaves the reader to guess which.
-        let verdict = match slot.wal_status.as_str() {
-            "" | "reserved" => String::new(),
-            other => format!(" wal_status={other}"),
-        };
         println!(
-            "slot {}{mine}: active={} retained_wal={}{verdict}",
+            "slot {}{mine}: active={} retained_wal={} (restart_lsn={}) \
+             confirmed_lag={} (confirmed_flush_lsn={}) safe_wal_size={} wal_status={}",
             slot.name,
             slot.active,
             slot.retained_pretty(),
+            slot.restart_lsn.as_deref().unwrap_or("none"),
+            slot.confirmed_lag_pretty(),
+            slot.confirmed_flush_lsn.as_deref().unwrap_or("none"),
+            slot.safe_wal_pretty(),
+            if slot.wal_status.is_empty() {
+                "unknown"
+            } else {
+                slot.wal_status.as_str()
+            },
         );
         if slot.wal_status == "lost" {
             println!(
                 "  this slot can no longer be resumed from: the WAL it needed is gone, \
-                 so a pipeline using it starts with a full initial load"
+                 so a pipeline using it starts with a full initial load and stale-document sweep"
             );
+        } else if slot.wal_status == "extended" {
+            println!("  warning: slot exceeds max_wal_size (still within max_slot_wal_keep_size)");
+        }
+        if slot.safe_wal_size.is_none() {
+            println!("  warning: max_slot_wal_keep_size is unlimited; retention has no cap");
         }
     }
     let idle: Vec<&str> = slots
@@ -3447,27 +3564,18 @@ async fn status_of(cfg: config::AppConfig, max_retained_mb: Option<u64>) -> Resu
     }
     // Checked over every slot, not only the configured one: an orphan fills the
     // same disk, and the whole point of a scheduled check is that it runs when
-    // no pipeline is running to notice.
-    if let Some(limit_mb) = max_retained_mb {
-        let limit = limit_mb.saturating_mul(1024 * 1024) as i64;
-        let over: Vec<&pg2osync_source::catalog::SlotInfo> = slots
-            .iter()
-            .filter(|s| s.retained_bytes.unwrap_or(0) > limit)
-            .collect();
-        if !over.is_empty() {
-            for slot in &over {
-                println!(
-                    "\nslot {} is holding {}, over the {limit_mb} MB limit",
-                    slot.name,
-                    slot.retained_pretty()
-                );
-            }
-            bail!(
-                "{} slot(s) over the retention limit; the source keeps this WAL until \
-                 the pipeline catches up or the slot is dropped",
-                over.len()
-            );
+    // no pipeline is running to notice. Alarms fire on restart_lsn, wal_status
+    // and safe_wal_size.
+    let limit = max_retained_mb.map(|mb| mb.saturating_mul(1024 * 1024) as i64);
+    let alarms: Vec<String> = slots.iter().filter_map(|s| s.alarm_reason(limit)).collect();
+    if !alarms.is_empty() {
+        for reason in &alarms {
+            println!("\nALARM: {reason}");
         }
+        bail!(
+            "{} slot(s) raised an alarm (restart_lsn retention, wal_status, or safe_wal_size)",
+            alarms.len()
+        );
     }
     Ok(())
 }
@@ -3496,9 +3604,26 @@ async fn drop_slot(cfg: config::AppConfig, publication: bool) -> Result<()> {
 }
 
 async fn connect_pg(cfg: &config::AppConfig, source_url: &str) -> Result<tokio_postgres::Client> {
-    pg2osync_source::tls::connect(&cfg.tls_settings(source_url)?, source_url)
-        .await
-        .context("cannot connect to source PostgreSQL")
+    pg2osync_source::tls::connect_with_options(
+        &cfg.tls_settings(source_url)?,
+        source_url,
+        &cfg.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")
+}
+
+async fn connect_pg_maintenance(
+    cfg: &config::AppConfig,
+    source_url: &str,
+) -> Result<tokio_postgres::Client> {
+    pg2osync_source::tls::connect_with_options(
+        &cfg.tls_settings(source_url)?,
+        source_url,
+        &cfg.source.maintenance_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")
 }
 
 fn mysql_source(

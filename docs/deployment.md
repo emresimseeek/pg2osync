@@ -717,6 +717,9 @@ After upgrading from `2.0.1`, the first start sees an absent lease beside an
 existing checkpoint and waits one full fence window (`18s` at the `5s` default)
 before taking ownership; subsequent clean stops write a `released` marker so
 normal restarts acquire immediately.
+On PostgreSQL, rolling back to `2.0.1` stays open while `generation = 0` and
+requires a new target index after the first recovery (`generation >= 1`); see
+[Upgrading from 2.0.1 and rolling back](guides/self-hosted-postgres.md#upgrading-from-201-and-rolling-back).
 
 A newer version resumes from checkpoints in the current layout (schema v3). A
 checkpoint 1.x wrote is in an earlier layout and is not resumed from, so the

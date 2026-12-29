@@ -71,6 +71,11 @@ pub struct Metrics {
     /// reports it: `position_lag` is the gap between received and checkpointed,
     /// which stays kilobytes even while a slot pins gigabytes.
     pub slots: Mutex<Vec<SlotState>>,
+    /// 1 while this source's configured replication slot is invalidated.
+    slot_lost: AtomicBool,
+    /// 1 while recovery is incomplete (pending sweep, unsweepable table,
+    /// refused deletes, history divergence, or 24h auto-recovery cap hit).
+    recovery_incomplete: AtomicBool,
     /// Where this source is in its life, as a number so it can be read
     /// without a lock from a scrape or a health probe.
     state: AtomicU8,
@@ -81,15 +86,26 @@ pub struct Metrics {
 pub struct SlotState {
     pub name: String,
     pub active: bool,
-    /// WAL the slot forbids recycling, in bytes. `None` when the slot has never
-    /// reserved a position.
+    /// WAL the slot forbids recycling (from `restart_lsn`), in bytes. `None`
+    /// when the slot has never reserved a position.
     pub retained_bytes: Option<u64>,
-    /// How much more WAL can be written before the slot is lost. The server
-    /// leaves this null when `max_slot_wal_keep_size` is unlimited — which is
-    /// precisely the case that fills a disk, so its absence is the warning.
-    pub safe_wal_size: Option<u64>,
+    /// WAL between the server head and `confirmed_flush_lsn`, in bytes.
+    pub confirmed_lag_bytes: Option<u64>,
+    /// How much more WAL can be written before the slot is lost; negative once
+    /// past `max_slot_wal_keep_size`. The server leaves this null when
+    /// `max_slot_wal_keep_size` is unlimited — which is precisely the case that
+    /// fills a disk, so its absence is the warning.
+    pub safe_wal_size: Option<i64>,
     /// `reserved`, `extended`, `unreserved` or `lost`.
     pub wal_status: String,
+    /// Non-NULL on PostgreSQL 17+ when the slot has been invalidated.
+    pub invalidation_reason: Option<String>,
+}
+
+impl SlotState {
+    pub fn is_lost(&self) -> bool {
+        self.wal_status == "lost" || self.invalidation_reason.is_some()
+    }
 }
 
 /// Where one source is in its life.
@@ -148,6 +164,15 @@ impl LeaseState {
             2 => Self::Fenced,
             3 => Self::Lost,
             _ => Self::Pending,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Held => "held",
+            Self::Fenced => "fenced",
+            Self::Lost => "lost",
         }
     }
 }
@@ -255,6 +280,23 @@ impl Metrics {
         *self.slots.lock().unwrap() = slots;
     }
 
+    pub fn set_slot_lost(&self, lost: bool) {
+        self.slot_lost.store(lost, Ordering::Relaxed);
+    }
+
+    pub fn slot_lost(&self) -> bool {
+        self.slot_lost.load(Ordering::Relaxed)
+    }
+
+    pub fn set_recovery_incomplete(&self, incomplete: bool) {
+        self.recovery_incomplete
+            .store(incomplete, Ordering::Relaxed);
+    }
+
+    pub fn recovery_incomplete(&self) -> bool {
+        self.recovery_incomplete.load(Ordering::Relaxed)
+    }
+
     pub fn set_state(&self, state: SourceState) {
         self.state.store(state.code(), Ordering::Relaxed);
     }
@@ -360,6 +402,13 @@ impl Metrics {
             &src,
             u8::from(self.sink_auth_failed.load(Ordering::Relaxed)),
         );
+        out.push(
+            "pg2osync_recovery_incomplete",
+            "1 while documents of deleted rows may be left because a sweep cannot run, 0 otherwise",
+            "gauge",
+            &src,
+            u8::from(self.recovery_incomplete()),
+        );
         if self.lease_tracked.load(Ordering::Relaxed) {
             out.push(
                 "pg2osync_lease_state",
@@ -457,7 +506,16 @@ impl Metrics {
             if let Some(bytes) = slot.retained_bytes {
                 out.push(
                     "pg2osync_slot_retained_bytes",
-                    "WAL bytes a replication slot forbids the source from recycling",
+                    "WAL bytes a replication slot forbids the source from recycling (restart_lsn)",
+                    "gauge",
+                    &labels,
+                    bytes,
+                );
+            }
+            if let Some(bytes) = slot.confirmed_lag_bytes {
+                out.push(
+                    "pg2osync_slot_confirmed_lag_bytes",
+                    "WAL bytes between the source head and confirmed_flush_lsn",
                     "gauge",
                     &labels,
                     bytes,
@@ -479,6 +537,13 @@ impl Metrics {
                 "gauge",
                 &labels,
                 u8::from(slot.active),
+            );
+            out.push(
+                "pg2osync_slot_lost",
+                "1 when the slot is invalidated (wal_status=lost or invalidation_reason set)",
+                "gauge",
+                &labels,
+                u8::from(slot.is_lost()),
             );
             for known in ["reserved", "extended", "unreserved", "lost"] {
                 out.push(
@@ -667,6 +732,49 @@ impl Registry {
             .map(|(_, metrics)| metrics.state())
     }
 
+    /// Readiness of one source: `(state, slot_lost, recovery_incomplete)`, or
+    /// `None` when unknown.
+    pub fn readiness_of(&self, name: &str) -> Option<(SourceState, bool, bool)> {
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, metrics)| {
+                (
+                    metrics.state(),
+                    metrics.slot_lost(),
+                    metrics.recovery_incomplete(),
+                )
+            })
+    }
+
+    /// Readiness of all registered sources: returns the first unready reason.
+    ///
+    /// Note: operator-only `incomplete_tables` keep `/readyz` at `200` (a pod
+    /// that can never become ready helps nobody); they remain visible via the
+    /// `pg2osync_recovery_incomplete` metric, error logs, and `pg2osync status`.
+    pub fn readiness_error(&self) -> Option<String> {
+        for (name, metrics) in self.sources.lock().unwrap().iter() {
+            if metrics.slot_lost() {
+                return Some(format!("{name}: slot_lost"));
+            }
+            if metrics.sink_auth_failed() {
+                return Some(format!("{name}: sink_auth_failed"));
+            }
+            if let Some(lease) = metrics.lease_state()
+                && matches!(lease, LeaseState::Fenced | LeaseState::Lost)
+            {
+                return Some(format!("{name}: lease_{}", lease.as_str()));
+            }
+            let state = metrics.state();
+            if state != SourceState::Streaming {
+                return Some(format!("{name}: {}", state.as_str()));
+            }
+        }
+        None
+    }
+
     /// Whether one source is currently reporting a sink authentication failure.
     pub fn auth_failed_of(&self, name: &str) -> Option<bool> {
         self.sources
@@ -745,6 +853,42 @@ fn respond(request: &str, token: Option<&str>, registry: &Registry) -> Response 
         return match registry.state_of(name) {
             Some(state) if state.is_live() => Response::text("200 OK", state.as_str()),
             Some(state) => Response::text("503 Service Unavailable", state.as_str()),
+            None => Response::text(
+                "404 Not Found",
+                &format!("no source is called {name:?}; this process runs: {}", {
+                    let names = registry.names();
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                }),
+            ),
+        };
+    }
+    if path == "/readyz" {
+        return match registry.readiness_error() {
+            None => Response::text("200 OK", "ready"),
+            Some(reason) => Response::text("503 Service Unavailable", &reason),
+        };
+    }
+    if let Some(name) = path.strip_prefix("/readyz/") {
+        if registry.auth_failed_of(name) == Some(true) {
+            return Response::text("503 Service Unavailable", "sink_auth_failed");
+        }
+        match registry.lease_state_of(name) {
+            Some(LeaseState::Fenced) => {
+                return Response::text("503 Service Unavailable", "lease_fenced");
+            }
+            Some(LeaseState::Lost) => {
+                return Response::text("503 Service Unavailable", "lease_lost");
+            }
+            Some(LeaseState::Pending | LeaseState::Held) | None => {}
+        }
+        return match registry.readiness_of(name) {
+            Some((_, true, _)) => Response::text("503 Service Unavailable", "slot_lost"),
+            Some((SourceState::Streaming, false, _)) => Response::text("200 OK", "ready"),
+            Some((state, false, _)) => Response::text("503 Service Unavailable", state.as_str()),
             None => Response::text(
                 "404 Not Found",
                 &format!("no source is called {name:?}; this process runs: {}", {
@@ -976,14 +1120,43 @@ mod tests {
         assert_eq!(body(post, None).0, "405 Method Not Allowed");
     }
 
-    fn slot(name: &str, retained: Option<u64>, safe: Option<u64>, status: &str) -> SlotState {
+    fn slot(name: &str, retained: Option<u64>, safe: Option<i64>, status: &str) -> SlotState {
         SlotState {
             name: name.into(),
             active: false,
             retained_bytes: retained,
+            confirmed_lag_bytes: Some(128),
             safe_wal_size: safe,
             wal_status: status.into(),
+            invalidation_reason: None,
         }
+    }
+
+    #[test]
+    fn readiness_fails_when_slot_is_lost_or_source_is_not_streaming() {
+        let registry = Registry::default();
+        let m = registry.register("orders");
+        assert_eq!(
+            respond(&get("/readyz", ""), None, &registry).status,
+            "503 Service Unavailable"
+        );
+        m.set_state(SourceState::Streaming);
+        assert_eq!(
+            respond(&get("/readyz", ""), None, &registry).status,
+            "200 OK"
+        );
+        m.set_slot_lost(true);
+        let resp = respond(&get("/readyz/orders", ""), None, &registry);
+        assert_eq!(resp.status, "503 Service Unavailable");
+        assert_eq!(resp.body, "slot_lost\n");
+        assert_eq!(
+            respond(&get("/readyz", ""), None, &registry).status,
+            "503 Service Unavailable"
+        );
+        assert_eq!(
+            respond(&get("/healthz", ""), None, &registry).status,
+            "200 OK"
+        );
     }
 
     #[test]
@@ -993,10 +1166,14 @@ mod tests {
         let out = metrics.render("orders");
         assert!(out.contains("pg2osync_slot_retained_bytes{source=\"orders\",slot=\"s\"} 4096"));
         assert!(
+            out.contains("pg2osync_slot_confirmed_lag_bytes{source=\"orders\",slot=\"s\"} 128")
+        );
+        assert!(
             out.contains(
                 "pg2osync_slot_wal_status{source=\"orders\",slot=\"s\",status=\"lost\"} 1"
             )
         );
+        assert!(out.contains("pg2osync_slot_lost{source=\"orders\",slot=\"s\"} 1"));
         assert!(out.contains(
             "pg2osync_slot_wal_status{source=\"orders\",slot=\"s\",status=\"reserved\"} 0"
         ));
@@ -1129,6 +1306,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_run_is_visible_until_it_has_run() {
+        let metrics = Metrics::default();
+        let series = "pg2osync_recovery_incomplete{source=\"orders\"}";
+        assert!(metrics.render("orders").contains(&format!("{series} 0")));
+        metrics.set_recovery_incomplete(true);
+        assert!(metrics.render("orders").contains(&format!("{series} 1")));
+        metrics.set_recovery_incomplete(false);
+        assert!(metrics.render("orders").contains(&format!("{series} 0")));
     }
 
     #[test]

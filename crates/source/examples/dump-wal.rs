@@ -57,6 +57,9 @@ async fn main() -> Result<()> {
         aggregates: Default::default(),
         child_parents: Default::default(),
         parent_pk_columns: Default::default(),
+        application_name: Some("pg2osync-dump-wal".into()),
+        auto_recover_lost_slot: true,
+        version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     };
 
     let admin = pg2osync_source::tls::connect(&tls, &url).await?;

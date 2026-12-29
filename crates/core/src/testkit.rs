@@ -384,6 +384,7 @@ impl SinkTestHarness {
             stream: mine.clone(),
             ordering: Position::from_bytes(0x1B4F2A8u64.to_be_bytes()),
             position: "0/1B4F2A8".into(),
+            generation: None,
         };
         sink.write_checkpoint(&checkpoint).await?;
         match sink.read_checkpoint(&mine).await? {

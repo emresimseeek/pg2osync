@@ -65,6 +65,28 @@ pub struct SourceConfig {
     /// poll mode: rows fetched per table per cycle
     #[serde(default = "default_poll_page_size")]
     pub poll_page_size: i64,
+    /// poll mode: seconds to rewind a temporal watermark each cycle so
+    /// transactions that commit late are still picked up
+    #[serde(default = "default_poll_overlap_secs")]
+    pub poll_overlap_secs: u64,
+    /// PostgreSQL SQL connection lock_timeout in milliseconds (0 disables).
+    #[serde(default = "default_lock_timeout_ms")]
+    pub lock_timeout_ms: u64,
+    /// PostgreSQL SQL connection statement_timeout in milliseconds (0 disables;
+    /// COPY reader connections always disable statement_timeout).
+    #[serde(default = "default_statement_timeout_ms")]
+    pub statement_timeout_ms: u64,
+    /// PostgreSQL statement_timeout in milliseconds for maintenance queries
+    /// (boundary sampling, counts, reconciliation sweeps; 0 disables).
+    #[serde(default = "default_maintenance_statement_timeout_ms")]
+    pub maintenance_statement_timeout_ms: u64,
+    /// PostgreSQL SQL connection idle_in_transaction_session_timeout in
+    /// milliseconds (0 disables).
+    #[serde(default = "default_idle_in_txn_timeout_ms")]
+    pub idle_in_transaction_session_timeout_ms: u64,
+    /// PostgreSQL application_name visible in pg_stat_activity.
+    #[serde(default)]
+    pub application_name: Option<String>,
     pub url: Option<String>,
     pub url_env: Option<String>,
     /// libpq spelling: disable | prefer | require | verify-ca | verify-full.
@@ -113,6 +135,17 @@ pub struct SourceConfig {
     pub slot_name: String,
     #[serde(default = "default_publication")]
     pub publication: String,
+    /// When the logical replication slot is invalidated (`wal_status = 'lost'`
+    /// or `invalidation_reason` set), drop and recreate it (preserving
+    /// `failover = true` when set), reload into the live index, and sweep stale
+    /// documents. Disable when operators want to inspect and recover manually.
+    #[serde(default = "default_auto_recover_lost_slot")]
+    pub auto_recover_lost_slot: bool,
+    /// Optional explicit `failover` flag when creating or recreating the
+    /// logical replication slot (PostgreSQL 17+). When unset, recreating an
+    /// invalidated slot preserves its previous `failover` value.
+    #[serde(default)]
+    pub slot_failover: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -129,6 +162,57 @@ fn default_poll_interval() -> u64 {
 
 fn default_poll_page_size() -> i64 {
     5000
+}
+
+fn default_poll_overlap_secs() -> u64 {
+    5
+}
+
+fn default_lock_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_statement_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_maintenance_statement_timeout_ms() -> u64 {
+    1_800_000
+}
+
+fn default_idle_in_txn_timeout_ms() -> u64 {
+    60_000
+}
+
+fn default_auto_recover_lost_slot() -> bool {
+    true
+}
+
+impl SourceConfig {
+    /// Session timeouts and `application_name` for ordinary PostgreSQL SQL
+    /// connections. Call `.for_copy()` on COPY readers.
+    pub fn sql_session_options(&self) -> pg2osync_source::tls::SqlSessionOptions {
+        let app = self
+            .application_name
+            .clone()
+            .unwrap_or_else(|| match &self.name {
+                Some(name) if !name.is_empty() => format!("pg2osync:{name}"),
+                _ => "pg2osync".into(),
+            });
+        pg2osync_source::tls::SqlSessionOptions {
+            application_name: app,
+            lock_timeout_ms: self.lock_timeout_ms,
+            statement_timeout_ms: self.statement_timeout_ms,
+            idle_in_transaction_session_timeout_ms: self.idle_in_transaction_session_timeout_ms,
+        }
+    }
+
+    /// Session options with `maintenance_statement_timeout_ms` for boundary
+    /// sampling, counts, and reconciliation sweeps.
+    pub fn maintenance_session_options(&self) -> pg2osync_source::tls::SqlSessionOptions {
+        self.sql_session_options()
+            .for_maintenance(self.maintenance_statement_timeout_ms)
+    }
 }
 
 fn default_flavor() -> String {

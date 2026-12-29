@@ -281,6 +281,9 @@ pub struct PipelineCtx {
     /// How the position gauges draw a position. `None` for a source with no
     /// numeric form, which leaves the gauges absent.
     pub project_position: Option<PositionProjection>,
+    /// Stream generation stamped onto persisted checkpoints so recovery
+    /// feedback is distinguishable from a pre-failover checkpoint.
+    pub generation: Option<u64>,
 }
 
 /// One span per batch: the unit an operator follows from the replication log
@@ -377,6 +380,7 @@ pub async fn run(
     let ckpt_render = render_position;
     let ckpt_metrics = ctx.metrics.clone();
     let ckpt_project = ctx.project_position.clone();
+    let ckpt_generation = ctx.generation;
     // Read per iteration rather than captured, so a reloaded interval takes
     // effect — one interval late, since the sleep already under way is the old
     // one and cutting it short would persist a checkpoint nobody asked for.
@@ -405,6 +409,7 @@ pub async fn run(
                     stream: ckpt_stream.clone(),
                     ordering: position.clone(),
                     position: ckpt_render(position),
+                    generation: ckpt_generation,
                 };
                 let span = tracing::info_span!(
                     target: "pg2osync::checkpoint",
@@ -2864,6 +2869,42 @@ mod pipeline_tests {
         ) -> Result<bool, CoreError> {
             pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
         }
+        fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+            Ok(None)
+        }
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
     }
 
     fn row(id: i64) -> ChangeEvent {
@@ -3042,6 +3083,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics,
             project_position,
+            generation: None,
         });
         let stream = StreamId {
             source: SOURCE_POSTGRES.into(),
@@ -3995,6 +4037,42 @@ mod pipeline_tests {
         ) -> Result<bool, CoreError> {
             pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
         }
+        fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+            Ok(None)
+        }
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
     }
 
     /// One batch carrying a single upsert at `lsn`, which is what the writer
@@ -4425,6 +4503,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         let stream = StreamId {
             source: SOURCE_POSTGRES.into(),
@@ -4568,6 +4647,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         for event in [row_doc(7, json!({"id": 7, "name": "x"})), commit(0x100)] {
             events_tx.send(event).await.unwrap();
@@ -4626,6 +4706,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: metrics.clone(),
             project_position: project(),
+            generation: None,
         });
         for event in [row_doc(7, json!({"id": 7, "price": "abc"})), commit(0x100)] {
             events_tx.send(event).await.unwrap();
@@ -4688,6 +4769,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         for event in [moved(1, 2, &["bio"]), commit(0x900)] {
             events_tx.send(event).await.unwrap();
@@ -5002,6 +5084,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         events_tx
             .send(row_doc(7, json!({"id": 7, "tenant": null})))
@@ -5067,6 +5150,7 @@ mod pipeline_tests {
             load_done_tx: load_done_tx.clone(),
             metrics,
             project_position: project(),
+            generation: None,
         });
         (ctx, ack_tx, load_done_tx)
     }
@@ -5391,6 +5475,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         for event in script {
             events_tx.send(event).await.expect("channel has room");
@@ -6000,6 +6085,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: metrics.clone(),
             project_position: project(),
+            generation: None,
         });
         let stream = StreamId {
             source: SOURCE_POSTGRES.into(),
@@ -6354,6 +6440,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         for event in script {
             events_tx.send(event).await.expect("channel has room");
@@ -6598,6 +6685,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         for event in script {
             events_tx.send(event).await.expect("channel has room");
@@ -6793,6 +6881,7 @@ mod pipeline_tests {
             load_done_tx,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             project_position: project(),
+            generation: None,
         });
         let stream = StreamId {
             source: SOURCE_POSTGRES.into(),
@@ -7054,6 +7143,43 @@ mod pipeline_tests {
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(GatedSink {
@@ -7237,6 +7363,43 @@ mod pipeline_tests {
                 r: &str,
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 

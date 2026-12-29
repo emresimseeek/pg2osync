@@ -316,7 +316,7 @@ check "the row written while it was down arrives" "$(os_count e2e_multi_my_users
 # of them back to a full load. The two sources say it in their own words: a WAL
 # position is a checkpoint, a binlog coordinate is a file and an offset.
 check "both sources resumed from a checkpoint" \
-  "$(tail -n "+$((MARK + 1))" "$LOG" | grep -cE "resuming from checkpoint|resuming binlog from")" "2"
+  "$(tail -n "+$((MARK + 1))" "$LOG" | grep -cE "resuming generation [0-9]+ .* at checkpoint|resuming binlog from")" "2"
 await_state mysrc streaming || true
 check "the MySQL source is streaming again" "$(state_of mysrc)" "streaming"
 check "the PostgreSQL source came back too" "$(state_of pgsrc)" "streaming"

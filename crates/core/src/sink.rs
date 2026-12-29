@@ -237,6 +237,24 @@ pub struct ConditionalDeleteOutcome {
     pub rejected: Vec<(String, String, String)>,
 }
 
+/// One live document hit returned by `scan_versions_page` for border sweeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedVersion {
+    pub index: String,
+    pub id: String,
+    pub routing: Option<String>,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+/// One page of a version scan; `cursor` is `None` when the scan is exhausted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionScanPage {
+    pub cursor: Option<String>,
+    pub hits: Vec<ScannedVersion>,
+}
+
 /// Index settings put aside while an initial load runs, so they can be put
 /// back afterwards. Opaque to the engine: only the sink knows what it saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,6 +262,15 @@ pub struct BulkLoadSettings(pub Vec<(String, Option<String>, Option<String>)>);
 
 /// Callback fired on sink auth failures (`Some(reason)`) and recovery (`None`).
 pub type AuthErrorObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+/// Boxed future returning the result of claiming target indices before write.
+pub type ClaimFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send + 'static>>;
+
+/// Callback invoked inside a sink before the first write into an index (after
+/// template-based creation, before documents land) to record ownership and
+/// mirror `_meta.pg2osync.version_base`.
+pub type IndexClaimer = std::sync::Arc<dyn Fn(Vec<String>) -> ClaimFuture + Send + Sync>;
 
 /// Boxed future resolving when the lease stops being valid for an in-flight write.
 pub type LostFuture =
@@ -358,8 +385,15 @@ pub trait Sink: Send + Sync {
 
     /// Install a lease guard checked before every mutating request (including
     /// retry attempts and split halves), capping each request timeout to the
-    /// remaining lease window.
-    fn set_write_guard(&self, _guard: WriteGuard) {}
+    /// remaining lease window. Required (no default) so wrapper sinks cannot
+    /// silently drop lease fencing.
+    fn set_write_guard(&self, guard: WriteGuard);
+
+    /// Install a hook invoked before the first write into an index so aliases
+    /// are resolved to concrete names, claimed in stream state, and mirrored
+    /// with `_meta.pg2osync.version_base` before any document lands. Required
+    /// (no default) so wrapper sinks cannot silently skip index claiming.
+    fn set_index_claimer(&self, claimer: IndexClaimer);
 
     /// Make everything written so far visible to search.
     ///
@@ -440,6 +474,25 @@ pub trait Sink: Send + Sync {
         Err(CoreError::Sink(
             "this target cannot guard deletes with seq_no and primary_term".into(),
         ))
+    }
+
+    /// Scan live documents across `index` (static name or glob), returning
+    /// `_version`, `_seq_no`, and `_primary_term` for version-border sweeps.
+    /// Pass `cursor: None` to start; call [`close_version_scan`] when done.
+    async fn scan_versions_page(
+        &self,
+        _index: &str,
+        _cursor: Option<&str>,
+        _size: usize,
+    ) -> Result<VersionScanPage, CoreError> {
+        Err(CoreError::Sink(
+            "this target cannot scan document versions for border sweeps".into(),
+        ))
+    }
+
+    /// Best-effort cleanup of a cursor returned by [`scan_versions_page`].
+    async fn close_version_scan(&self, _cursor: &str) -> Result<(), CoreError> {
+        Ok(())
     }
 
     /// The open indices `pattern` claims, by `index_matches_pattern`'s rule,
@@ -600,25 +653,22 @@ pub trait Sink: Send + Sync {
     /// (no default) so wrapper sinks must explicitly forward it.
     async fn clear_reject(&self, id: &str) -> Result<(), CoreError>;
 
-    /// Read a small named state document from the target.
-    ///
-    /// Initial-load progress lives here for the reason the checkpoint does:
-    /// only the target is visible to both the process that stopped and the one
-    /// that takes over. A target with nowhere to keep it answers `None`, which
-    /// costs a reload and never a gap.
-    async fn read_state(&self, _key: &str) -> Result<Option<Value>, CoreError> {
-        Ok(None)
-    }
+    /// Read a small named state document from the target. Required (no default)
+    /// so wrapper sinks cannot silently drop stream state reads.
+    async fn read_state(&self, key: &str) -> Result<Option<Value>, CoreError>;
 
-    /// Persist a named state document durably.
-    async fn write_state(&self, _key: &str, _doc: &Value) -> Result<(), CoreError> {
-        Ok(())
-    }
+    /// Persist a named state document durably. Required (no default) so wrapper
+    /// sinks cannot silently drop stream state writes.
+    async fn write_state(&self, key: &str, doc: &Value) -> Result<(), CoreError>;
 
-    /// Remove a named state document; absent is success.
-    async fn clear_state(&self, _key: &str) -> Result<(), CoreError> {
-        Ok(())
-    }
+    /// Remove a named state document; absent is success. Required (no default)
+    /// so wrapper sinks cannot silently skip state deletes.
+    async fn clear_state(&self, key: &str) -> Result<(), CoreError>;
+
+    /// List all `(id, doc)` entries stored in the metadata index/table,
+    /// including foreign checkpoints and `stream-state-*` documents (B2).
+    /// Required (no default) so wrapper sinks cannot silently hide co-owners.
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError>;
 
     /// Persist the pipeline checkpoint durably.
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError>;
@@ -689,8 +739,34 @@ pub trait Sink: Send + Sync {
         Ok(None)
     }
 
+    /// Resolve an index name, alias, or glob to concrete index names paired
+    /// with each index's `_meta.pg2osync.version_base` (when present).
+    /// Returns an empty list when the index does not exist or the target does
+    /// not expose index `_meta`. Required (no default) so wrapper sinks cannot
+    /// silently skip alias resolution or border sweeps.
+    async fn resolve_indices_with_base(
+        &self,
+        index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError>;
+
+    /// Ensure `_meta.pg2osync.version_base` is at least `version_base` on every
+    /// concrete index resolved from `index`, preserving other `_meta` keys.
+    /// Does not write when already `>= version_base`; retries up to 3 times on
+    /// concurrent overwrites and returns an error if verification still fails.
+    /// Required (no default) so wrapper sinks cannot silently drop `_meta` mirroring.
+    async fn write_index_version_base(
+        &self,
+        index: &str,
+        version_base: u64,
+    ) -> Result<(), CoreError>;
+
     /// Cheap health probe for /status and reconnect logic.
     async fn health(&self) -> Result<Health, CoreError>;
+
+    /// Record the source's current monotonic position (e.g. PostgreSQL WAL LSN)
+    /// so bulk version conflicts against a higher version from an older backup
+    /// or diverged timeline can be reported as errors instead of ignored.
+    fn note_source_lsn(&self, _lsn: u64) {}
 
     /// Whether the target has an ingest pipeline of this name, so `validate`
     /// can refuse a configuration naming one that does not exist before the

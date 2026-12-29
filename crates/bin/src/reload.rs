@@ -393,6 +393,12 @@ pub fn classify(old: &AppConfig, new: &AppConfig) -> Plan {
             poll_column,
             poll_interval_secs,
             poll_page_size,
+            poll_overlap_secs,
+            lock_timeout_ms,
+            statement_timeout_ms,
+            maintenance_statement_timeout_ms,
+            idle_in_transaction_session_timeout_ms,
+            application_name,
             url,
             url_env,
             sslmode,
@@ -406,6 +412,7 @@ pub fn classify(old: &AppConfig, new: &AppConfig) -> Plan {
             load_workers,
             slot_name,
             publication,
+            auto_recover_lost_slot,
         ]
     );
     refuse_changed!(

@@ -340,9 +340,27 @@ async fn load_one_guarded(
     // file's for its whole duration. Dropping the sender is what says so: a
     // receiver keeps answering with the last value sent.
     let settings_rx = cfg.engine.settings_channel().1;
+    let pg_shared_state = if cfg.source.flavor != "mysql" {
+        let configured = run::configured_table_indices(cfg);
+        let has_ckpt = sink.read_checkpoint(&stream_id).await?.is_some();
+        let (state, _) = pg2osync_core::stream_state::load_state(
+            sink.as_ref(),
+            &stream_id,
+            &configured,
+            has_ckpt,
+        )
+        .await?;
+        Some(Arc::new(tokio::sync::Mutex::new(state)))
+    } else {
+        None
+    };
+    let writing_sink = match &pg_shared_state {
+        Some(st) => run::attach_writing_sink(&sink, stream_id.clone(), st.clone()),
+        None => sink.clone(),
+    };
     let ctx = run::pipeline_ctx(
         cfg,
-        sink.clone(),
+        writing_sink.clone(),
         metrics,
         ack_tx,
         load_done_tx,
@@ -386,11 +404,12 @@ async fn load_one_guarded(
                     source_url,
                     admin_url,
                     &copy_tx,
-                    sink.as_ref(),
+                    writing_sink.as_ref(),
                     &stream_id,
                     load_done_rx,
                     scope,
                     page_guard,
+                    pg_shared_state.as_deref(),
                 )
                 .await
             }
@@ -414,6 +433,7 @@ async fn postgres(
     load_done: watch::Receiver<u64>,
     scope: &LoadScope,
     page_guard: Option<&PageGuard>,
+    shared_state: Option<&tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
 ) -> Result<()> {
     let tls = cfg.tls_settings(source_url)?;
     let admin = pg2osync_source::tls::connect(&tls, admin_url)
@@ -434,6 +454,7 @@ async fn postgres(
         stream_id,
         load_done,
         scope,
+        shared_state,
         page_guard,
     )
     .await

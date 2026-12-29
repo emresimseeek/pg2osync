@@ -61,7 +61,7 @@ pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
 /// Serialize a checkpoint into its stored document form.
 pub fn checkpoint_doc(ckpt: &Checkpoint) -> Value {
-    json!({
+    let mut doc = json!({
         "source": ckpt.stream.source,
         "stream": ckpt.stream.stream,
         "slot_name": ckpt.stream.stream,
@@ -71,7 +71,13 @@ pub fn checkpoint_doc(ckpt: &Checkpoint) -> Value {
         "instance_id": std::env::var("PG2OSYNC_INSTANCE_ID").unwrap_or_default(),
         "updated_at_epoch": chrono_now(),
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
-    })
+    });
+    if let Some(generation) = ckpt.generation
+        && generation > 0
+    {
+        doc["generation"] = json!(generation);
+    }
+    doc
 }
 
 /// Parse a stored checkpoint document, or `None` for anything that is not a
@@ -93,10 +99,12 @@ pub fn checkpoint_from_doc(src: &Value) -> Option<Checkpoint> {
     };
     let position = src["position"].as_str()?.to_string();
     let ordering = Position::from_hex(src["ordering"].as_str()?).ok()?;
+    let generation = src.get("generation").and_then(Value::as_u64);
     Some(Checkpoint {
         stream,
         ordering,
         position,
+        generation,
     })
 }
 
@@ -187,9 +195,14 @@ pub struct OpenSearchSink {
     require_alias: bool,
     /// Notified immediately on 401/403 responses and recovery during retries.
     auth_observer: Mutex<Option<AuthObserver>>,
+    /// Highest source WAL LSN observed on this source (0 when unknown).
+    source_lsn_ceiling: std::sync::atomic::AtomicU64,
     /// Checked before every mutating attempt to fence retries and split halves
     /// and cap request timeouts to the remaining lease window.
     write_guard: Mutex<Option<WriteGuard>>,
+    /// Invoked before the first write into an index to claim ownership and
+    /// mirror `_meta.pg2osync.version_base`.
+    index_claimer: Mutex<Option<pg2osync_core::sink::IndexClaimer>>,
 }
 
 pub(crate) async fn run_guarded<T, Fut>(
@@ -255,8 +268,15 @@ pub(crate) fn check_index_write_body(
 pub(crate) type AuthObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 pub(crate) enum BulkAttempt {
-    Ok { permanent: Vec<(usize, String)> },
-    Split { reason: String },
+    Ok {
+        permanent: Vec<(usize, String)>,
+        /// Concrete `_index` names echoed by each bulk item response so an
+        /// alias switched mid-request is claimed before the checkpoint moves.
+        concrete_indices: Vec<String>,
+    },
+    Split {
+        reason: String,
+    },
 }
 
 fn bulk_split_reason(status: u16, body: &Value) -> String {
@@ -625,8 +645,155 @@ pub(crate) fn count_bulk_deletes(
     Ok(deleted)
 }
 
-/// Validate a `_refresh` response so shard failures are never treated as a
-/// clean refresh before a search or cascade delete.
+/// Extract the existing document version from an OpenSearch/Elasticsearch
+/// `version_conflict_engine_exception` reason string, when reported.
+pub(crate) fn parse_conflict_version(reason: &str) -> Option<u64> {
+    for marker in ["current version [", "higher version ["] {
+        if let Some(rest) = reason.split_once(marker).map(|(_, r)| r)
+            && let Some(num) = rest.split_once(']').map(|(n, _)| n)
+            && let Ok(v) = num.trim().parse::<u64>()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Return `(concrete_index_name, current_version_base)` for every index in a
+/// `GET /{index}/_mapping` response body.
+pub(crate) fn indices_with_meta_version_base(body: &Value) -> Vec<(String, Option<u64>)> {
+    body.as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(name, entry)| {
+                    let base = entry
+                        .get("mappings")
+                        .and_then(|m| m.get("_meta"))
+                        .and_then(|meta| meta.get("pg2osync"))
+                        .and_then(|p| p.get("version_base"))
+                        .and_then(Value::as_u64);
+                    (name.clone(), base)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build a `_meta` mapping update that raises `pg2osync.version_base` to at
+/// least `version_base` while keeping all other `_meta` keys. Returns `None`
+/// when the mapping already holds `>= version_base`.
+pub(crate) fn merge_meta_version_base(entry: &Value, version_base: u64) -> Option<Value> {
+    let mut meta = entry
+        .get("mappings")
+        .and_then(|m| m.get("_meta"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut pg2 = meta
+        .get("pg2osync")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if pg2
+        .get("version_base")
+        .and_then(Value::as_u64)
+        .is_some_and(|cur| cur >= version_base)
+    {
+        return None;
+    }
+    pg2.insert("version_base".into(), json!(version_base));
+    meta.insert("pg2osync".into(), Value::Object(pg2));
+    Some(json!({ "_meta": Value::Object(meta) }))
+}
+
+/// Collect unique target index names referenced by a batch.
+pub(crate) fn collect_batch_indices(batch: &[LsnOp]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for op in batch {
+        let index = match &op.op {
+            DocumentOp::Upsert { index, .. }
+            | DocumentOp::Delete { index, .. }
+            | DocumentOp::DeleteChildren { index, .. } => index,
+        };
+        if !out.iter().any(|existing| existing == index) {
+            out.push(index.clone());
+        }
+    }
+    out
+}
+
+pub(crate) const META_VERSION_BASE_MAX_TRIES: usize = 3;
+
+/// Ensure `_meta.pg2osync.version_base >= version_base` on every concrete index
+/// returned by `get_mapping`, preserving other `_meta` keys. Skips indices
+/// already `>= version_base`, re-reads after each write, and retries up to
+/// [`META_VERSION_BASE_MAX_TRIES`] times before returning an error.
+pub(crate) async fn ensure_meta_version_base<Get, GetFut, Put, PutFut>(
+    index: &str,
+    version_base: u64,
+    get_mapping: Get,
+    put_mapping: Put,
+) -> Result<(), CoreError>
+where
+    Get: Fn(String) -> GetFut,
+    GetFut: std::future::Future<Output = Result<Option<Value>, CoreError>>,
+    Put: Fn(String, Value) -> PutFut,
+    PutFut: std::future::Future<Output = Result<(), CoreError>>,
+{
+    let Some(body) = get_mapping(index.to_string()).await? else {
+        return Ok(());
+    };
+    let Some(indices) = body.as_object() else {
+        return Ok(());
+    };
+    for (real_index, initial_entry) in indices {
+        let mut next_payload = merge_meta_version_base(initial_entry, version_base);
+        if next_payload.is_none() {
+            continue;
+        }
+        let mut verified = false;
+        for attempt in 0..META_VERSION_BASE_MAX_TRIES {
+            if attempt > 0 {
+                let Some(gb) = get_mapping(real_index.clone()).await? else {
+                    verified = true;
+                    break;
+                };
+                let Some(entry) = gb.get(real_index) else {
+                    verified = true;
+                    break;
+                };
+                next_payload = merge_meta_version_base(entry, version_base);
+                if next_payload.is_none() {
+                    verified = true;
+                    break;
+                }
+            }
+            let payload = next_payload.take().expect("checked Some");
+            put_mapping(real_index.clone(), payload).await?;
+            let Some(cb) = get_mapping(real_index.clone()).await? else {
+                verified = true;
+                break;
+            };
+            if indices_with_meta_version_base(&cb)
+                .into_iter()
+                .find(|(n, _)| n == real_index)
+                .and_then(|(_, b)| b)
+                .is_some_and(|b| b >= version_base)
+            {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            return Err(CoreError::Sink(format!(
+                "failed to verify _meta.pg2osync.version_base >= {version_base} on \
+                 {real_index} after {META_VERSION_BASE_MAX_TRIES} attempts"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_refresh_body(status: u16, what: &str, body: &Value) -> Result<(), CoreError> {
     if !(200..300).contains(&status) {
         return Err(status_error(status, what, body));
@@ -651,6 +818,7 @@ pub(crate) fn parse_bulk_response(
     status: u16,
     body: &Value,
     ops: &[LsnOp],
+    source_lsn_ceiling: u64,
 ) -> Result<BulkAttempt, CoreError> {
     let expected = ops.len();
     if status == 400 || status == 413 {
@@ -680,6 +848,7 @@ pub(crate) fn parse_bulk_response(
 
     let mut retryable = false;
     let mut permanent = Vec::new();
+    let mut concrete_indices: Vec<String> = Vec::new();
     for (nth, item) in items.iter().enumerate() {
         // The action name keys the result ("index"/"create"/"update"/"delete").
         let Some((action_key, entry)) = item
@@ -699,10 +868,10 @@ pub(crate) fn parse_bulk_response(
         };
         let (expected_action, expected_id, is_versioned) = match ops.get(nth).map(|o| &o.op) {
             Some(DocumentOp::Upsert { id, version, .. }) => {
-                ("index", id.as_str(), external_version(*version).is_some())
+                ("index", id.as_str(), external_version(*version)?.is_some())
             }
             Some(DocumentOp::Delete { id, version, .. }) => {
-                ("delete", id.as_str(), external_version(*version).is_some())
+                ("delete", id.as_str(), external_version(*version)?.is_some())
             }
             other => {
                 return Err(CoreError::Sink(format!(
@@ -714,6 +883,12 @@ pub(crate) fn parse_bulk_response(
             return Err(CoreError::Sink(format!(
                 "bulk item {nth} mismatch (expected {expected_action}/{expected_id}): {item}"
             )));
+        }
+        if let Some(real_idx) = entry.get("_index").and_then(Value::as_str)
+            && !real_idx.is_empty()
+            && !concrete_indices.iter().any(|existing| existing == real_idx)
+        {
+            concrete_indices.push(real_idx.to_string());
         }
         let error_type = entry["error"]["type"].as_str().unwrap_or("unknown");
         if item_status == 401 || item_status == 403 {
@@ -731,19 +906,32 @@ pub(crate) fn parse_bulk_response(
         } else if let Some(reason) = require_alias_refusal(entry) {
             permanent.push((nth, reason));
         } else if item_status == 409 && error_type == "version_conflict_engine_exception" {
+            let doc_id = entry["_id"].as_str().unwrap_or("?");
+            let reason = entry["error"]["reason"].as_str().unwrap_or("?");
             if !is_versioned {
                 return Err(CoreError::Sink(format!(
                     "bulk item {nth} returned unexpected 409 version conflict for operation {:?}: {item}",
                     ops.get(nth).map(|o| &o.op)
                 )));
             }
+            if source_lsn_ceiling > 0
+                && let Some(existing) = parse_conflict_version(reason)
+                && existing > source_lsn_ceiling
+            {
+                let msg = format!(
+                    "version conflict on {doc_id}: existing target version {existing} is above \
+                     source ceiling {source_lsn_ceiling} (source may have been restored from an \
+                     older backup, diverged, or stream-state metadata was deleted); restore \
+                     metadata or run `pg2osync reindex` into a new index: {reason}"
+                );
+                tracing::error!(target: "pg2osync::sink", "{msg}");
+                return Err(CoreError::Sink(msg));
+            }
             // A later position already holds this document, so declining this
             // write is the ordering rule working rather than a failure.
             tracing::debug!(
                 target: "pg2osync::sink",
-                "version conflict on {} left the newer document in place: {}",
-                entry["_id"].as_str().unwrap_or("?"),
-                entry["error"]["reason"].as_str().unwrap_or("?")
+                "version conflict on {doc_id} left the newer document in place: {reason}"
             );
         } else if is_absent(item) {
             // A delete with nothing to delete (or missing templated index) is
@@ -770,7 +958,10 @@ pub(crate) fn parse_bulk_response(
             "item-level 408/429/5xx in bulk response".into(),
         ));
     }
-    Ok(BulkAttempt::Ok { permanent })
+    Ok(BulkAttempt::Ok {
+        permanent,
+        concrete_indices,
+    })
 }
 
 /// Read an HTTP response's status and body as JSON without masking non-2xx
@@ -1071,7 +1262,9 @@ impl OpenSearchSink {
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
             auth_observer: Mutex::new(None),
+            source_lsn_ceiling: std::sync::atomic::AtomicU64::new(0),
             write_guard: Mutex::new(None),
+            index_claimer: Mutex::new(None),
         })
     }
 
@@ -1605,6 +1798,32 @@ impl OpenSearchSink {
         Ok(())
     }
 
+    async fn get_mapping_json(&self, index: &str) -> Result<Option<Value>, CoreError> {
+        let resp = self
+            .client
+            .indices()
+            .get_mapping(opensearch::indices::IndicesGetMappingParts::Index(&[index]))
+            .send()
+            .await
+            .map_err(http_err)?;
+        if resp.status_code().as_u16() == 404 {
+            return Ok(None);
+        }
+        let (status, body) =
+            read_opensearch_response(resp, &format!("read index _meta {index}")).await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_error(
+                status,
+                &format!("read index _meta {index}"),
+                &body,
+            ));
+        }
+        Ok(Some(body))
+    }
+
     pub async fn ensure_meta_index(&self) -> Result<(), CoreError> {
         let exists = self
             .client
@@ -1674,6 +1893,28 @@ impl OpenSearchSink {
     /// operation, in order, so the position identifies the operation even when a
     /// batch holds two writes for the same document.
     async fn bulk_once(&self, batch: &[LsnOp]) -> Result<BulkAttempt, CoreError> {
+        let mut ceiling = self
+            .source_lsn_ceiling
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if ceiling > 0 {
+            let max_batch_ver = batch
+                .iter()
+                .filter_map(|op| match &op.op {
+                    DocumentOp::Upsert { version, .. } | DocumentOp::Delete { version, .. } => {
+                        *version
+                    }
+                    DocumentOp::DeleteChildren { version, .. } => *version,
+                })
+                .max();
+            if let Some(v) = max_batch_ver
+                && v > ceiling
+            {
+                ceiling = self
+                    .source_lsn_ceiling
+                    .fetch_max(v, std::sync::atomic::Ordering::Relaxed)
+                    .max(v);
+            }
+        }
         let ops = batch
             .iter()
             .map(|op| bulk_action(&op.op))
@@ -1696,7 +1937,11 @@ impl OpenSearchSink {
             read_opensearch_response(resp, "bulk").await
         })
         .await?;
-        parse_bulk_response(status, &body, batch)
+        let ceiling = self
+            .source_lsn_ceiling
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(ceiling);
+        parse_bulk_response(status, &body, batch, ceiling)
     }
 
     async fn bulk_with_retry(
@@ -1714,7 +1959,16 @@ impl OpenSearchSink {
             })
             .await?
             {
-                BulkAttempt::Ok { permanent: part } => {
+                BulkAttempt::Ok {
+                    permanent: part,
+                    concrete_indices,
+                } => {
+                    if !concrete_indices.is_empty() {
+                        let claimer = lock(&self.index_claimer).clone();
+                        if let Some(claimer) = claimer {
+                            claimer(concrete_indices).await?;
+                        }
+                    }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
                 }
                 BulkAttempt::Split { .. } if slice.len() > 1 => {
@@ -1762,7 +2016,7 @@ fn bulk_action(op: &DocumentOp) -> Result<BulkOperation<Value>, CoreError> {
             // external_gte, not external: a replay after a crash writes the
             // same position again, and `external` rejects an equal version
             // while `external_gte` accepts it
-            Ok(match external_version(*version) {
+            Ok(match external_version(*version)? {
                 Some(v) => action
                     .version(v)
                     .version_type(VersionType::ExternalGte)
@@ -1781,7 +2035,7 @@ fn bulk_action(op: &DocumentOp) -> Result<BulkOperation<Value>, CoreError> {
             if let Some(routing) = routing {
                 action = action.routing(routing.clone());
             }
-            Ok(match external_version(*version) {
+            Ok(match external_version(*version)? {
                 Some(v) => action
                     .version(v)
                     .version_type(VersionType::ExternalGte)
@@ -1901,7 +2155,7 @@ pub(crate) fn indices_written(
                 alias,
                 version,
                 ..
-            } if external_version(*version).is_some() => (index, alias),
+            } if version.is_some_and(|v| v > 0) => (index, alias),
             _ => continue,
         };
         if wanted.iter().any(|(name, _, _)| name == index) {
@@ -2334,20 +2588,19 @@ fn mget_body(ids: &[(String, Option<String>)]) -> Value {
     json!({"docs": docs})
 }
 
-/// A source position as the target's external document version.
+/// Convert a document version into OpenSearch/Elasticsearch's signed `i64`.
 ///
-/// The version is what makes a write's order at the target independent of the
-/// order it arrives in: a document already at a later position rejects an
-/// earlier write instead of being overwritten by it. That is what allows the
-/// initial load and the change stream to write the same document concurrently.
-///
-/// Positions past `i64::MAX` cannot be expressed as a version. A PostgreSQL LSN
-/// would have to pass 8 exabytes of WAL to get there, so this returns None
-/// rather than pretending, and the write simply goes unversioned.
-pub(crate) fn external_version(position: Option<u64>) -> Option<i64> {
-    position
-        .filter(|p| *p > 0)
-        .and_then(|p| i64::try_from(p).ok())
+/// Overflow past `i64::MAX` is always a hard error, never an unversioned write.
+pub(crate) fn external_version(position: Option<u64>) -> Result<Option<i64>, CoreError> {
+    match position {
+        None | Some(0) => Ok(None),
+        Some(p) => i64::try_from(p).map(Some).map_err(|_| {
+            CoreError::Sink(format!(
+                "document version {p} exceeds i64::MAX ({}); refusing unversioned write",
+                i64::MAX
+            ))
+        }),
+    }
 }
 
 /// Compare a configured mapping against a live index and act on the answer.
@@ -2393,6 +2646,10 @@ impl Sink for OpenSearchSink {
 
     fn set_write_guard(&self, guard: WriteGuard) {
         *lock(&self.write_guard) = Some(guard);
+    }
+
+    fn set_index_claimer(&self, claimer: pg2osync_core::sink::IndexClaimer) {
+        *lock(&self.index_claimer) = Some(claimer);
     }
 
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
@@ -2475,6 +2732,10 @@ impl Sink for OpenSearchSink {
             ));
         }
         self.ensure_batch_indexes(&batch).await?;
+        let claimer = lock(&self.index_claimer).clone();
+        if let Some(claimer) = claimer {
+            claimer(collect_batch_indices(&batch)).await?;
+        }
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
         // written in the runs between cascades, in order.
@@ -2504,7 +2765,7 @@ impl Sink for OpenSearchSink {
                 field,
                 parent_name,
                 parent_id,
-                external_version(*version),
+                external_version(*version)?,
             )
             .await?;
             start = nth + 1;
@@ -2532,6 +2793,10 @@ impl Sink for OpenSearchSink {
             Some((field, value)) => json!({"term": {field: value}}),
             None => json!({"match_all": {}}),
         };
+        let claimer = lock(&self.index_claimer).clone();
+        if let Some(claimer) = claimer {
+            claimer(vec![index.to_string()]).await?;
+        }
         // delete_by_query only removes documents a search can see, so writes
         // still sitting in the translog would survive the TRUNCATE and
         // resurrect rows the source has already dropped. `index` may be a
@@ -2553,7 +2818,7 @@ impl Sink for OpenSearchSink {
         // A versioned bulk delete puts the tombstone at the truncate's own
         // position instead, which is the honest ordering: earlier writes lose,
         // later ones survive.
-        if let Some(version) = external_version(version) {
+        if let Some(version) = external_version(version)? {
             return self.truncate_at_version(index, version, &query).await;
         }
 
@@ -3195,6 +3460,205 @@ impl Sink for OpenSearchSink {
         .await
     }
 
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        // A search only sees refreshed segments; reading `.pg2osync_meta` stale
+        // can hide another stream written moments ago and sweep its documents.
+        let refresh_resp = self
+            .client
+            .indices()
+            .refresh(opensearch::indices::IndicesRefreshParts::Index(&[
+                META_INDEX,
+            ]))
+            .send()
+            .await
+            .map_err(http_err)?;
+        if refresh_resp.status_code().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        let (refresh_status, refresh_body) =
+            read_opensearch_response(refresh_resp, "refresh state index").await?;
+        check_refresh_body(refresh_status, "refresh state index", &refresh_body)?;
+        let resp = self
+            .client
+            .search(opensearch::SearchParts::Index(&[META_INDEX]))
+            .scroll("1m")
+            .body(json!({
+                "size": 1000,
+                "sort": ["_doc"],
+                "query": { "match_all": {} },
+            }))
+            .send()
+            .await
+            .map_err(http_err)?;
+        if resp.status_code().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        let (status, mut body) = read_opensearch_response(resp, "list state").await?;
+        let mut out = Vec::new();
+        let mut scroll_id = body["_scroll_id"].as_str().map(str::to_string);
+        loop {
+            let hits = check_search_body(status, "list state", &body)?;
+            if hits.is_empty() {
+                break;
+            }
+            for hit in hits {
+                if let (Some(id), Some(src)) = (hit["_id"].as_str(), hit.get("_source")) {
+                    out.push((id.to_string(), src.clone()));
+                }
+            }
+            let Some(sid) = scroll_id.clone() else {
+                break;
+            };
+            let next_resp = self
+                .client
+                .scroll(opensearch::ScrollParts::None)
+                .body(json!({ "scroll": "1m", "scroll_id": sid }))
+                .send()
+                .await
+                .map_err(http_err)?;
+            let (ns, nb) = read_opensearch_response(next_resp, "list state scroll").await?;
+            if !(200..300).contains(&ns) {
+                let _ = self.close_version_scan(&sid).await;
+                return Err(status_error(ns, "list state scroll", &nb));
+            }
+            scroll_id = nb["_scroll_id"].as_str().map(str::to_string).or(scroll_id);
+            body = nb;
+        }
+        if let Some(sid) = scroll_id {
+            let _ = self.close_version_scan(&sid).await;
+        }
+        Ok(out)
+    }
+
+    async fn scan_versions_page(
+        &self,
+        index: &str,
+        cursor: Option<&str>,
+        size: usize,
+    ) -> Result<pg2osync_core::sink::VersionScanPage, CoreError> {
+        let what = format!("scan versions {index}");
+        let resp = match cursor {
+            None => self
+                .client
+                .search(opensearch::SearchParts::Index(&[index]))
+                .allow_no_indices(true)
+                .expand_wildcards(&[ExpandWildcards::Open])
+                .scroll("2m")
+                .body(json!({
+                    "size": size.max(1),
+                    "sort": ["_doc"],
+                    "_source": false,
+                    "version": true,
+                    "seq_no_primary_term": true,
+                    "query": { "match_all": {} },
+                }))
+                .send()
+                .await
+                .map_err(http_err)?,
+            Some(sid) => self
+                .client
+                .scroll(opensearch::ScrollParts::None)
+                .body(json!({ "scroll": "2m", "scroll_id": sid }))
+                .send()
+                .await
+                .map_err(http_err)?,
+        };
+        if cursor.is_none() && resp.status_code().as_u16() == 404 {
+            return Ok(pg2osync_core::sink::VersionScanPage::default());
+        }
+        let (status, body) = read_opensearch_response(resp, &what).await?;
+        let raw_hits = check_search_body(status, &what, &body)?;
+        let next_cursor = if raw_hits.is_empty() {
+            None
+        } else {
+            body["_scroll_id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| cursor.map(str::to_string))
+        };
+        let mut hits = Vec::with_capacity(raw_hits.len());
+        for hit in raw_hits {
+            let idx = hit["_index"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _index: {hit}")))?;
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _id: {hit}")))?;
+            let version = hit["_version"]
+                .as_u64()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _version: {hit}")))?;
+            let seq_no = hit["_seq_no"]
+                .as_u64()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _seq_no: {hit}")))?;
+            let primary_term = hit["_primary_term"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("{what}: hit missing _primary_term: {hit}"))
+            })?;
+            hits.push(pg2osync_core::sink::ScannedVersion {
+                index: idx.to_string(),
+                id: id.to_string(),
+                routing: hit["_routing"].as_str().map(str::to_string),
+                version,
+                seq_no,
+                primary_term,
+            });
+        }
+        Ok(pg2osync_core::sink::VersionScanPage {
+            cursor: next_cursor,
+            hits,
+        })
+    }
+
+    async fn close_version_scan(&self, cursor: &str) -> Result<(), CoreError> {
+        let _ = self
+            .client
+            .clear_scroll(opensearch::ClearScrollParts::None)
+            .body(json!({ "scroll_id": [cursor] }))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    async fn resolve_indices_with_base(
+        &self,
+        index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        Ok(self
+            .get_mapping_json(index)
+            .await?
+            .map(|body| indices_with_meta_version_base(&body))
+            .unwrap_or_default())
+    }
+
+    async fn write_index_version_base(
+        &self,
+        index: &str,
+        version_base: u64,
+    ) -> Result<(), CoreError> {
+        check_write_guard(&self.write_guard)?;
+        ensure_meta_version_base(
+            index,
+            version_base,
+            |target| async move { self.get_mapping_json(&target).await },
+            |real_index, payload| async move {
+                run_guarded(&self.write_guard, async {
+                    let put = self
+                        .client
+                        .indices()
+                        .put_mapping(opensearch::indices::IndicesPutMappingParts::Index(&[
+                            real_index.as_str(),
+                        ]))
+                        .body(payload)
+                        .send()
+                        .await
+                        .map_err(http_err)?;
+                    check_status(put, &format!("write index _meta {real_index}")).await
+                })
+                .await
+            },
+        )
+        .await
+    }
+
     async fn read_state(&self, key: &str) -> Result<Option<Value>, CoreError> {
         let resp = self
             .client
@@ -3214,13 +3678,16 @@ impl Sink for OpenSearchSink {
         check_write_guard(&self.write_guard)?;
         self.ensure_meta_index().await?;
         let body = run_guarded(&self.write_guard, async {
-            let resp = self
+            let mut req = self
                 .client
                 .index(IndexParts::IndexId(META_INDEX, key))
-                .body(doc.clone())
-                .send()
-                .await
-                .map_err(http_err)?;
+                .body(doc.clone());
+            // Stream-state ownership claims must be searchable immediately so
+            // another stream sweeping in parallel sees them before any delete.
+            if key.starts_with(pg2osync_core::stream_state::STREAM_STATE_PREFIX) {
+                req = req.refresh(opensearch::params::Refresh::True);
+            }
+            let resp = req.send().await.map_err(http_err)?;
             check_json_status(resp, &format!("write state {key}")).await
         })
         .await?;
@@ -3502,6 +3969,11 @@ impl Sink for OpenSearchSink {
         }
     }
 
+    fn note_source_lsn(&self, lsn: u64) {
+        self.source_lsn_ceiling
+            .fetch_max(lsn, std::sync::atomic::Ordering::Relaxed);
+    }
+
     async fn has_pipeline(&self, name: &str) -> Result<bool, CoreError> {
         let resp = self
             .client
@@ -3612,22 +4084,23 @@ mod tests {
 
     #[test]
     fn a_position_becomes_the_documents_external_version() {
-        assert_eq!(external_version(Some(4096)), Some(4096));
+        assert_eq!(external_version(Some(4096)).unwrap(), Some(4096));
     }
 
     #[test]
     fn a_write_with_nothing_to_version_by_goes_unversioned() {
-        assert_eq!(external_version(None), None);
+        assert_eq!(external_version(None).unwrap(), None);
         // position zero is the initial load's marker for "no position"
-        assert_eq!(external_version(Some(0)), None);
+        assert_eq!(external_version(Some(0)).unwrap(), None);
     }
 
     #[test]
-    fn a_position_too_large_to_express_is_left_unversioned() {
-        // rather than wrapping into a negative version and silently reordering
-        // writes; a WAL would have to pass 8 exabytes to get here
-        assert_eq!(external_version(Some(u64::MAX)), None);
-        assert_eq!(external_version(Some(i64::MAX as u64)), Some(i64::MAX));
+    fn a_position_too_large_to_express_is_a_hard_error() {
+        assert!(external_version(Some(u64::MAX)).is_err());
+        assert_eq!(
+            external_version(Some(i64::MAX as u64)).unwrap(),
+            Some(i64::MAX)
+        );
     }
 
     use super::*;
@@ -3782,6 +4255,7 @@ mod tests {
             },
             ordering: Position::from_bytes(0x1B4_F2A8u64.to_be_bytes()),
             position: "0/1B4F2A8".into(),
+            generation: None,
         }
     }
 
@@ -3830,6 +4304,7 @@ mod tests {
             },
             ordering: Position::from_bytes([0, 0, 0, 4, 0, 0, 0x04, 0xD2]),
             position: "binlog.000004:1234;gtid=0-3307-1431;base=4096".into(),
+            generation: None,
         };
         let doc = checkpoint_doc(&mysql);
         assert_eq!(doc["ordering"], json!("00000004000004d2"));
@@ -3957,6 +4432,7 @@ mod tests {
             stream: mysql_stream(),
             ordering: Position::from_bytes([0, 0, 0, 4, 0, 0, 0x04, 0xD2]),
             position: "binlog.000004:1234;base=4096".into(),
+            generation: None,
         };
         assert_eq!(
             legacy_position_text(&checkpoint_doc(&current), &mysql_stream()),
@@ -5802,6 +6278,7 @@ mod retry_tests {
             stream: stream.clone(),
             ordering: Position::from_bytes([1]),
             position: "0/1".into(),
+            generation: None,
         };
         for body in ["", "<html>ok</html>"] {
             let (url, _) = queued_target(vec![
@@ -5941,7 +6418,7 @@ mod retry_tests {
                 }
             }]
         });
-        assert!(parse_bulk_response(200, &wrong_id, std::slice::from_ref(&upsert_v1)).is_err());
+        assert!(parse_bulk_response(200, &wrong_id, std::slice::from_ref(&upsert_v1), 0).is_err());
         let matching = json!({
             "errors": true,
             "items": [{
@@ -5952,7 +6429,7 @@ mod retry_tests {
                 }
             }]
         });
-        assert!(parse_bulk_response(200, &matching, &[upsert_unversioned]).is_err());
+        assert!(parse_bulk_response(200, &matching, &[upsert_unversioned], 0).is_err());
         let wrong_action = json!({
             "errors": true,
             "items": [{
@@ -5963,10 +6440,12 @@ mod retry_tests {
                 }
             }]
         });
-        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert_v1)).is_err());
+        assert!(
+            parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert_v1), 0).is_err()
+        );
         assert!(matches!(
-            parse_bulk_response(200, &matching, &[upsert_v1]),
-            Ok(BulkAttempt::Ok { permanent }) if permanent.is_empty()
+            parse_bulk_response(200, &matching, &[upsert_v1], 0),
+            Ok(BulkAttempt::Ok { permanent, .. }) if permanent.is_empty()
         ));
     }
 
@@ -5998,29 +6477,31 @@ mod retry_tests {
             "errors": false,
             "items": [{"delete": {"_id": "99", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_both, std::slice::from_ref(&upsert)).is_err());
+        assert!(parse_bulk_response(200, &wrong_both, std::slice::from_ref(&upsert), 0).is_err());
         let wrong_action = json!({
             "errors": false,
             "items": [{"delete": {"_id": "42", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert)).is_err());
+        assert!(parse_bulk_response(200, &wrong_action, std::slice::from_ref(&upsert), 0).is_err());
         let wrong_id = json!({
             "errors": false,
             "items": [{"index": {"_id": "99", "status": 200}}]
         });
-        assert!(parse_bulk_response(200, &wrong_id, &[upsert]).is_err());
+        assert!(parse_bulk_response(200, &wrong_id, &[upsert], 0).is_err());
         let wrong_absent_id = json!({
             "errors": true,
             "items": [{"delete": {"_id": "99", "status": 404, "result": "not_found"}}]
         });
-        assert!(parse_bulk_response(200, &wrong_absent_id, std::slice::from_ref(&delete)).is_err());
+        assert!(
+            parse_bulk_response(200, &wrong_absent_id, std::slice::from_ref(&delete), 0).is_err()
+        );
         let matching_absent = json!({
             "errors": true,
             "items": [{"delete": {"_id": "42", "status": 404, "result": "not_found"}}]
         });
         assert!(matches!(
-            parse_bulk_response(200, &matching_absent, &[delete]),
-            Ok(BulkAttempt::Ok { permanent }) if permanent.is_empty()
+            parse_bulk_response(200, &matching_absent, &[delete], 0),
+            Ok(BulkAttempt::Ok { permanent, .. }) if permanent.is_empty()
         ));
     }
 
@@ -6195,6 +6676,7 @@ mod retry_tests {
             stream,
             ordering: Position::from_bytes([1]),
             position: "0/1".into(),
+            generation: None,
         };
         assert!(sink.write_checkpoint(&ckpt).await.is_err());
         assert!(sink.write_state("k", &json!({"a": 1})).await.is_err());
@@ -6366,6 +6848,67 @@ mod retry_tests {
         assert!(
             insecure_err.to_string().contains("invalid JSON"),
             "tls_verify=false must complete TLS handshake against self-signed cert: {insecure_err}"
+        );
+    }
+
+    #[test]
+    fn bulk_conflict_above_source_lsn_fails() {
+        let op = LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: "orders".into(),
+                id: "42".into(),
+                routing: None,
+                doc: json!({"id": 42}),
+                version: Some(50),
+                pipeline: None,
+                alias: None,
+            },
+        };
+        let err = parse_bulk_response(
+            200,
+            &json!({
+                "errors": true,
+                "items": [{
+                    "index": {
+                        "_id": "42",
+                        "status": 409,
+                        "error": {
+                            "type": "version_conflict_engine_exception",
+                            "reason": "[42]: version conflict, current version [999] is higher or equal to the one provided [50]"
+                        }
+                    }
+                }]
+            }),
+            std::slice::from_ref(&op),
+            100,
+        );
+        assert!(
+            err.is_err(),
+            "conflict above source current LSN must fail loudly"
+        );
+        let ok = parse_bulk_response(
+            200,
+            &json!({
+                "errors": true,
+                "items": [{
+                    "index": {
+                        "_id": "42",
+                        "status": 409,
+                        "error": {
+                            "type": "version_conflict_engine_exception",
+                            "reason": "[42]: version conflict, current version [90] is higher or equal to the one provided [50]"
+                        }
+                    }
+                }]
+            }),
+            &[op],
+            100,
+        );
+        assert!(ok.is_ok());
+        assert_eq!(
+            parse_conflict_version("current document has a higher version [12345]"),
+            Some(12345)
         );
     }
 }

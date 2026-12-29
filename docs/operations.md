@@ -34,9 +34,11 @@ for what it does and does not answer for.
 | `pg2osync_position_current{source}` | gauge | Highest source position received, as a number: the WAL LSN on PostgreSQL, `(binlog file index << 32) \| offset` on MySQL |
 | `pg2osync_position_confirmed{source}` | gauge | Highest position durably checkpointed, as the same number |
 | `pg2osync_position_lag{source}` | gauge | Difference between the two: WAL bytes on PostgreSQL; on MySQL bytes within one binlog file, and `2^32` more per rotation in between. The three position gauges are absent in `mode = "poll"`, which has no source position |
-| `pg2osync_slot_retained_bytes{source,slot}` | gauge | WAL a slot forbids the source from recycling — the number that fills a disk |
-| `pg2osync_slot_safe_wal_size_bytes{source,slot}` | gauge | WAL that may still be written before the slot is lost; **absent** when `max_slot_wal_keep_size` is unlimited |
+| `pg2osync_slot_retained_bytes{source,slot}` | gauge | WAL a slot forbids the source from recycling (`restart_lsn`) — the number that fills a disk |
+| `pg2osync_slot_confirmed_lag_bytes{source,slot}` | gauge | WAL bytes between the source head and `confirmed_flush_lsn` |
+| `pg2osync_slot_safe_wal_size_bytes{source,slot}` | gauge | WAL that may still be written before the slot is lost (negative once past `max_slot_wal_keep_size`); **absent** when `max_slot_wal_keep_size` is unlimited |
 | `pg2osync_slot_wal_status{source,slot,status}` | gauge | 1 for the server's own verdict: `reserved`, `extended`, `unreserved`, `lost` |
+| `pg2osync_slot_lost{source,slot}` | gauge | 1 when `wal_status = 'lost'` or `invalidation_reason` is set (PostgreSQL 17+) |
 | `pg2osync_slot_active{source,slot}` | gauge | 1 while something is streaming that slot |
 
 ### The `source` label
@@ -70,13 +72,21 @@ aggregate the sources — a `503` because one source of thirty is halted would
 have the kubelet restart the twenty-nine that are streaming, in a loop that
 cannot fix the configuration the thirtieth keeps rejecting.
 
-`/healthz/<name>` is readiness for one source, and the body is its state:
+`/healthz/<name>` reports liveness for one source:
 
 | Response | When |
 |---|---|
 | `200` | `starting`, `loading`, `streaming`, `reconnecting` — the source is still expected to produce data |
-| `503` | `halted` or `stopped` |
+| `503` | `sink_auth_failed`, `lease_fenced`, `lease_lost`, `lease_waiting`, `halted`, or `stopped` |
 | `404` | no source of that name; the body lists the names this process runs |
+
+`/readyz` and `/readyz/<name>` report readiness: `200` only when `streaming`
+with `slot_lost` false, sink auth healthy, and the lease not `fenced` or `lost`;
+otherwise `503` with `slot_lost`, `sink_auth_failed`, `lease_fenced`,
+`lease_lost`, or the source state (`starting`, `loading`, `reconnecting`,
+`halted`, `stopped`). Self-completing recovery loads and sweeps keep the source
+in `starting` or `loading` (`503`); operator-blocked `sweeps_due` entries allow
+`streaming` (`200`) and remain visible in error logs and `pg2osync status`.
 
 A halted source is a state, not an exit. A permanent rejection, an exhausted
 quarantine or a `reconnect_max` that ran out is logged as
@@ -137,6 +147,7 @@ deriv(pg2osync_slot_retained_bytes[30m]) > 0 and pg2osync_slot_retained_bytes > 
 
 # the source has already given up on a slot, so resuming it means a full reload
 pg2osync_slot_wal_status{status="lost"} == 1
+pg2osync_slot_lost == 1
 
 # nothing is reading a slot that exists
 pg2osync_slot_active == 0

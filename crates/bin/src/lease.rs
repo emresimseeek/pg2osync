@@ -620,6 +620,10 @@ impl Sink for FencedSink {
         self.inner.set_write_guard(guard);
     }
 
+    fn set_index_claimer(&self, claimer: pg2osync_core::sink::IndexClaimer) {
+        self.inner.set_index_claimer(claimer);
+    }
+
     async fn refresh(&self, indices: &[String]) -> Result<(), CoreError> {
         self.inner.refresh(indices).await
     }
@@ -734,6 +738,45 @@ impl Sink for FencedSink {
     async fn clear_reject(&self, id: &str) -> Result<(), CoreError> {
         self.state.ensure_valid(self.pinned_gen).await?;
         self.inner.clear_reject(id).await
+    }
+
+    async fn scan_versions_page(
+        &self,
+        index: &str,
+        cursor: Option<&str>,
+        size: usize,
+    ) -> Result<pg2osync_core::sink::VersionScanPage, CoreError> {
+        self.inner.scan_versions_page(index, cursor, size).await
+    }
+
+    async fn close_version_scan(&self, cursor: &str) -> Result<(), CoreError> {
+        self.inner.close_version_scan(cursor).await
+    }
+
+    async fn resolve_indices_with_base(
+        &self,
+        index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        self.inner.resolve_indices_with_base(index).await
+    }
+
+    async fn write_index_version_base(
+        &self,
+        index: &str,
+        version_base: u64,
+    ) -> Result<(), CoreError> {
+        self.state.ensure_valid(self.pinned_gen).await?;
+        self.inner
+            .write_index_version_base(index, version_base)
+            .await
+    }
+
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        self.inner.list_state().await
+    }
+
+    fn note_source_lsn(&self, lsn: u64) {
+        self.inner.note_source_lsn(lsn);
     }
 
     async fn read_state(&self, key: &str) -> Result<Option<Value>, CoreError> {
@@ -1124,6 +1167,26 @@ async fn has_stream_state(
         match tokio::time::timeout(attempt, sink.read_state(key)).await {
             Ok(Ok(Some(_))) => return Ok(true),
             Ok(Ok(None)) => {}
+            Ok(Err(e)) => return Err(Some(e)),
+            Err(_) => return Err(None),
+        }
+    }
+    let prefixes: Vec<String> = probe
+        .state_keys
+        .iter()
+        .filter(|k| k.starts_with("load-"))
+        .map(|k| format!("{k}-g"))
+        .collect();
+    if !prefixes.is_empty() {
+        match tokio::time::timeout(attempt, sink.list_state()).await {
+            Ok(Ok(docs)) => {
+                if docs
+                    .iter()
+                    .any(|(id, _)| prefixes.iter().any(|p| id.starts_with(p)))
+                {
+                    return Ok(true);
+                }
+            }
             Ok(Err(e)) => return Err(Some(e)),
             Err(_) => return Err(None),
         }
@@ -1798,6 +1861,42 @@ pub(crate) mod tests {
         ) -> Result<bool, CoreError> {
             pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
         }
+        fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+            Ok(None)
+        }
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
     }
 
     fn stream() -> StreamId {
@@ -2050,6 +2149,7 @@ pub(crate) mod tests {
                 stream: stream(),
                 ordering: pg2osync_core::Position::from_bytes([1]),
                 position: "1".into(),
+                generation: None,
             })
             .await
             .expect_err("checkpoint must not advance while fenced");
@@ -2229,6 +2329,43 @@ pub(crate) mod tests {
                 r: &str,
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
         let sink = Arc::new(SlowOnce::default());
@@ -2411,6 +2548,43 @@ pub(crate) mod tests {
             async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
                 Err(CoreError::Sink("no rejects".into()))
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(CasSink::default());
@@ -2576,6 +2750,43 @@ pub(crate) mod tests {
             }
             async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
                 Err(CoreError::Sink("no rejects".into()))
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 
@@ -2747,6 +2958,43 @@ pub(crate) mod tests {
             async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
                 Err(CoreError::Sink("no rejects".into()))
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(GatedCasSink {
@@ -2898,6 +3146,43 @@ pub(crate) mod tests {
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(AuthFailSink(AtomicU32::new(0)));
@@ -2950,6 +3235,7 @@ pub(crate) mod tests {
                     stream: s.clone(),
                     ordering: pg2osync_core::Position::from_bytes([1]),
                     position: "0/1".into(),
+                    generation: None,
                 }))
             }
             async fn write_lease(&self, lease: &Lease) -> Result<(), CoreError> {
@@ -3009,6 +3295,43 @@ pub(crate) mod tests {
                 r: &str,
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 
@@ -3280,6 +3603,43 @@ pub(crate) mod tests {
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(DelayedVersionedSink {
@@ -3488,6 +3848,37 @@ pub(crate) mod tests {
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let every = Duration::from_secs(5);
@@ -3649,6 +4040,43 @@ pub(crate) mod tests {
                 r: &str,
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 
@@ -3824,6 +4252,43 @@ pub(crate) mod tests {
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let sink = Arc::new(LateAnswerSink {
@@ -3945,6 +4410,43 @@ pub(crate) mod tests {
                 r: &str,
             ) -> Result<bool, CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 
@@ -4093,6 +4595,42 @@ pub(crate) mod tests_support {
             r: &str,
         ) -> Result<bool, CoreError> {
             pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
+        fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+            Ok(None)
+        }
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), pg2osync_core::error::CoreError> {
+            Ok(())
         }
     }
 }
