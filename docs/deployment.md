@@ -231,6 +231,42 @@ helm lint deploy/helm/pg2osync
 helm template pg2osync deploy/helm/pg2osync -f my-values.yaml
 ```
 
+### Private CA for the target
+
+When the target uses a certificate issued by a private CA (for example
+cert-manager in Kubernetes), set `targetCa` to mount an existing Secret or
+ConfigMap read-only and inject `[target] sslrootcert` into every rendered
+config file that does not already set it:
+
+```yaml
+config:
+  target:
+    url: https://quorix.quorix.svc.cluster.local:9200
+    username: pg2osync
+    password_env: QUORIX_PASSWORD
+
+targetCa:
+  secretName: quorix-tls   # or configMapName: quorix-ca (never both)
+  key: ca.crt
+  mountPath: /etc/pg2osync-ca
+```
+
+Every CA certificate in the PEM file is trusted in addition to the platform
+roots, and hostname verification stays enabled. Any entry under `configs` can
+opt out with `targetCa: false`. A `[target]` written only in `extraConfig`
+fails the render unless `targetCa: false` is set — move `[target]` into
+structured values so the chart can inject `sslrootcert`.
+
+**Upgrade order:** upgrade the pipeline image before setting `targetCa`. A
+`2.0.1` binary rejects `sslrootcert` under `[target]` because `TargetConfig`
+uses `deny_unknown_fields` (`unknown field \`sslrootcert\`, expected one of ...`).
+
+The pipeline reads the file at startup, so a renewed CA takes effect after a
+pod restart (`kubectl -n pg2osync rollout restart deploy/pg2osync`). A renewed
+leaf certificate on the target signed by the same CA needs nothing. See
+[Target TLS](configuration.md#target-tls) and the
+[Quorix cert-manager example](sinks/quorix.md#kubernetes-with-cert-manager).
+
 ## Kubernetes without Helm
 
 Plain manifests with a Kustomization are in

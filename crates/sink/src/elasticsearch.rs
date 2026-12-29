@@ -51,6 +51,9 @@ pub struct ElasticsearchSinkConfig {
     /// ES Cloud / API-key auth: base64 "id:api_key".
     pub api_key: Option<String>,
     pub tls_verify: bool,
+    /// `[target] sslrootcert`: PEM bundle of private CA certificates trusted in
+    /// addition to the platform roots. Hostname verification stays enabled.
+    pub sslrootcert: Option<String>,
     pub retry: crate::RetryPolicy,
     /// `[target] require_alias`: refuse a write whose target is an index
     /// rather than an alias.
@@ -540,41 +543,51 @@ impl ElasticsearchSink {
     }
 
     pub fn new(cfg: ElasticsearchSinkConfig) -> Result<Self, CoreError> {
+        let (clean_url, url_auth) = crate::split_url_userinfo(&cfg.url);
         let mut headers = reqwest::header::HeaderMap::new();
-        match (&cfg.api_key, &cfg.username, &cfg.password) {
+        match (&cfg.api_key, &cfg.username, &cfg.password, url_auth) {
             (Some(key), ..) => {
-                let v = format!("ApiKey {key}")
-                    .parse()
+                let mut v = format!("ApiKey {key}")
+                    .parse::<reqwest::header::HeaderValue>()
                     .map_err(|e| CoreError::Sink(format!("bad api key: {e}")))?;
+                v.set_sensitive(true);
                 headers.insert(reqwest::header::AUTHORIZATION, v);
             }
-            (_, Some(u), Some(p)) => {
-                let v = format!(
+            (_, Some(u), Some(p), _) => {
+                let mut v = format!(
                     "Basic {}",
                     base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
                 )
-                .parse()
+                .parse::<reqwest::header::HeaderValue>()
                 .map_err(|e| CoreError::Sink(format!("bad credentials: {e}")))?;
+                v.set_sensitive(true);
+                headers.insert(reqwest::header::AUTHORIZATION, v);
+            }
+            (_, _, _, Some((u, p))) => {
+                let mut v = format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
+                )
+                .parse::<reqwest::header::HeaderValue>()
+                .map_err(|e| CoreError::Sink(format!("bad credentials: {e}")))?;
+                v.set_sensitive(true);
                 headers.insert(reqwest::header::AUTHORIZATION, v);
             }
             _ => {}
         }
-        if !cfg.tls_verify {
-            tracing::warn!(
-                target: "pg2osync::sink",
-                "tls_verify is false: TLS certificate verification is disabled; \
-                 use only for local development, never in production"
-            );
-        }
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .danger_accept_invalid_certs(!cfg.tls_verify)
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| CoreError::Sink(e.to_string()))?;
+        let http = crate::apply_reqwest_tls(
+            reqwest::Client::builder()
+                .default_headers(headers)
+                .timeout(std::time::Duration::from_secs(30)),
+            &clean_url,
+            cfg.tls_verify,
+            cfg.sslrootcert.as_deref(),
+        )?
+        .build()
+        .map_err(|e| CoreError::Sink(crate::format_reqwest_error(e)))?;
         Ok(Self {
             http,
-            base_url: cfg.url.trim_end_matches('/').to_string(),
+            base_url: clean_url.trim_end_matches('/').to_string(),
             retry: cfg.retry,
             templates: Mutex::new(Vec::new()),
             known_indexes: Mutex::new(HashSet::new()),
@@ -691,15 +704,23 @@ impl ElasticsearchSink {
             if let Some(b) = body {
                 req = req.header("Content-Type", "application/json").body(b);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| CoreError::Sink(format!("request failed: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                CoreError::Sink(format!(
+                    "request failed: {}",
+                    crate::format_reqwest_error(e)
+                ))
+            })?;
             let status = resp.status().as_u16();
+            crate::check_redirect(
+                status,
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok()),
+            )?;
             let text = resp
                 .text()
                 .await
-                .map_err(|e| CoreError::Sink(e.to_string()))?;
+                .map_err(|e| CoreError::Sink(crate::format_reqwest_error(e)))?;
             let body = if is_head && text.trim().is_empty() {
                 Value::Null
             } else if (200..300).contains(&status) {
@@ -773,12 +794,25 @@ impl ElasticsearchSink {
                 .body(ndjson)
                 .send()
                 .await
-                .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
+                .map_err(|e| {
+                    CoreError::SinkTransient(format!(
+                        "bulk request failed: {}",
+                        crate::format_reqwest_error(e)
+                    ))
+                })?;
             let status = resp.status().as_u16();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| CoreError::SinkTransient(format!("bulk response read failed: {e}")))?;
+            crate::check_redirect(
+                status,
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok()),
+            )?;
+            let text = resp.text().await.map_err(|e| {
+                CoreError::SinkTransient(format!(
+                    "bulk response read failed: {}",
+                    crate::format_reqwest_error(e)
+                ))
+            })?;
             let body = if (200..300).contains(&status) {
                 serde_json::from_str(&text)
                     .map_err(|e| CoreError::Sink(format!("bulk response invalid JSON: {e}")))?
@@ -2409,6 +2443,7 @@ mod tests {
                 password: None,
                 api_key: None,
                 tls_verify: true,
+                sslrootcert: None,
                 retry: crate::RetryPolicy::default(),
                 require_alias,
             })
@@ -3147,6 +3182,7 @@ mod tests {
             password: None,
             api_key: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: crate::RetryPolicy::new(1, 1, None),
             require_alias: false,
         })

@@ -10,6 +10,7 @@ url = "http://localhost:9200"
 # username = "admin"                # basic auth
 # password_env = "OS_PASSWORD"
 # tls_verify = true                 # set false only for self-signed dev certs
+# sslrootcert = "/etc/pg2osync-ca/ca.crt" # private CA bundle (additive to platform roots)
 ```
 
 ## Behavior

@@ -45,23 +45,79 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
+Validate and normalize `targetCa.mountPath` so overlap checks and the rendered
+volumeMount use the exact same cleaned directory path.
+*/}}
+{{- define "pg2osync.targetCaMountPath" -}}
+{{- $ca := .Values.targetCa | default dict -}}
+{{- $raw := $ca.mountPath | default "" | toString -}}
+{{- $dir := $raw | clean | trimSuffix "/" -}}
+{{- if or (not $dir) (not (hasPrefix "/" $raw)) (not (hasPrefix "/" $dir)) -}}
+{{- fail (printf "targetCa.mountPath must be an absolute directory path, not %q" $raw) -}}
+{{- end -}}
+{{- if or (eq $dir "/etc/pg2osync") (hasPrefix "/etc/pg2osync/" $dir) (hasPrefix (printf "%s/" $dir) "/etc/pg2osync") -}}
+{{- fail (printf "targetCa.mountPath %q overlaps with /etc/pg2osync; choose a separate directory such as /etc/pg2osync-ca" $dir) -}}
+{{- end -}}
+{{- $dir -}}
+{{- end -}}
+
+{{/*
+Validate `targetCa` and return the mounted PEM path, or empty when unset.
+*/}}
+{{- define "pg2osync.targetCaPath" -}}
+{{- $ca := .Values.targetCa | default dict -}}
+{{- $secret := $ca.secretName | default "" | toString -}}
+{{- $cm := $ca.configMapName | default "" | toString -}}
+{{- if and $secret $cm -}}
+{{- fail "targetCa.secretName and targetCa.configMapName are both set: set one or the other, not both" -}}
+{{- end -}}
+{{- if or $secret $cm -}}
+{{- $key := $ca.key | default "" | toString -}}
+{{- if or (not $key) (contains "/" $key) (eq $key ".") (hasPrefix ".." $key) -}}
+{{- fail (printf "targetCa.key must be a single file name not starting with '..', not %q" $key) -}}
+{{- end -}}
+{{- $dir := include "pg2osync.targetCaMountPath" . -}}
+{{- printf "%s/%s" $dir $key -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Render one config tree as TOML. Helm has no toToml, so tables are emitted
 explicitly: [source], [target], [engine], [metrics], [api], [log] and one
 [sync.<key>] per table. Anything else belongs in that tree's extraConfig.
 
-Takes the tree itself, not the root context, so one file and one of many are
-rendered by the same template.
+Takes `dict "tree" <tree> "targetCaPath" <path> "extraConfig" <raw>` so one
+file and one of many share the same renderer and honor per-entry `targetCa`
+overrides without emitting that key into TOML.
 */}}
 {{- define "pg2osync.configTree" -}}
+{{- $tree := .tree -}}
+{{- $targetCaPath := .targetCaPath -}}
+{{- $extra := .extraConfig | default (index $tree "extraConfig") | default "" -}}
+{{- $target := index $tree "target" -}}
+{{- $inject := false -}}
+{{- if $targetCaPath -}}
+  {{- if hasKey $tree "targetCa" -}}
+    {{- $inject = $tree.targetCa -}}
+  {{- else -}}
+    {{- $inject = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $inject (not $target) (regexMatch "(?m)^[[:space:]]*\\[target\\]" $extra) -}}
+{{- fail "targetCa is set, but [target] comes from extraConfig; move [target] into structured values or set targetCa: false on this entry" -}}
+{{- end -}}
 {{- range $section := list "source" "target" "engine" "metrics" "api" "log" }}
-{{- with index $ $section }}
+{{- with index $tree $section }}
 [{{ $section }}]
 {{- range $k, $v := . }}
 {{ $k }} = {{ toJson $v }}
 {{- end }}
+{{- if and (eq $section "target") $inject (not (hasKey . "sslrootcert")) }}
+sslrootcert = {{ toJson $targetCaPath }}
+{{- end }}
 {{ end }}
 {{- end }}
-{{- range $key, $table := (index $ "sync") }}
+{{- range $key, $table := (index $tree "sync") }}
 [sync.{{ $key }}]
 {{- range $k, $v := $table }}
 {{- if ne $k "transform" }}
@@ -76,13 +132,14 @@ rendered by the same template.
 {{- end }}
 {{- end }}
 {{ end }}
-{{- with (index $ "extraConfig") }}
+{{- with (index $tree "extraConfig") }}
 {{ . }}
 {{- end }}
 {{- end -}}
 
 {{- define "pg2osync.config" -}}
-{{- include "pg2osync.configTree" .Values.config }}
+{{- $targetCaPath := include "pg2osync.targetCaPath" . -}}
+{{- include "pg2osync.configTree" (dict "tree" .Values.config "targetCaPath" $targetCaPath "extraConfig" (.Values.extraConfig | default "")) }}
 {{- with .Values.extraConfig }}
 {{ . }}
 {{- end }}
@@ -95,13 +152,14 @@ and the Deployment include it, so a source added to the set is a config file
 and a rollout, never one without the other.
 */}}
 {{- define "pg2osync.configData" -}}
+{{- $targetCaPath := include "pg2osync.targetCaPath" . -}}
 {{- if .Values.configs }}
 {{- if .Values.config.sync }}
 {{- fail "config and configs are both set: a process reads one file or one directory, not both. Move the tables under `config` into an entry of `configs`, or leave `config.sync` empty" }}
 {{- end }}
 {{- range $name, $tree := .Values.configs }}
 {{ $name }}.toml: |
-  {{- include "pg2osync.configTree" $tree | trim | nindent 2 }}
+  {{- include "pg2osync.configTree" (dict "tree" $tree "targetCaPath" $targetCaPath) | trim | nindent 2 }}
 {{- end }}
 {{- else }}
 pg2osync.toml: |

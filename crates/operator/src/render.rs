@@ -32,9 +32,14 @@ fn push_table(out: &mut String, header: &str, table: &Table, skip: &str) {
     }
 }
 
+fn should_inject_target_ca(tree: &ConfigTree, target_ca_path: Option<&str>) -> bool {
+    target_ca_path.is_some() && tree.target_ca.unwrap_or(true)
+}
+
 /// One config file's bytes.
-pub fn render_tree(tree: &ConfigTree) -> String {
+pub fn render_tree(tree: &ConfigTree, target_ca_path: Option<&str>) -> String {
     let mut out = String::new();
+    let inject_ca = should_inject_target_ca(tree, target_ca_path);
     let sections: [&Option<Table>; 6] = [
         &tree.source,
         &tree.target,
@@ -46,6 +51,16 @@ pub fn render_tree(tree: &ConfigTree) -> String {
     for (name, table) in SECTIONS.iter().zip(sections) {
         if let Some(table) = table {
             push_table(&mut out, name, table, "");
+            if *name == "target"
+                && inject_ca
+                && let Some(ca_path) = target_ca_path
+                && !table.contains_key("sslrootcert")
+            {
+                out.push_str(&format!(
+                    "sslrootcert = {}\n",
+                    scalar(&Value::String(ca_path.to_string()))
+                ));
+            }
             out.push('\n');
         }
     }
@@ -70,13 +85,26 @@ pub fn render_tree(tree: &ConfigTree) -> String {
 /// — which is also the file name `run --config-dir` reads.
 pub fn render_files(spec: &Pg2osyncSpec) -> Result<BTreeMap<String, String>, Invalid> {
     let mut rendered = BTreeMap::new();
+    let target_ca_path = spec.target_ca.as_ref().map(|ca| ca.mount_file_path());
     for (name, tree) in spec.files()? {
-        let body = render_tree(tree);
+        let body = render_tree(tree, target_ca_path.as_deref());
         // Re-check the assembled TOML so quoted keys in the tree or an
         // extraConfig fragment continuing an earlier section cannot smuggle a
         // credential into the ConfigMap.
         let parsed: toml::Value = toml::from_str(&body)
             .map_err(|e| Invalid(format!("{name}: rendered config is not valid TOML: {e}")))?;
+        if should_inject_target_ca(tree, target_ca_path.as_deref())
+            && tree.target.is_none()
+            && let Some(ca_path) = &target_ca_path
+            && let Some(target_tbl) = parsed.get("target").and_then(toml::Value::as_table)
+            && !target_tbl.contains_key("sslrootcert")
+        {
+            return Err(Invalid(format!(
+                "{name}: spec.targetCa is set, but [target] comes from extraConfig without \
+                 sslrootcert; move [target] into the structured tree, set \
+                 sslrootcert = {ca_path:?} in extraConfig, or set targetCa: false on this entry"
+            )));
+        }
         crate::crd::check_toml_credentials(&name, &parsed)?;
         rendered.insert(format!("{name}.toml"), body);
     }
@@ -182,5 +210,42 @@ mod tests {
         }));
         let files = render_files(&spec).expect("a valid spec");
         assert_eq!(files["pg2osync.toml"], "[engine]\na_future_option = 7\n");
+    }
+
+    #[test]
+    fn target_ca_fills_sslrootcert_unless_the_entry_overrides_it() {
+        let spec = spec_from(serde_json::json!({
+            "targetCa": { "configMapName": "quorix-ca", "key": "ca.crt" },
+            "configs": {
+                "a": { "target": { "url": "https://quorix:9200" } },
+                "b": {
+                    "target": {
+                        "url": "https://other:9200",
+                        "sslrootcert": "/custom/ca.pem"
+                    }
+                },
+                "c": { "targetCa": false, "target": { "url": "https://public:9200" } }
+            }
+        }));
+        let files = render_files(&spec).expect("valid spec");
+        let a: toml::Value = toml::from_str(&files["a.toml"]).expect("TOML");
+        let b: toml::Value = toml::from_str(&files["b.toml"]).expect("TOML");
+        let c: toml::Value = toml::from_str(&files["c.toml"]).expect("TOML");
+        assert_eq!(
+            a["target"]["sslrootcert"].as_str(),
+            Some("/etc/pg2osync-ca/ca.crt")
+        );
+        assert_eq!(b["target"]["sslrootcert"].as_str(), Some("/custom/ca.pem"));
+        assert!(c["target"].get("sslrootcert").is_none());
+
+        // `sslrootcert` under `[source]` must not satisfy `[target]` in extraConfig.
+        let extra_only = spec_from(serde_json::json!({
+            "targetCa": { "configMapName": "quorix-ca", "key": "ca.crt" },
+            "config": {
+                "extraConfig": "[source]\nsslrootcert = \"/etc/pg-ca/ca.crt\"\n[target]\nurl = \"https://quorix:9200\"\n"
+            }
+        }));
+        let err = render_files(&extra_only).expect_err("extraConfig [target] must be refused");
+        assert!(err.0.contains("extraConfig"), "{err}");
     }
 }

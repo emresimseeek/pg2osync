@@ -1962,8 +1962,32 @@ readable by whoever can read the file, but a `Pg2osync` is readable by everyone
 with `get` on the resource and is what a GitOps repository holds, so `[source]
 url`, a password, an API key or a metrics token in a spec is a refusal with the
 `*_env` form named in `status.message`. The operator correspondingly has no
-verb on secrets at all: the kubelet resolves `envFrom`, so a bug in the
-controller cannot leak one.
+verb on secrets at all: the kubelet resolves `envFrom` and mounts
+`spec.targetCa.secretName`, so a bug in the controller cannot leak one.
+Automatic rollout via `checksum/target-ca` in `restart` mode applies only to
+`targetCa.configMapName`, where the operator already holds read access.
+
+**`[target] sslrootcert` is additive on HTTP targets.** (#295.) `opensearch
+=2.4.0`'s `TransportBuilder` keeps its `reqwest::ClientBuilder` private and
+`CertificateValidation::Full` only calls `add_root_certificate` without setting
+`tls_certs_only`. Using `tls_certs_merge` on `reqwest =0.13.5` for Elasticsearch
+keeps both HTTP targets consistent: every CA certificate in the PEM bundle is
+trusted in addition to the roots returned by `rustls-platform-verifier =0.7.0`,
+and hostname verification stays enabled. On Linux (via `rustls-native-certs
+=0.8.4`), `SSL_CERT_FILE` and `SSL_CERT_DIR` continue to replace the OS trust
+store when `sslrootcert` is unset, and are combined with `sslrootcert` when both
+are set. The trade-off is that the verifier's existing roots stay trusted, so
+`[target] sslrootcert` cannot pin exclusively to a single private CA. The target
+client is built once at startup, so a renewed CA file takes effect on restart
+rather than `SIGHUP`.
+
+**No redirects on reqwest-backed HTTP targets.** Elasticsearch configures
+`reqwest::redirect::Policy::none()` and fails on 3xx responses naming only the
+destination host, preventing a hop to plain `http://` or another host.
+`opensearch =2.4.0`'s `TransportBuilder` exposes no redirect policy; on a 307
+redirect the host answering 307 has already received the body and could forward
+it itself, so what remains is a possible hop to plain `http://` (`https_only`
+defaults to `false`).
 
 **Status reports the Deployment's readiness, and nothing per source.** The
 operator can see whether a replica is ready; it cannot see whether a source has

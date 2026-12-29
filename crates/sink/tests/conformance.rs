@@ -22,6 +22,7 @@ async fn the_opensearch_sink_honours_the_sink_contract() {
         username: None,
         password: None,
         tls_verify: true,
+        sslrootcert: None,
         retry: pg2osync_sink::RetryPolicy::default(),
         require_alias: false,
     })
@@ -76,6 +77,7 @@ async fn the_elasticsearch_sink_honours_the_sink_contract() {
             password: None,
             api_key: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: pg2osync_sink::RetryPolicy::default(),
             require_alias: false,
         },

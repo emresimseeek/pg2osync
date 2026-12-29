@@ -965,10 +965,12 @@ pub(crate) fn parse_bulk_response(
 /// status codes behind a JSON parse error from a proxy HTML page.
 async fn read_opensearch_response(resp: Response, what: &str) -> Result<(u16, Value), CoreError> {
     let status = resp.status_code().as_u16();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CoreError::SinkTransient(format!("{what}: reading response body: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        CoreError::SinkTransient(format!(
+            "{what}: reading response body: {}",
+            format_error_chain(&e)
+        ))
+    })?;
     if !(200..300).contains(&status) {
         let body = serde_json::from_str(&text).unwrap_or_else(|_| {
             if text.trim().is_empty() {
@@ -991,10 +993,213 @@ pub struct OpenSearchSinkConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub tls_verify: bool,
+    /// `[target] sslrootcert`: PEM bundle of private CA certificates trusted in
+    /// addition to the platform roots. Hostname verification stays enabled.
+    pub sslrootcert: Option<String>,
     pub retry: RetryPolicy,
     /// `[target] require_alias`: refuse a write whose target is an index
     /// rather than an alias.
     pub require_alias: bool,
+}
+
+/// Walk `err` and its `.source()` chain into one line so TLS causes such as
+/// `UnknownIssuer`, `Expired` or `NotValidForName` survive past reqwest's
+/// generic `"error sending request for url (...)"` message.
+///
+/// Any `user:pass@` authority component in URLs inside the text is redacted so
+/// credentials never reach logs or error messages.
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    const MAX_DEPTH: usize = 16;
+    let mut out = String::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut depth = 0usize;
+    while let Some(e) = cur {
+        if depth >= MAX_DEPTH {
+            out.push_str(": ...");
+            break;
+        }
+        let part = e.to_string();
+        if !part.is_empty() && !out.contains(&part) {
+            if !out.is_empty() {
+                out.push_str(": ");
+            }
+            out.push_str(&part);
+        }
+        cur = e.source();
+        depth += 1;
+    }
+    redact_urls_in_text(&out)
+}
+
+/// Format a `reqwest::Error` without its URL so userinfo can never leak even
+/// when a password contains characters like `)` or `'`.
+pub(crate) fn format_reqwest_error(err: reqwest::Error) -> String {
+    format_error_chain(&err.without_url())
+}
+
+/// Remove `user:pass@` from a URL before passing it to an HTTP client,
+/// percent-decoding both halves so callers can send Basic auth identically to
+/// how reqwest previously handled URL userinfo.
+pub(crate) fn split_url_userinfo(raw: &str) -> (String, Option<(String, String)>) {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return (raw.to_string(), None);
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return (raw.to_string(), None);
+    }
+    let user = percent_encoding::percent_decode_str(parsed.username())
+        .decode_utf8_lossy()
+        .into_owned();
+    let pass = parsed
+        .password()
+        .map(|p| {
+            percent_encoding::percent_decode_str(p)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    (parsed.to_string(), Some((user, pass)))
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let after = idx + 3;
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let auth_end = tail
+            .find(['/', '?', '#', ' ', '\t', '\n', '"'])
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Validate a `[target] sslrootcert` PEM file at config load or startup.
+pub fn validate_target_ca_file(path: &std::path::Path) -> Result<(), CoreError> {
+    pg2osync_tls::load_root_certificates("[target] sslrootcert", path)
+        .map(|_| ())
+        .map_err(|e| CoreError::Sink(format_error_chain(&e)))
+}
+
+/// Validate `[target] sslrootcert` (when set), warn on combinations that make
+/// it inert, and return the parsed DER certificates when verification is on.
+pub(crate) fn load_target_ca(
+    url: &str,
+    tls_verify: bool,
+    sslrootcert: Option<&str>,
+) -> Result<Option<Vec<pg2osync_tls::CertificateDer<'static>>>, CoreError> {
+    let certs = match sslrootcert {
+        Some(path) => Some(
+            pg2osync_tls::load_root_certificates(
+                "[target] sslrootcert",
+                std::path::Path::new(path),
+            )
+            .map_err(|e| CoreError::Sink(format_error_chain(&e)))?,
+        ),
+        None => None,
+    };
+    if !tls_verify {
+        tracing::warn!(
+            target: "pg2osync::sink",
+            "tls_verify is false: TLS certificate verification is disabled; \
+             use only for local development, never in production"
+        );
+        if sslrootcert.is_some() {
+            tracing::warn!(
+                target: "pg2osync::sink",
+                "[target] sslrootcert is configured but tls_verify is false, \
+                 so the certificate will not be verified"
+            );
+        }
+        return Ok(None);
+    }
+    if sslrootcert.is_some()
+        && url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        tracing::warn!(
+            target: "pg2osync::sink",
+            "[target] sslrootcert is configured for an http:// target URL; \
+             TLS is not used, so the certificate has no effect"
+        );
+    }
+    Ok(certs)
+}
+
+/// Return a non-retrying error when a target answers with a 3xx redirect.
+///
+/// Only the destination host is included (no path, query, or userinfo) so the
+/// operator can fix `[target] url` without leaking credentials.
+pub(crate) fn check_redirect(status: u16, location: Option<&str>) -> Result<(), CoreError> {
+    if !(300..400).contains(&status) {
+        return Ok(());
+    }
+    let host = location.and_then(location_host);
+    match host {
+        Some(host) => Err(CoreError::Sink(format!(
+            "target returned redirect HTTP {status} to {host}; redirects are disabled — \
+             correct [target] url"
+        ))),
+        None => Err(CoreError::Sink(format!(
+            "target returned redirect HTTP {status}; redirects are disabled — \
+             correct [target] url"
+        ))),
+    }
+}
+
+fn location_host(location: &str) -> Option<&str> {
+    let (_, rest) = location.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    (!host_port.is_empty()).then_some(host_port)
+}
+
+/// Apply `[target] tls_verify`, `[target] sslrootcert`, and a no-redirect
+/// policy to a reqwest client.
+///
+/// Uses `tls_certs_merge` so the CA bundle is trusted in addition to platform
+/// roots, matching `opensearch::cert::CertificateValidation::Full` while
+/// keeping hostname verification enabled. Disabling redirects prevents
+/// downgrading `https://` to `http://` or forwarding requests to another host.
+pub(crate) fn apply_reqwest_tls(
+    mut builder: reqwest::ClientBuilder,
+    url: &str,
+    tls_verify: bool,
+    sslrootcert: Option<&str>,
+) -> Result<reqwest::ClientBuilder, CoreError> {
+    let certs = load_target_ca(url, tls_verify, sslrootcert)?;
+    builder = builder.redirect(reqwest::redirect::Policy::none());
+    if !tls_verify {
+        return Ok(builder.danger_accept_invalid_certs(true));
+    }
+    if let Some(ders) = certs {
+        let mut reqwest_certs = Vec::with_capacity(ders.len());
+        for der in ders {
+            let cert = reqwest::Certificate::from_der(der.as_ref()).map_err(|e| {
+                CoreError::Sink(format!(
+                    "[target] sslrootcert contains an unusable certificate: {}",
+                    format_error_chain(&e)
+                ))
+            })?;
+            reqwest_certs.push(cert);
+        }
+        builder = builder.tls_certs_merge(reqwest_certs);
+    }
+    Ok(builder)
 }
 
 /// Backoff is capped so a long outage settles into a steady retry rhythm
@@ -1212,34 +1417,63 @@ fn is_serverless_endpoint(url: &str) -> bool {
 
 impl OpenSearchSink {
     pub fn new(cfg: OpenSearchSinkConfig) -> Result<Self, CoreError> {
-        if is_serverless_endpoint(&cfg.url) {
+        let (clean_url, url_auth) = split_url_userinfo(&cfg.url);
+        if is_serverless_endpoint(&clean_url) {
             return Err(CoreError::Sink(format!(
                 "{} is an Amazon OpenSearch Serverless endpoint, which pg2osync does not \
                  support: every request to a collection must be signed with SigV4, and the \
                  service rejects the refresh and index-settings calls the pipeline needs. \
                  Use a provisioned OpenSearch, Quorix or Elasticsearch cluster",
-                cfg.url
+                clean_url
             )));
         }
-        let pool_url = cfg
-            .url
+        let pool_url = clean_url
             .parse()
             .map_err(|e| CoreError::Sink(format!("invalid target url: {e}")))?;
         let mut builder = TransportBuilder::new(SingleNodeConnectionPool::new(pool_url));
+        let ca_certs = load_target_ca(&clean_url, cfg.tls_verify, cfg.sslrootcert.as_deref())?;
         if !cfg.tls_verify {
-            tracing::warn!(
-                target: "pg2osync::sink",
-                "tls_verify is false: TLS certificate verification is disabled; \
-                 use only for local development, never in production"
-            );
             builder = builder.cert_validation(opensearch::cert::CertificateValidation::None);
+        } else if let Some(ders) = ca_certs {
+            // Convert validated DER certs individually rather than handing the
+            // raw PEM to opensearch::cert::Certificate::from_pem, whose line
+            // scanner silently skips junk and unclosed blocks.
+            let mut chain: Option<opensearch::cert::Certificate> = None;
+            for der in ders {
+                let cert = opensearch::cert::Certificate::from_der(der.as_ref()).map_err(|e| {
+                    CoreError::Sink(format!(
+                        "[target] sslrootcert contains an unusable certificate: {}",
+                        format_error_chain(&e)
+                    ))
+                })?;
+                match &mut chain {
+                    Some(existing) => existing.append(cert),
+                    None => chain = Some(cert),
+                }
+            }
+            if let Some(chain) = chain {
+                // `Full` calls `add_root_certificate` without setting
+                // `tls_certs_only`, so these roots are added to the platform
+                // trust store and hostname verification stays enabled.
+                builder =
+                    builder.cert_validation(opensearch::cert::CertificateValidation::Full(chain));
+            }
         }
-        if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
-            builder = builder.auth(Credentials::Basic(u.clone(), p.clone()));
+        match (&cfg.username, &cfg.password, url_auth) {
+            (Some(u), Some(p), _) => {
+                builder = builder.auth(Credentials::Basic(u.clone(), p.clone()));
+            }
+            (_, _, Some((u, p))) => {
+                builder = builder.auth(Credentials::Basic(u, p));
+            }
+            _ => {}
         }
-        let transport = builder
-            .build()
-            .map_err(|e| CoreError::Sink(format!("transport build failed: {e}")))?;
+        let transport = builder.build().map_err(|e| {
+            CoreError::Sink(format!(
+                "transport build failed: {}",
+                format_error_chain(&e)
+            ))
+        })?;
         Ok(Self {
             client: OpenSearch::new(transport),
             retry: cfg.retry,
@@ -1290,7 +1524,8 @@ impl OpenSearchSink {
             ),
             Err(e) => tracing::warn!(
                 target: "pg2osync::sink",
-                "failed to clear scroll {sid}: {e}"
+                "failed to clear scroll {sid}: {}",
+                format_error_chain(&e)
             ),
         }
     }
@@ -1446,7 +1681,8 @@ impl OpenSearchSink {
                                 .await
                                 .map_err(|e| {
                                     CoreError::SinkTransient(format!(
-                                        "{what}: bulk request failed: {e}"
+                                        "{what}: bulk request failed: {}",
+                                        format_error_chain(&e)
                                     ))
                                 })?;
                             read_opensearch_response(resp, what).await
@@ -1630,7 +1866,8 @@ impl OpenSearchSink {
                                 .await
                                 .map_err(|e| {
                                     CoreError::SinkTransient(format!(
-                                        "{delete_what}: bulk request failed: {e}"
+                                        "{delete_what}: bulk request failed: {}",
+                                        format_error_chain(&e)
                                     ))
                                 })?;
                             read_opensearch_response(resp, delete_what).await
@@ -1914,11 +2151,9 @@ impl OpenSearchSink {
             request = request.require_alias(true);
         }
         let (status, body) = run_guarded(&self.write_guard, async {
-            let resp = request
-                .body(ops)
-                .send()
-                .await
-                .map_err(|e| CoreError::SinkTransient(format!("bulk request failed: {e}")))?;
+            let resp = request.body(ops).send().await.map_err(|e| {
+                CoreError::SinkTransient(format!("bulk request failed: {}", format_error_chain(&e)))
+            })?;
             read_opensearch_response(resp, "bulk").await
         })
         .await?;
@@ -2042,7 +2277,7 @@ fn is_retryable(e: &CoreError) -> bool {
 }
 
 fn http_err(e: opensearch::Error) -> CoreError {
-    CoreError::Sink(format!("http request failed: {e}"))
+    CoreError::Sink(format!("http request failed: {}", format_error_chain(&e)))
 }
 
 /// A create that lost a race is a create that succeeded.
@@ -3065,7 +3300,8 @@ impl Sink for OpenSearchSink {
                                 .await
                                 .map_err(|e| {
                                     CoreError::SinkTransient(format!(
-                                        "conditional delete failed: {e}"
+                                        "conditional delete failed: {}",
+                                        format_error_chain(&e)
                                     ))
                                 })?;
                             read_opensearch_response(resp, "conditional delete").await
@@ -3937,12 +4173,9 @@ impl Sink for OpenSearchSink {
     }
 
     async fn health(&self) -> Result<Health, CoreError> {
-        let resp = self
-            .client
-            .ping()
-            .send()
-            .await
-            .map_err(|e| CoreError::Sink(format!("health request failed: {e}")))?;
+        let resp = self.client.ping().send().await.map_err(|e| {
+            CoreError::Sink(format!("health request failed: {}", format_error_chain(&e)))
+        })?;
         if resp.status_code().is_success() {
             Ok(Health::Up)
         } else {
@@ -3962,7 +4195,12 @@ impl Sink for OpenSearchSink {
             .get_pipeline(IngestGetPipelineParts::Id(name))
             .send()
             .await
-            .map_err(|e| CoreError::Sink(format!("ingest pipeline {name:?} lookup failed: {e}")))?;
+            .map_err(|e| {
+                CoreError::Sink(format!(
+                    "ingest pipeline {name:?} lookup failed: {}",
+                    format_error_chain(&e)
+                ))
+            })?;
         match resp.status_code().as_u16() {
             200 => Ok(true),
             404 => Ok(false),
@@ -3984,7 +4222,12 @@ impl Sink for OpenSearchSink {
             .get_alias(opensearch::indices::IndicesGetAliasParts::Name(&[name]))
             .send()
             .await
-            .map_err(|e| CoreError::Sink(format!("alias {name:?} lookup failed: {e}")))?;
+            .map_err(|e| {
+                CoreError::Sink(format!(
+                    "alias {name:?} lookup failed: {}",
+                    format_error_chain(&e)
+                ))
+            })?;
         match resp.status_code().as_u16() {
             200 => Ok(true),
             404 => Ok(false),
@@ -4968,6 +5211,7 @@ mod tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::default(),
             require_alias,
         })
@@ -5645,6 +5889,7 @@ mod retry_tests {
                 username: None,
                 password: None,
                 tls_verify: true,
+                sslrootcert: None,
                 retry: RetryPolicy::new(1, 1, None),
                 require_alias: false,
             })
@@ -5679,6 +5924,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5708,6 +5954,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5742,6 +5989,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5773,6 +6021,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5785,6 +6034,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5797,6 +6047,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5814,6 +6065,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5833,6 +6085,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(3, 1, None),
             require_alias: false,
         })
@@ -5856,6 +6109,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5895,6 +6149,7 @@ mod retry_tests {
                 username: None,
                 password: None,
                 tls_verify: true,
+                sslrootcert: None,
                 retry: RetryPolicy::new(1, 1, None),
                 require_alias: false,
             })
@@ -5918,6 +6173,7 @@ mod retry_tests {
                 username: None,
                 password: None,
                 tls_verify: true,
+                sslrootcert: None,
                 retry: RetryPolicy::new(1, 1, None),
                 require_alias: false,
             })
@@ -5949,6 +6205,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5972,6 +6229,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -5999,6 +6257,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6028,6 +6287,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6061,6 +6321,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6110,6 +6371,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6205,6 +6467,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6231,6 +6494,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6274,6 +6538,7 @@ mod retry_tests {
                 username: None,
                 password: None,
                 tls_verify: true,
+                sslrootcert: None,
                 retry: RetryPolicy::new(1, 1, None),
                 require_alias: false,
             })
@@ -6289,6 +6554,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6508,6 +6774,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(2, 1, None),
             require_alias: false,
         })
@@ -6640,6 +6907,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6696,6 +6964,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6793,6 +7062,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: true,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6814,6 +7084,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: false,
+            sslrootcert: None,
             retry: RetryPolicy::new(1, 1, None),
             require_alias: false,
         })
@@ -6829,6 +7100,648 @@ mod retry_tests {
             insecure_err.to_string().contains("invalid JSON"),
             "tls_verify=false must complete TLS handshake against self-signed cert: {insecure_err}"
         );
+    }
+
+    struct TlsServer {
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+        port: u16,
+    }
+
+    impl Drop for TlsServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn openssl_ok(args: &[&str]) {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("run openssl");
+        assert!(
+            out.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn temp_tls_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pg2osync-ca-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_ca(
+        dir: &std::path::Path,
+        prefix: &str,
+        cn: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let key = dir.join(format!("{prefix}.key"));
+        let cert = dir.join(format!("{prefix}.pem"));
+        let subj = format!("/CN={cn}");
+        openssl_ok(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-sha256",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+            "-subj",
+            &subj,
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]);
+        (cert, key)
+    }
+
+    fn make_leaf(
+        dir: &std::path::Path,
+        prefix: &str,
+        ca_cert: &std::path::Path,
+        ca_key: &std::path::Path,
+        cn: &str,
+        san: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let key = dir.join(format!("{prefix}.key"));
+        let csr = dir.join(format!("{prefix}.csr"));
+        let cert = dir.join(format!("{prefix}.pem"));
+        let ext = dir.join(format!("{prefix}.ext"));
+        std::fs::write(
+            &ext,
+            format!(
+                "subjectAltName={san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"
+            ),
+        )
+        .unwrap();
+        let subj = format!("/CN={cn}");
+        openssl_ok(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+            "-subj",
+            &subj,
+        ]);
+        openssl_ok(&[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-sha256",
+            "-out",
+            cert.to_str().unwrap(),
+            "-extfile",
+            ext.to_str().unwrap(),
+        ]);
+        (cert, key)
+    }
+
+    async fn start_tls_server(
+        dir: std::path::PathBuf,
+        cert: &std::path::Path,
+        key: &std::path::Path,
+    ) -> TlsServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let child = std::process::Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &format!("127.0.0.1:{port}"),
+                "-cert",
+                cert.to_str().unwrap(),
+                "-key",
+                key.to_str().unwrap(),
+                "-www",
+                "-quiet",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("openssl s_server");
+        let server = TlsServer { child, dir, port };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "openssl s_server did not bind 127.0.0.1:{port}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        server
+    }
+
+    fn completed_tls_handshake_str(msg: &str) -> bool {
+        // openssl s_server returns HTML instead of JSON, which only happens
+        // after the TLS handshake succeeded.
+        msg.contains("invalid JSON")
+    }
+
+    async fn probe_get(name: &str, sink: &dyn Sink) -> String {
+        if name == "opensearch" {
+            // opensearch::health() sends HEAD /, which `openssl s_server -www`
+            // ignores; count_documents sends GET /orders/_count instead.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sink.count_documents("orders"),
+            )
+            .await
+            {
+                Ok(Ok(_)) => "ok".into(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => panic!("{name} timed out"),
+            }
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), sink.health()).await {
+                Ok(Ok(Health::Up)) => "ok".into(),
+                Ok(Ok(Health::Down(reason))) => reason,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => panic!("{name} timed out"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_ca_is_trusted_by_http_targets_and_refused_without_it() {
+        let dir = temp_tls_dir("http-targets");
+        let (ca_cert, ca_key) = make_ca(&dir, "ca", "pg2osync-test-ca");
+        let (leaf_cert, leaf_key) =
+            make_leaf(&dir, "leaf", &ca_cert, &ca_key, "127.0.0.1", "IP:127.0.0.1");
+        let ca_path = ca_cert.to_string_lossy().into_owned();
+        let server = start_tls_server(dir, &leaf_cert, &leaf_key).await;
+        let url = format!("https://127.0.0.1:{}", server.port);
+
+        type SinkPair = (&'static str, Box<dyn Sink>, Box<dyn Sink>);
+        let sinks: Vec<SinkPair> = vec![
+            (
+                "opensearch",
+                Box::new(
+                    OpenSearchSink::new(OpenSearchSinkConfig {
+                        url: url.clone(),
+                        username: None,
+                        password: None,
+                        tls_verify: true,
+                        sslrootcert: None,
+                        retry: RetryPolicy::new(1, 1, None),
+                        require_alias: false,
+                    })
+                    .unwrap(),
+                ),
+                Box::new(
+                    OpenSearchSink::new(OpenSearchSinkConfig {
+                        url: url.clone(),
+                        username: None,
+                        password: None,
+                        tls_verify: true,
+                        sslrootcert: Some(ca_path.clone()),
+                        retry: RetryPolicy::new(1, 1, None),
+                        require_alias: false,
+                    })
+                    .unwrap(),
+                ),
+            ),
+            (
+                "elasticsearch",
+                Box::new(
+                    elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+                        url: url.clone(),
+                        username: None,
+                        password: None,
+                        api_key: None,
+                        tls_verify: true,
+                        sslrootcert: None,
+                        retry: RetryPolicy::new(1, 1, None),
+                        require_alias: false,
+                    })
+                    .unwrap(),
+                ),
+                Box::new(
+                    elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+                        url,
+                        username: None,
+                        password: None,
+                        api_key: None,
+                        tls_verify: true,
+                        sslrootcert: Some(ca_path),
+                        retry: RetryPolicy::new(1, 1, None),
+                        require_alias: false,
+                    })
+                    .unwrap(),
+                ),
+            ),
+        ];
+
+        for (name, without_ca, with_ca) in sinks {
+            let err_msg = probe_get(name, without_ca.as_ref()).await;
+            let lower = err_msg.to_ascii_lowercase();
+            assert!(
+                lower.contains("unknownissuer") || lower.contains("unknown issuer"),
+                "{name} error should expose the TLS issuer cause, got: {err_msg}"
+            );
+
+            let ok_msg = probe_get(name, with_ca.as_ref()).await;
+            assert!(
+                ok_msg == "ok" || completed_tls_handshake_str(&ok_msg),
+                "{name} must accept private CA when sslrootcert is set, got: {ok_msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_hostname_is_refused_even_with_matching_private_ca() {
+        let dir = temp_tls_dir("wrong-host");
+        let (ca_cert, ca_key) = make_ca(&dir, "ca", "pg2osync-host-ca");
+        let (leaf_cert, leaf_key) = make_leaf(
+            &dir,
+            "leaf",
+            &ca_cert,
+            &ca_key,
+            "other.example.local",
+            "DNS:other.example.local",
+        );
+        let ca_path = ca_cert.to_string_lossy().into_owned();
+        let server = start_tls_server(dir, &leaf_cert, &leaf_key).await;
+        let url = format!("https://127.0.0.1:{}", server.port);
+
+        let os = OpenSearchSink::new(OpenSearchSinkConfig {
+            url: url.clone(),
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: Some(ca_path.clone()),
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let es = elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            api_key: None,
+            tls_verify: true,
+            sslrootcert: Some(ca_path),
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+
+        for (name, sink) in [
+            ("opensearch", &os as &dyn Sink),
+            ("elasticsearch", &es as &dyn Sink),
+        ] {
+            let err_msg = probe_get(name, sink).await;
+            let lower = err_msg.to_ascii_lowercase();
+            assert!(
+                lower.contains("notvalidforname") || lower.contains("not valid for name"),
+                "{name} error should expose hostname mismatch cause, got: {err_msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bundle_with_two_cas_trusts_the_second_ca() {
+        let dir = temp_tls_dir("two-cas");
+        let (ca1_cert, _ca1_key) = make_ca(&dir, "ca1", "pg2osync-ca-one");
+        let (ca2_cert, ca2_key) = make_ca(&dir, "ca2", "pg2osync-ca-two");
+        let (leaf_cert, leaf_key) = make_leaf(
+            &dir,
+            "leaf",
+            &ca2_cert,
+            &ca2_key,
+            "127.0.0.1",
+            "IP:127.0.0.1",
+        );
+        let bundle = dir.join("bundle.pem");
+        let mut combined = std::fs::read(&ca1_cert).unwrap();
+        combined.push(b'\n');
+        combined.extend_from_slice(&std::fs::read(&ca2_cert).unwrap());
+        std::fs::write(&bundle, combined).unwrap();
+        let bundle_path = bundle.to_string_lossy().into_owned();
+        let server = start_tls_server(dir, &leaf_cert, &leaf_key).await;
+        let url = format!("https://127.0.0.1:{}", server.port);
+
+        let os = OpenSearchSink::new(OpenSearchSinkConfig {
+            url: url.clone(),
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: Some(bundle_path.clone()),
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let es = elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            api_key: None,
+            tls_verify: true,
+            sslrootcert: Some(bundle_path),
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+
+        for (name, sink) in [
+            ("opensearch", &os as &dyn Sink),
+            ("elasticsearch", &es as &dyn Sink),
+        ] {
+            let msg = probe_get(name, sink).await;
+            assert!(
+                msg == "ok" || completed_tls_handshake_str(&msg),
+                "{name} must trust the second CA in a two-CA bundle, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_target_ca_files_fail_naming_setting_and_path() {
+        let dir = temp_tls_dir("broken");
+        let missing = dir.join("missing.pem");
+        let empty = dir.join("empty.pem");
+        let not_pem = dir.join("not-pem.txt");
+        let truncated = dir.join("truncated.pem");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&not_pem, b"hello world\n").unwrap();
+        std::fs::write(
+            &truncated,
+            b"-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n",
+        )
+        .unwrap();
+
+        for path in [&missing, &empty, &not_pem, &truncated] {
+            let p = path.to_string_lossy().into_owned();
+            let err = OpenSearchSink::new(OpenSearchSinkConfig {
+                url: "https://127.0.0.1:9200".into(),
+                username: None,
+                password: None,
+                tls_verify: true,
+                sslrootcert: Some(p.clone()),
+                retry: RetryPolicy::new(1, 1, None),
+                require_alias: false,
+            })
+            .err()
+            .expect("broken CA file must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("sslrootcert") && msg.contains(&p),
+                "error must name sslrootcert and path {p}, got: {msg}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_chain_redacts_userinfo_and_keeps_root_cause() {
+        #[derive(Debug)]
+        struct Nested {
+            msg: String,
+            source: Option<Box<Nested>>,
+        }
+        impl std::fmt::Display for Nested {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.msg)
+            }
+        }
+        impl std::error::Error for Nested {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let err = Nested {
+            msg: "error sending request for url (https://alice:s3cret@quorix.internal:9200/)"
+                .into(),
+            source: Some(Box::new(Nested {
+                msg: "invalid peer certificate: UnknownIssuer".into(),
+                source: None,
+            })),
+        };
+        let rendered = format_error_chain(&err);
+        assert!(rendered.contains("UnknownIssuer"), "{rendered}");
+        assert!(!rendered.contains("s3cret"), "password leaked: {rendered}");
+        assert!(
+            rendered.contains("https://***@quorix.internal:9200/"),
+            "{rendered}"
+        );
+
+        let mut deep = Nested {
+            msg: "leaf".into(),
+            source: None,
+        };
+        for i in 0..30 {
+            deep = Nested {
+                msg: format!("layer-{i}"),
+                source: Some(Box::new(deep)),
+            };
+        }
+        let bounded = format_error_chain(&deep);
+        assert!(bounded.ends_with(": ..."), "{bounded}");
+
+        // Passwords containing `)` or `'` must still be redacted cleanly.
+        for raw in [
+            "error sending request for url (https://alice:p)ss'w@quorix.internal:9200/)",
+            "error sending request for url (https://alice:p)ss'w@quorix.internal:9200)",
+        ] {
+            let err = Nested {
+                msg: raw.into(),
+                source: None,
+            };
+            let redacted = format_error_chain(&err);
+            assert!(
+                !redacted.contains("p)ss") && !redacted.contains("ss'w"),
+                "password with punctuation leaked: {redacted}"
+            );
+            assert!(
+                redacted.contains("https://***@quorix.internal:9200"),
+                "{redacted}"
+            );
+        }
+
+        let (clean, auth) = split_url_userinfo("https://alice:p)ss'w@quorix.internal:9200/idx");
+        assert_eq!(clean, "https://quorix.internal:9200/idx");
+        assert_eq!(auth, Some(("alice".into(), "p)ss'w".into())));
+    }
+
+    async fn spawn_http_recorder() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_bg = std::sync::Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    lock(&seen_bg).push(req);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"count\":0}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    async fn spawn_http_redirect(target_url: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let location = target_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn reqwest_targets_refuse_redirects_without_forwarding_body() {
+        let (sink_port, seen) = spawn_http_recorder().await;
+        let redirect_target = format!("http://127.0.0.1:{sink_port}/leak");
+        let redirect_port = spawn_http_redirect(redirect_target).await;
+        let url = format!("http://127.0.0.1:{redirect_port}");
+
+        let es = elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            api_key: Some("es-secret".into()),
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+
+        let es_err = es
+            .write(vec![LsnOp {
+                position: crate::test_position(1),
+                op: DocumentOp::Upsert {
+                    index: "orders".into(),
+                    id: "1".into(),
+                    doc: json!({"secret": "row-data"}),
+                    version: Some(1),
+                    routing: None,
+                    pipeline: None,
+                    alias: None,
+                },
+            }])
+            .await
+            .expect_err("elasticsearch must refuse 307 redirect");
+        assert!(
+            es_err
+                .to_string()
+                .contains(&format!("127.0.0.1:{sink_port}"))
+                && es_err.to_string().contains("[target] url"),
+            "unexpected es redirect error: {es_err}"
+        );
+
+        assert!(
+            lock(&seen).is_empty(),
+            "redirect target must receive no requests, got: {:?}",
+            *lock(&seen)
+        );
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_url_credentials_are_decoded_for_basic_auth() {
+        use base64::Engine as _;
+        let (port, seen) = spawn_http_recorder().await;
+        let url = format!("http://alice:p%40ss@127.0.0.1:{port}");
+        let expected = format!(
+            "authorization: basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode("alice:p@ss")
+                .to_ascii_lowercase()
+        );
+
+        let os = OpenSearchSink::new(OpenSearchSinkConfig {
+            url: url.clone(),
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let es = elasticsearch::ElasticsearchSink::new(elasticsearch::ElasticsearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            api_key: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+
+        let _ = os.count_documents("orders").await;
+        let _ = es.health().await;
+        let captured = lock(&seen).clone();
+        assert_eq!(captured.len(), 2, "expected 2 requests, got {captured:?}");
+        for req in captured {
+            assert!(
+                req.to_ascii_lowercase().contains(&expected),
+                "expected decoded Basic auth header in request, got:\n{req}"
+            );
+        }
     }
 
     #[test]
