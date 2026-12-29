@@ -679,21 +679,38 @@ curl -s -XPUT "$OS/e2e_reject" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"amount":{"type":"long"}}}}' > /dev/null
 pg "INSERT INTO reject_probe VALUES (1, '100');" > /dev/null
 
-# halt is the default: no progress past the bad row, and nothing recorded. The
-# attempt dies and is retried, so the process stays up and the document is tried
-# again — which is what lets a mapping fix unblock it without a restart.
+# halt is the default: no progress past the bad row, nothing recorded, and the
+# single-source process exits non-zero immediately without retrying.
 sync_spawn "$HCONFIG"
+halt_pid=$SYNC_PID
 sleep 5
 halts_before=$(grep -c "halting pipeline: permanent rejection" "$LOG" || true)
+retries_before=$(grep -c "source stream failed" "$LOG" || true)
 pg "INSERT INTO reject_probe VALUES (2, 'not-a-number');" > /dev/null
+halt_exit=0
 for _ in $(seq 1 20); do
-  [ "$(grep -c 'halting pipeline: permanent rejection' "$LOG" || true)" -gt "$halts_before" ] && break
+  if ! sync_alive "$halt_pid"; then
+    wait "$halt_pid" || halt_exit=$?
+    break
+  fi
   sleep 1
 done
 if [ "$(grep -c 'halting pipeline: permanent rejection' "$LOG" || true)" -gt "$halts_before" ]; then
   ok "halt is the default: the refused document stops the pipeline, naming itself"
 else
   bad "a refused document did not halt the pipeline with on_permanent_rejection unset"
+fi
+if [ "$halt_exit" -ne 0 ]; then
+  ok "halt exits non-zero immediately (exit $halt_exit)"
+else
+  bad "pipeline did not exit non-zero on permanent rejection (exit $halt_exit)"
+fi
+check "halt did not retry the source stream" \
+  "$(grep -c "source stream failed" "$LOG" || true)" "$retries_before"
+if grep -q 'e2e_reject/2' "$LOG" && grep -q 'on_permanent_rejection = "halt"' "$LOG"; then
+  ok "final halt error names index/id and on_permanent_rejection"
+else
+  bad "final halt error missing index/id or on_permanent_rejection"
 fi
 refresh
 check "the refused row is not indexed under halt" "$(os_status e2e_reject 2)" "404"

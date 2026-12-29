@@ -1304,6 +1304,7 @@ where
         // a dropped connection from a configuration nothing can satisfy, and
         // the second one fails the same way on every attempt.
         if !immediate_slot_recovery && !worth_retrying(&error) {
+            metrics.set_state(SourceState::Halted);
             return Err(error);
         }
         if !policy.should_retry(failures) {
@@ -1351,6 +1352,9 @@ where
 /// retried, because nothing has claimed it cannot succeed — and a pipeline
 /// that stops on an unclassified failure is worse than one that tries again.
 fn worth_retrying(error: &anyhow::Error) -> bool {
+    if let Some(e) = error.downcast_ref::<pg2osync_core::CoreError>() {
+        return !e.is_halt();
+    }
     if let Some(e) = error.downcast_ref::<pg2osync_source::SourceError>() {
         return e.is_retryable();
     }
@@ -2321,15 +2325,32 @@ async fn attempt_postgres(
                     tls.clone(),
                     initial_cursors,
                 )?);
-                poll.stream(events_tx, shutdown_rx.clone()).await?;
+                tokio::select! {
+                    biased;
+                    res = poll.stream(events_tx.clone(), shutdown_rx.clone()) => res?,
+                    _ = events_tx.closed() => {}
+                }
+                drop(events_tx);
                 Ok::<(), anyhow::Error>(())
             };
         let result = poll_runner.await;
         live.load.close();
         drop(copy_tx);
-        if let Ok(Err(e)) = engine.await {
-            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
-            return Err(anyhow::Error::from(e).context("engine stopped"));
+        match engine.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+                return Err(anyhow::Error::from(e).context("engine stopped"));
+            }
+            Err(join) => {
+                let e = pg2osync_core::CoreError::halted(
+                    pg2osync_core::error::HaltReason::EngineTaskFailed {
+                        error: join.to_string(),
+                    },
+                );
+                tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+                return Err(anyhow::Error::from(e).context("engine stopped"));
+            }
         }
         result?;
         return Ok(if *shutdown_rx.borrow() {
@@ -2585,17 +2606,32 @@ async fn attempt_postgres(
     let started = std::time::Instant::now();
     let stream = async {
         let mut source = WalSource::new(src_cfg.clone());
-        source
-            .stream(events_tx, shutdown_rx.clone(), Some(admin))
-            .await?;
+        let stream_closed = events_tx.clone();
+        tokio::select! {
+            biased;
+            res = source.stream(events_tx, shutdown_rx.clone(), Some(admin)) => res?,
+            _ = stream_closed.closed() => {}
+        }
         Ok(())
     };
     let result = futures::future::try_join(load, stream).await.map(|_| ());
     live.load.close();
     drop(copy_tx);
-    if let Ok(Err(e)) = engine.await {
-        tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
-        return Err(anyhow::Error::from(e).context("engine stopped"));
+    match engine.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
+        Err(join) => {
+            let e = pg2osync_core::CoreError::halted(
+                pg2osync_core::error::HaltReason::EngineTaskFailed {
+                    error: join.to_string(),
+                },
+            );
+            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
     }
     if let Err(e) = result {
         if e.downcast_ref::<pg2osync_source::SourceError>()
@@ -3719,7 +3755,12 @@ async fn attempt_mysql(
     let started = std::time::Instant::now();
     let stream = async {
         let mut streaming = MySqlSource::new(src_cfg.clone());
-        streaming.stream(events_tx, shutdown_rx.clone()).await?;
+        let stream_closed = events_tx.clone();
+        tokio::select! {
+            biased;
+            res = streaming.stream(events_tx, shutdown_rx.clone()) => res?,
+            _ = stream_closed.closed() => {}
+        }
         Ok(())
     };
     // Either failing abandons the other: a stream error is a reconnect, and the
@@ -3732,9 +3773,21 @@ async fn attempt_mysql(
     // matters, and the one an operator has to be able to read.
     live.load.close();
     drop(copy_tx);
-    if let Ok(Err(e)) = engine.await {
-        tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
-        return Err(anyhow::Error::from(e).context("engine stopped"));
+    match engine.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
+        Err(join) => {
+            let e = pg2osync_core::CoreError::halted(
+                pg2osync_core::error::HaltReason::EngineTaskFailed {
+                    error: join.to_string(),
+                },
+            );
+            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
     }
     if let Err(e) = result {
         if e.downcast_ref::<pg2osync_source::SourceError>()
@@ -5888,5 +5941,410 @@ parent = "{element}"
             Lsn(0),
             "feedback must stay at or below start LSN 500 until new writes commit"
         );
+    }
+
+    struct RejectOrTransientSink {
+        mode: std::sync::atomic::AtomicU8, // 0 = permanent reject, 1 = transient, 2 = ok
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RejectOrTransientSink {
+        fn new(mode: u8) -> Self {
+            Self {
+                mode: std::sync::atomic::AtomicU8::new(mode),
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Sink for RejectOrTransientSink {
+        async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn get_documents(
+            &self,
+            _: &str,
+            _: &[(String, Option<String>)],
+        ) -> Result<Vec<Option<serde_json::Value>>, pg2osync_core::CoreError> {
+            Ok(vec![])
+        }
+        async fn write(
+            &self,
+            batch: Vec<pg2osync_core::sink::LsnOp>,
+        ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                0 => {
+                    let first = batch.into_iter().next().expect("non-empty batch");
+                    let (index, doc_id) = match &first.op {
+                        pg2osync_core::sink::DocumentOp::Upsert { index, id, .. } => {
+                            (index.clone(), id.clone())
+                        }
+                        _ => ("unknown".into(), "unknown".into()),
+                    };
+                    Ok(pg2osync_core::sink::SinkAck {
+                        max_position: None,
+                        rejected: vec![pg2osync_core::sink::Rejection {
+                            index,
+                            doc_id,
+                            reason: "mapper_parsing_exception: failed to parse field [payload.arr]"
+                                .into(),
+                            position: first.position.clone(),
+                            source_table: Some("public.items_rich".into()),
+                            op: first.op,
+                        }],
+                    })
+                }
+                1 if n == 0 => Err(pg2osync_core::CoreError::SinkTransient(
+                    "http 503 service unavailable".into(),
+                )),
+                _ => Ok(pg2osync_core::sink::SinkAck::written(
+                    batch.last().and_then(|op| op.position.clone()),
+                )),
+            }
+        }
+        async fn truncate_index(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<(&str, &str)>,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn write_checkpoint(&self, _: &Checkpoint) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn read_checkpoint(
+            &self,
+            _: &StreamId,
+        ) -> Result<Option<Checkpoint>, pg2osync_core::CoreError> {
+            Ok(None)
+        }
+        async fn write_lease(
+            &self,
+            _: &pg2osync_core::checkpoint::Lease,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn read_lease(
+            &self,
+            _: &StreamId,
+        ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError> {
+            Ok(None)
+        }
+        async fn clear_lease(&self, _: &StreamId) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn health(&self) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+            Ok(pg2osync_core::sink::Health::Up)
+        }
+        fn can_quarantine(&self) -> bool {
+            false
+        }
+        async fn quarantine(
+            &self,
+            _: &[pg2osync_core::sink::Rejection],
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Err(pg2osync_core::CoreError::Sink("no quarantine".into()))
+        }
+        async fn list_rejects(
+            &self,
+            _: usize,
+        ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+        {
+            Ok((vec![], 0))
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            pg2osync_core::CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError> {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &StreamId,
+            r: &str,
+        ) -> Result<bool, pg2osync_core::CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
+        fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::CoreError> {
+            Ok(None)
+        }
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+    }
+
+    async fn run_engine_attempt(
+        sink: Arc<dyn Sink>,
+        in_load: bool,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<AttemptEnd> {
+        let cfg = pg2osync_engine::EngineConfig {
+            batch_size: 1,
+            checkpoint_interval_ms: 100,
+            ..pg2osync_engine::EngineConfig::default()
+        };
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let (copy_tx, copy_rx) = mpsc::channel(16);
+        let (ack_tx, _) = watch::channel(None);
+        let (load_done_tx, mut load_done_rx) = watch::channel(0u64);
+        let (_settings_tx, settings_rx) = cfg.settings_channel();
+        let (_rules_tx, rules_rx) = watch::channel(Arc::new(pg2osync_engine::RuleSet {
+            mapping: pg2osync_engine::mapping::TableMapping::from_pairs([(
+                ("public".to_string(), "items_rich".to_string()),
+                "items_rich".to_string(),
+            )]),
+            ..Default::default()
+        }));
+        let ctx = Arc::new(PipelineCtx {
+            sink,
+            rules: rules_rx,
+            cfg,
+            settings: settings_rx,
+            ack_tx,
+            load_done_tx,
+            metrics: metrics(),
+            project_position: None,
+            generation: Some(0),
+        });
+        let stream_id = StreamId {
+            source: SOURCE_POSTGRES.into(),
+            stream: "slot".into(),
+            publication: "pub".into(),
+        };
+        let render: PositionRenderer = Arc::new(|p| p.to_hex());
+        let engine = spawn_engine(
+            events_rx,
+            copy_rx,
+            ctx,
+            stream_id,
+            render.clone(),
+            render,
+            DurablePosition::default(),
+            shutdown_rx.clone(),
+        );
+        let ev = ChangeEvent::Row(pg2osync_core::event::RowChange {
+            schema: "public".into(),
+            table: "items_rich".into(),
+            kind: pg2osync_core::event::RowKind::Insert {
+                pk: serde_json::json!(42),
+                doc: serde_json::json!({"id": 42}),
+            },
+            version: Some(1),
+        });
+        if in_load {
+            copy_tx.send(ev).await.unwrap();
+            let _ = copy_tx.send(ChangeEvent::LoadMark(1)).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                load_done_rx.wait_for(|w| *w >= 1),
+            )
+            .await
+            .expect("load_done_rx timed out waiting for engine/sink to finish or halt");
+            drop(copy_tx);
+            drop(events_tx);
+        } else {
+            drop(copy_tx);
+            events_tx
+                .send(ChangeEvent::Transaction(
+                    pg2osync_core::event::TransactionBoundary::Begin {
+                        position: Lsn(10).to_position(),
+                    },
+                ))
+                .await
+                .unwrap();
+            let _ = events_tx.send(ev).await;
+            let _ = events_tx
+                .send(ChangeEvent::Transaction(
+                    pg2osync_core::event::TransactionBoundary::Commit {
+                        position: Some(Lsn(10).to_position()),
+                        commit_ts_micros: 0,
+                    },
+                ))
+                .await;
+            // Wait until the engine stops on a quiet stream before dropping sender.
+            tokio::time::timeout(std::time::Duration::from_secs(5), events_tx.closed())
+                .await
+                .expect("engine timed out keeping events_rx open after sink stopped");
+            drop(events_tx);
+        }
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), engine)
+            .await
+            .expect("engine task did not exit after channels closed");
+        if let Ok(Err(e)) = joined {
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
+        Ok(AttemptEnd::Shutdown)
+    }
+
+    #[tokio::test]
+    async fn permanent_rejection_in_first_load_halts_after_one_attempt_with_reason() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let sink = Arc::new(RejectOrTransientSink::new(0));
+        let sink_ref = sink.clone();
+        let shutdown_ref = shutdown.clone();
+        let err = stream_with_reconnect(quick(), metrics.clone(), &shutdown, None, move || {
+            let attempts_ref = attempts_ref.clone();
+            let sink_ref = sink_ref.clone();
+            let shutdown = shutdown_ref.clone();
+            Box::pin(async move {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                run_engine_attempt(sink_ref, true, shutdown).await
+            })
+        })
+        .await
+        .expect_err("permanent rejection must halt");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "must not retry or reload"
+        );
+        assert_eq!(sink.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(metrics.state(), SourceState::Halted);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("items_rich/42"), "{msg}");
+        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
+        assert!(msg.contains("on_permanent_rejection"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn permanent_rejection_in_stream_halts_after_one_attempt_with_reason() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let sink = Arc::new(RejectOrTransientSink::new(0));
+        let sink_ref = sink.clone();
+        let shutdown_ref = shutdown.clone();
+        let err = stream_with_reconnect(quick(), metrics.clone(), &shutdown, None, move || {
+            let attempts_ref = attempts_ref.clone();
+            let sink_ref = sink_ref.clone();
+            let shutdown = shutdown_ref.clone();
+            Box::pin(async move {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                run_engine_attempt(sink_ref, false, shutdown).await
+            })
+        })
+        .await
+        .expect_err("permanent rejection must halt");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "must not retry");
+        assert_eq!(sink.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(metrics.state(), SourceState::Halted);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("items_rich/42"), "{msg}");
+        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
+        assert!(msg.contains("on_permanent_rejection"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn transient_sink_error_is_still_retried() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let sink = Arc::new(RejectOrTransientSink::new(1));
+        let sink_ref = sink.clone();
+        let shutdown_ref = shutdown.clone();
+        stream_with_reconnect(quick(), metrics.clone(), &shutdown, None, move || {
+            let attempts_ref = attempts_ref.clone();
+            let sink_ref = sink_ref.clone();
+            let shutdown = shutdown_ref.clone();
+            Box::pin(async move {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                run_engine_attempt(sink_ref, true, shutdown).await
+            })
+        })
+        .await
+        .expect("transient sink error must retry and recover on second attempt");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(sink.writes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn worth_retrying_stops_only_for_halts_and_non_retryable_source_errors() {
+        use pg2osync_core::error::{CoreError, HaltReason};
+        assert!(!worth_retrying(&anyhow::Error::from(CoreError::halted(
+            HaltReason::PermanentRejection {
+                index: "users".into(),
+                doc_id: "1".into(),
+                reason: "mapper_parsing_exception".into(),
+                policy: "halt".into(),
+            }
+        ))));
+        assert!(!worth_retrying(&anyhow::Error::from(CoreError::halted(
+            HaltReason::QuarantineLimitReached {
+                quarantined: 100,
+                max_rejects: 100,
+                index: "users".into(),
+                doc_id: "1".into(),
+                reason: "mapper_parsing_exception".into(),
+                policy: "quarantine".into(),
+            }
+        ))));
+        assert!(!worth_retrying(&anyhow::Error::from(CoreError::halted(
+            HaltReason::LeaseLost {
+                reason: "taken over".into(),
+            }
+        ))));
+        assert!(worth_retrying(&anyhow::Error::from(
+            CoreError::SinkTransient("http 503".into())
+        )));
+        assert!(worth_retrying(&anyhow::Error::from(CoreError::SinkAuth(
+            "http 401".into()
+        ))));
     }
 }

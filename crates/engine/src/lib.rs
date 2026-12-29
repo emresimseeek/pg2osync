@@ -16,7 +16,7 @@ pub mod pseudonym;
 
 use crate::mapping::{IdTemplate, IndexTarget, TableMapping};
 use pg2osync_core::checkpoint::{Checkpoint, StreamId};
-use pg2osync_core::error::CoreError;
+use pg2osync_core::error::{CoreError, HaltReason};
 use pg2osync_core::event::{ChangeEvent, RowKind, TransactionBoundary};
 use pg2osync_core::position::Position;
 use pg2osync_core::sink::{DocumentOp, LsnOp, Sink, SinkAck};
@@ -86,6 +86,15 @@ pub enum RejectionPolicy {
     /// Record the document with its position and carry on. Trades the
     /// no-partial-transactions guarantee, per document, for availability.
     Quarantine,
+}
+
+impl RejectionPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Halt => "halt",
+            Self::Quarantine => "quarantine",
+        }
+    }
 }
 
 fn default_max_rejects() -> u64 {
@@ -503,6 +512,10 @@ pub async fn run(
                 while got.is_none() {
                     tokio::select! {
                         biased;
+                        // Stop waiting as soon as the sink task exits (halt,
+                        // auth failure, or transient error) so a quiet stream
+                        // or a loader blocked on `load_done_rx` unwinds at once.
+                        _ = batch_tx.closed() => break,
                         // The stream comes first, always. A copy chunk can wait
                         // a moment; the source retains WAL until the stream is
                         // consumed, so the stream cannot.
@@ -1022,11 +1035,19 @@ pub async fn run(
     };
 
     drop(batch_tx);
-    let _ = sink_task.await;
+    let sink_res = sink_task.await;
     // the loop ends by itself once the writer is gone, after persisting the
     // last acknowledgement; aborting it here would lose that write
     let _ = ckpt_task.await;
-    result
+    match sink_res {
+        // Prefer the sink task's own error over the engine's generic
+        // "batch channel closed" and over an Ok(()) when the final batch failed.
+        Ok(Err(sink_err)) => Err(sink_err),
+        Err(join) => Err(CoreError::halted(HaltReason::SinkTaskFailed {
+            error: join.to_string(),
+        })),
+        Ok(Ok(())) => result,
+    }
 }
 
 /// Whatever is already waiting, stream before copy.
@@ -1210,16 +1231,30 @@ async fn sink_loop(
     max_rejects: u64,
     write_concurrency: usize,
     display_position: PositionRenderer,
-) {
+) -> Result<(), CoreError> {
     // What the target already holds, so the budget survives a restart instead of
     // being handed back every time the pipeline comes up.
     let quarantined = match policy {
         RejectionPolicy::Quarantine => match sink.list_rejects(0).await {
             Ok((_, total)) => total,
             Err(e) => {
+                if matches!(e, CoreError::SinkTransient(_) | CoreError::SinkAuth(_)) {
+                    if matches!(e, CoreError::SinkAuth(_)) {
+                        metrics
+                            .sink_auth_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        metrics.set_sink_auth_failed(true);
+                    }
+                    tracing::error!(target: "pg2osync::sink",
+                        "cannot read the quarantine store right now; retrying: {e}");
+                    return Err(e);
+                }
                 tracing::error!(target: "pg2osync::sink",
                     "cannot read the quarantine store, so its limit cannot be honoured: {e}");
-                return;
+                return Err(CoreError::halted(HaltReason::QuarantineReadFailed {
+                    error: e.to_string(),
+                    policy: policy.as_str().into(),
+                }));
             }
         },
         RejectionPolicy::Halt => 0,
@@ -1268,15 +1303,15 @@ async fn sink_loop(
     // truncate or a load mark has against the writes around it is unchanged.
     let concurrency = write_concurrency.max(1);
     let mut inflight: Inflight = std::collections::VecDeque::new();
-    let mut halted = false;
+    let mut halt_err: Option<CoreError> = None;
     loop {
         // Nothing more can start while the window is full, so waiting on the
         // oldest write is the only thing left to do.
         let full = inflight.len() >= concurrency;
         let command = if full || inflight.is_empty() {
             if full {
-                if !take_one(&mut inflight, &mut acks).await {
-                    halted = true;
+                if let Some(err) = take_one(&mut inflight, &mut acks).await {
+                    halt_err = Some(err);
                     break;
                 }
                 continue;
@@ -1298,8 +1333,8 @@ async fn sink_loop(
                 // leaves the handle in the queue untouched.
                 joined = async { (&mut inflight.front_mut().expect("not empty").0).await } => {
                     inflight.pop_front();
-                    if !finish(joined, &mut acks).await {
-                        halted = true;
+                    if let Some(err) = finish(joined, &mut acks).await {
+                        halt_err = Some(err);
                         break;
                     }
                     continue;
@@ -1319,8 +1354,8 @@ async fn sink_loop(
                     .iter()
                     .any(|op| matches!(op.op, DocumentOp::DeleteChildren { .. }));
                 if has_cascade {
-                    if !drain(&mut inflight, &mut acks).await {
-                        halted = true;
+                    if let Some(err) = drain(&mut inflight, &mut acks).await {
+                        halt_err = Some(err);
                         break;
                     }
                     let write = tracing::info_span!(
@@ -1351,12 +1386,12 @@ async fn sink_loop(
                             .iter()
                             .any(|(_, open)| open.iter().any(|key| doc_keys.contains(key)))
                     {
-                        if !take_one(&mut inflight, &mut acks).await {
-                            halted = true;
+                        if let Some(err) = take_one(&mut inflight, &mut acks).await {
+                            halt_err = Some(err);
                             break;
                         }
                     }
-                    if halted {
+                    if halt_err.is_some() {
                         break;
                     }
                     let sink = sink.clone();
@@ -1399,8 +1434,8 @@ async fn sink_loop(
                 }
             }
             SinkCommand::Position(position) => {
-                if !drain(&mut inflight, &mut acks).await {
-                    halted = true;
+                if let Some(err) = drain(&mut inflight, &mut acks).await {
+                    halt_err = Some(err);
                     break;
                 }
                 Ok(Some(SinkAck::written(Some(position))))
@@ -1408,16 +1443,16 @@ async fn sink_loop(
             SinkCommand::LoadMark(mark) => {
                 // reached only after every write queued ahead of it succeeded,
                 // which is exactly what the load needs to know
-                if !drain(&mut inflight, &mut acks).await {
-                    halted = true;
+                if let Some(err) = drain(&mut inflight, &mut acks).await {
+                    halt_err = Some(err);
                     break;
                 }
                 load_done_tx.send_replace(mark);
                 Ok(None)
             }
             SinkCommand::Truncate(index, version, only) => {
-                if !drain(&mut inflight, &mut acks).await {
-                    halted = true;
+                if let Some(err) = drain(&mut inflight, &mut acks).await {
+                    halt_err = Some(err);
                     break;
                 }
                 let only = only.as_ref().map(|(f, v)| (f.as_str(), v.as_str()));
@@ -1431,23 +1466,26 @@ async fn sink_loop(
                 }
             }
         };
-        if !acks.apply(result, false).await {
-            halted = true;
+        if let Some(err) = acks.apply(result, false).await {
+            halt_err = Some(err);
             break;
         }
     }
-    if halted {
+    if let Some(err) = halt_err {
         // The requests still open were already sent, so nothing is lost by
         // dropping them — but leaving them running would let a write land after
         // the pipeline decided to stop.
         for (handle, _) in &inflight {
             handle.abort();
         }
-        return;
+        return Err(err);
     }
     // The engine is done sending, so what is still open is the last of the
     // work: dropping it here would discard writes that have already happened.
-    drain(&mut inflight, &mut acks).await;
+    if let Some(err) = drain(&mut inflight, &mut acks).await {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Requests open against the target, oldest first, with the `(index, id)` keys
@@ -1473,21 +1511,19 @@ fn batch_doc_keys(batch: &[LsnOp]) -> HashSet<(String, String)> {
 
 /// Wait for the oldest open write and account for it.
 ///
-/// Returns whether the pipeline may carry on.
-async fn take_one(inflight: &mut Inflight, acks: &mut Acks<'_>) -> bool {
-    let Some((handle, _)) = inflight.pop_front() else {
-        return true;
-    };
+/// Returns `Some(err)` when the pipeline must stop.
+async fn take_one(inflight: &mut Inflight, acks: &mut Acks<'_>) -> Option<CoreError> {
+    let (handle, _) = inflight.pop_front()?;
     finish(handle.await, acks).await
 }
 
 /// Account for one write that has finished, however it finished.
 ///
-/// Returns whether the pipeline may carry on.
+/// Returns `Some(err)` when the pipeline must stop.
 async fn finish(
     joined: Result<Result<Option<SinkAck>, CoreError>, tokio::task::JoinError>,
     acks: &mut Acks<'_>,
-) -> bool {
+) -> Option<CoreError> {
     match joined {
         Ok(result) => acks.apply(result, true).await,
         Err(e) => {
@@ -1495,19 +1531,21 @@ async fn finish(
                 .sink_errors_total
                 .fetch_add(1, Ordering::Relaxed);
             tracing::error!(target: "pg2osync::sink", "the sink task did not finish: {e}");
-            false
+            Some(CoreError::halted(HaltReason::SinkTaskFailed {
+                error: e.to_string(),
+            }))
         }
     }
 }
 
 /// Wait for every open write, in the order they were sent.
-async fn drain(inflight: &mut Inflight, acks: &mut Acks<'_>) -> bool {
+async fn drain(inflight: &mut Inflight, acks: &mut Acks<'_>) -> Option<CoreError> {
     while !inflight.is_empty() {
-        if !take_one(inflight, acks).await {
-            return false;
+        if let Some(err) = take_one(inflight, acks).await {
+            return Some(err);
         }
     }
-    true
+    None
 }
 
 fn attach_source_tables(
@@ -1551,8 +1589,12 @@ struct Acks<'a> {
 }
 
 impl Acks<'_> {
-    /// Returns whether the pipeline may carry on.
-    async fn apply(&mut self, result: Result<Option<SinkAck>, CoreError>, wrote: bool) -> bool {
+    /// Returns `Some(err)` when the pipeline must stop with `err`.
+    async fn apply(
+        &mut self,
+        result: Result<Option<SinkAck>, CoreError>,
+        wrote: bool,
+    ) -> Option<CoreError> {
         let (metrics, sink, policy, max_rejects) =
             (self.metrics, self.sink, self.policy, self.max_rejects);
         match result {
@@ -1573,7 +1615,12 @@ impl Acks<'_> {
                             "halting pipeline: permanent rejection {} for {}/{}. Set \
                              on_permanent_rejection = \"quarantine\" to record it and carry on",
                             first.reason, first.index, first.doc_id);
-                        return false;
+                        return Some(CoreError::halted(HaltReason::PermanentRejection {
+                            index: first.index.clone(),
+                            doc_id: first.doc_id.clone(),
+                            reason: first.reason.clone(),
+                            policy: policy.as_str().into(),
+                        }));
                     }
                     // Already spent: halt without recording more. The batch is
                     // not acknowledged either, so these documents are replayed
@@ -1586,7 +1633,14 @@ impl Acks<'_> {
                              the max_rejects limit of {max_rejects}; fix the mapping and replay \
                              them with `pg2osync rejects --replay`",
                             self.quarantined);
-                        return false;
+                        return Some(CoreError::halted(HaltReason::QuarantineLimitReached {
+                            quarantined: self.quarantined,
+                            max_rejects,
+                            index: first.index.clone(),
+                            doc_id: first.doc_id.clone(),
+                            reason: first.reason.clone(),
+                            policy: policy.as_str().into(),
+                        }));
                     }
                     // Recorded *before* the position is acknowledged. The
                     // checkpoint may only pass a document that was written or
@@ -1594,11 +1648,31 @@ impl Acks<'_> {
                     // unacknowledged and the source replays it.
                     if let Err(e) = sink.quarantine(&ack.rejected).await {
                         metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
+                        if matches!(e, CoreError::SinkTransient(_) | CoreError::SinkAuth(_)) {
+                            if matches!(e, CoreError::SinkAuth(_)) {
+                                metrics
+                                    .sink_auth_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                metrics.set_sink_auth_failed(true);
+                            }
+                            tracing::error!(target: "pg2osync::sink",
+                                "quarantine write failed transiently for {} document(s); \
+                                 batch kept unacknowledged: {e}",
+                                ack.rejected.len());
+                            return Some(e);
+                        }
                         tracing::error!(target: "pg2osync::sink",
                             "halting pipeline: {} document(s) were refused and could not be \
                              quarantined, so their position must not be acknowledged: {e}",
                             ack.rejected.len());
-                        return false;
+                        return Some(CoreError::halted(HaltReason::QuarantineWriteFailed {
+                            count: ack.rejected.len(),
+                            index: first.index.clone(),
+                            doc_id: first.doc_id.clone(),
+                            reason: first.reason.clone(),
+                            error: e.to_string(),
+                            policy: policy.as_str().into(),
+                        }));
                     }
                     self.quarantined += ack.rejected.len() as u64;
                     metrics
@@ -1613,7 +1687,14 @@ impl Acks<'_> {
                              max_rejects limit of {max_rejects}. One bad row is worth carrying \
                              on past; this many means something systematic",
                             self.quarantined);
-                        return false;
+                        return Some(CoreError::halted(HaltReason::QuarantineLimitReached {
+                            quarantined: self.quarantined,
+                            max_rejects,
+                            index: first.index.clone(),
+                            doc_id: first.doc_id.clone(),
+                            reason: first.reason.clone(),
+                            policy: policy.as_str().into(),
+                        }));
                     }
                 }
                 // positionless acks come from initial-load batches;
@@ -1622,9 +1703,9 @@ impl Acks<'_> {
                     self.ack_tx.send_replace(Some(position.clone()));
                     self.ckpt_done_tx.send_replace(Some(position));
                 }
-                true
+                None
             }
-            Ok(None) => true,
+            Ok(None) => None,
             Err(CoreError::SinkAuth(e)) => {
                 metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
                 metrics
@@ -1635,12 +1716,22 @@ impl Acks<'_> {
                     target: "pg2osync::sink",
                     "sink authentication/authorization failed (401/403); batch kept unacknowledged: {e}"
                 );
-                false
+                Some(CoreError::SinkAuth(e))
+            }
+            Err(CoreError::SinkTransient(e)) => {
+                metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(target: "pg2osync::sink", "sink failed transiently: {e}");
+                Some(CoreError::SinkTransient(e))
+            }
+            Err(e @ CoreError::Halted(_)) => {
+                metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(target: "pg2osync::sink", "halting pipeline: {e}");
+                Some(e)
             }
             Err(e) => {
                 metrics.sink_errors_total.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(target: "pg2osync::sink", "sink failed permanently: {e}");
-                false
+                Some(e)
             }
         }
     }
@@ -1867,7 +1958,11 @@ fn render_for_row(
     doc: Option<&Value>,
     before: Option<&Value>,
 ) -> Result<String, CoreError> {
-    let halt = |e: String| CoreError::Other(format!("{}.{}: {e}", table.0, table.1));
+    let halt = |e: String| {
+        CoreError::halted(HaltReason::RowMapping {
+            error: format!("{}.{}: {e}", table.0, table.1),
+        })
+    };
     if let Some(doc) = doc {
         return template.render(doc).map_err(halt);
     }
@@ -2089,7 +2184,11 @@ fn materialize(
             alias: alias.cloned(),
         })
     };
-    let halt = |e: String| CoreError::Other(format!("{}.{}: {e}", table.0, table.1));
+    let halt = |e: String| {
+        CoreError::halted(HaltReason::RowMapping {
+            error: format!("{}.{}: {e}", table.0, table.1),
+        })
+    };
     // Judged on the row as the source sent it, before the filter can turn an
     // insert into a delete: an append-only table has no key, so nothing can
     // say which document a changed or removed row was, and guessing would
@@ -2298,7 +2397,9 @@ fn materialize(
                     // holds nothing it left behind, and an element parent
                     // moves one element document at a time.
                     for placed in place(&old_base, before).map_err(|e| {
-                        CoreError::Other(format!("{e} (the before-image of a fanned row)"))
+                        CoreError::halted(HaltReason::RowMapping {
+                            error: format!("{e} (the before-image of a fanned row)"),
+                        })
                     })? {
                         if old_index != index
                             || !held.contains(&(placed.id.clone(), placed.routing.clone()))
@@ -3049,7 +3150,7 @@ mod pipeline_tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive_full(
+    async fn drive_full_result(
         metrics: crate::metrics::SharedMetrics,
         sink: Arc<RecordingSink>,
         cfg: EngineConfig,
@@ -3058,7 +3159,7 @@ mod pipeline_tests {
         display: PositionRenderer,
         project_position: Option<PositionProjection>,
         durable: crate::mapping::DurablePosition,
-    ) -> (Arc<RecordingSink>, u64) {
+    ) -> (Arc<RecordingSink>, u64, Result<(), CoreError>) {
         let (events_tx, events_rx) = mpsc::channel(1024);
         let (copy_tx, copy_rx) = mpsc::channel(1024);
         let (ack_tx, _ack_rx) = watch::channel(None);
@@ -3110,9 +3211,54 @@ mod pipeline_tests {
         // let the checkpoint loop observe the final acknowledged position
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         drop(events_tx);
-        engine.await.expect("task joined").expect("engine ran");
+        let outcome = engine.await.expect("task joined");
         let mark = *load_done_rx.borrow();
+        (sink, mark, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_full(
+        metrics: crate::metrics::SharedMetrics,
+        sink: Arc<RecordingSink>,
+        cfg: EngineConfig,
+        script: Vec<ChangeEvent>,
+        copy_script: Vec<ChangeEvent>,
+        display: PositionRenderer,
+        project_position: Option<PositionProjection>,
+        durable: crate::mapping::DurablePosition,
+    ) -> (Arc<RecordingSink>, u64) {
+        let (sink, mark, outcome) = drive_full_result(
+            metrics,
+            sink,
+            cfg,
+            script,
+            copy_script,
+            display,
+            project_position,
+            durable,
+        )
+        .await;
+        outcome.expect("engine ran");
         (sink, mark)
+    }
+
+    async fn drive_sink_result(
+        sink: Arc<RecordingSink>,
+        cfg: EngineConfig,
+        script: Vec<ChangeEvent>,
+        copy_script: Vec<ChangeEvent>,
+    ) -> (Arc<RecordingSink>, u64, Result<(), CoreError>) {
+        drive_full_result(
+            Arc::new(crate::metrics::Metrics::default()),
+            sink,
+            cfg,
+            script,
+            copy_script,
+            render_lsn(),
+            project(),
+            crate::mapping::DurablePosition::default(),
+        )
+        .await
     }
 
     /// Every event's message, at every level, from the thread it is set on.
@@ -3726,7 +3872,7 @@ mod pipeline_tests {
 
     #[tokio::test]
     async fn a_refused_document_halts_by_default_and_acknowledges_nothing() {
-        let (sink, _) = drive_sink(
+        let (sink, _, outcome) = drive_sink_result(
             Arc::new(refusing(&["2"])),
             EngineConfig {
                 batch_size: 500,
@@ -3737,6 +3883,21 @@ mod pipeline_tests {
             vec![],
         )
         .await;
+        let err = outcome.expect_err("permanent rejection must return typed halt error");
+        assert!(
+            matches!(
+                err.halt_reason(),
+                Some(HaltReason::PermanentRejection {
+                    index,
+                    doc_id,
+                    policy,
+                    ..
+                }) if index == "users" && doc_id == "2" && policy == "halt"
+            ),
+            "unexpected error: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("on_permanent_rejection = \"halt\""), "{msg}");
         assert_eq!(
             sink.last_checkpoint(),
             None,
@@ -3773,13 +3934,27 @@ mod pipeline_tests {
             quarantine_fails: true,
             ..refusing(&["2"])
         };
-        let (sink, _) = drive_sink(
+        let (sink, _, outcome) = drive_sink_result(
             Arc::new(sink),
             quarantining(100),
             vec![row(1), row(2), commit(0x100)],
             vec![],
         )
         .await;
+        let err = outcome.expect_err("quarantine failure must return typed halt error");
+        assert!(
+            matches!(
+                err.halt_reason(),
+                Some(HaltReason::QuarantineWriteFailed {
+                    count: 1,
+                    index,
+                    doc_id,
+                    policy,
+                    ..
+                }) if index == "users" && doc_id == "2" && policy == "quarantine"
+            ),
+            "unexpected error: {err:?}"
+        );
         assert_eq!(
             sink.last_checkpoint(),
             None,
@@ -3789,7 +3964,7 @@ mod pipeline_tests {
 
     #[tokio::test]
     async fn the_limit_stops_a_mapping_that_refuses_everything() {
-        let (sink, _) = drive_sink(
+        let (sink, _, outcome) = drive_sink_result(
             Arc::new(refusing(&["1", "2", "3"])),
             quarantining(2),
             vec![
@@ -3803,6 +3978,18 @@ mod pipeline_tests {
             vec![],
         )
         .await;
+        let err = outcome.expect_err("reaching max_rejects must halt");
+        assert!(
+            matches!(
+                err.halt_reason(),
+                Some(HaltReason::QuarantineLimitReached {
+                    quarantined: 3,
+                    max_rejects: 2,
+                    ..
+                })
+            ),
+            "unexpected error: {err:?}"
+        );
         // The three transactions coalesce into one batch, so all three refusals
         // arrive together: every one is recorded first — losing them is the one
         // thing the limit must not cause — and only then does the limit halt.
@@ -3824,18 +4011,364 @@ mod pipeline_tests {
             held: 2,
             ..refusing(&["1"])
         };
-        let (sink, _) = drive_sink(
+        let (sink, _, outcome) = drive_sink_result(
             Arc::new(sink),
             quarantining(2),
             vec![row(1), commit(0x100)],
             vec![],
         )
         .await;
+        let err = outcome.expect_err("already spent max_rejects must halt");
+        assert!(
+            matches!(
+                err.halt_reason(),
+                Some(HaltReason::QuarantineLimitReached {
+                    quarantined: 2,
+                    max_rejects: 2,
+                    ..
+                })
+            ),
+            "unexpected error: {err:?}"
+        );
         assert_eq!(
             sink.last_checkpoint(),
             None,
             "already at the limit before this run started"
         );
+    }
+
+    #[tokio::test]
+    async fn quarantine_read_failure_distinguishes_permanent_from_transient() {
+        struct FailListSink {
+            transient: bool,
+        }
+        #[async_trait::async_trait]
+        impl Sink for FailListSink {
+            async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, CoreError> {
+                Ok(vec![])
+            }
+            async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+                Ok(SinkAck::written(
+                    batch.last().and_then(|o| o.position.clone()),
+                ))
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(&self, _: &Checkpoint) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(&self, _: &StreamId) -> Result<Option<Checkpoint>, CoreError> {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, CoreError> {
+                Ok(None)
+            }
+            async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn health(&self) -> Result<Health, CoreError> {
+                Ok(Health::Up)
+            }
+            fn can_quarantine(&self) -> bool {
+                true
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+                if self.transient {
+                    Err(CoreError::SinkTransient("target 503".into()))
+                } else {
+                    Err(CoreError::Sink("index_security_exception".into()))
+                }
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(&self, s: &StreamId, r: &str) -> Result<bool, CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(&self, _key: &str) -> Result<Option<Value>, CoreError> {
+                Ok(None)
+            }
+            async fn write_state(&self, _key: &str, _doc: &Value) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let run_case = |transient: bool| async move {
+            let (_tx, rx) = mpsc::channel(4);
+            let (ack_tx, _) = watch::channel(None);
+            let (ckpt_tx, _) = watch::channel(None);
+            let (load_tx, _) = watch::channel(0u64);
+            sink_loop(
+                rx,
+                Arc::new(FailListSink { transient }),
+                ack_tx,
+                ckpt_tx,
+                load_tx,
+                Arc::new(crate::metrics::Metrics::default()),
+                RejectionPolicy::Quarantine,
+                10,
+                1,
+                render_lsn(),
+            )
+            .await
+            .expect_err("list_rejects failure must stop sink_loop")
+        };
+
+        assert!(matches!(
+            run_case(false).await.halt_reason(),
+            Some(HaltReason::QuarantineReadFailed { .. })
+        ));
+        assert!(matches!(run_case(true).await, CoreError::SinkTransient(_)));
+    }
+
+    #[tokio::test]
+    async fn quarantine_write_transient_error_is_propagated_for_retry() {
+        struct TransientQuarantineSink;
+        #[async_trait::async_trait]
+        impl Sink for TransientQuarantineSink {
+            async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, CoreError> {
+                Ok(vec![])
+            }
+            async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+                let first = batch.into_iter().next().unwrap();
+                Ok(SinkAck {
+                    max_position: None,
+                    rejected: vec![pg2osync_core::sink::Rejection {
+                        index: "users".into(),
+                        doc_id: "2".into(),
+                        reason: "mapper_parsing_exception".into(),
+                        position: first.position.clone(),
+                        source_table: None,
+                        op: first.op,
+                    }],
+                })
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn write_checkpoint(&self, _: &Checkpoint) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(&self, _: &StreamId) -> Result<Option<Checkpoint>, CoreError> {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, CoreError> {
+                Ok(None)
+            }
+            async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn health(&self) -> Result<Health, CoreError> {
+                Ok(Health::Up)
+            }
+            fn can_quarantine(&self) -> bool {
+                true
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), CoreError> {
+                Err(CoreError::SinkTransient("quarantine 429".into()))
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+                Ok((vec![], 0))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(&self, s: &StreamId, r: &str) -> Result<bool, CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(&self, _key: &str) -> Result<Option<Value>, CoreError> {
+                Ok(None)
+            }
+            async fn write_state(&self, _key: &str, _doc: &Value) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let (ack_tx, ack_rx) = watch::channel(None);
+        let (ckpt_tx, _) = watch::channel(None);
+        let display = render_lsn();
+        let mut acks = Acks {
+            sink: &TransientQuarantineSink,
+            ack_tx: &ack_tx,
+            ckpt_done_tx: &ckpt_tx,
+            metrics: metrics.as_ref(),
+            policy: RejectionPolicy::Quarantine,
+            max_rejects: 10,
+            quarantined: 0,
+            display_position: &display,
+        };
+        let err = acks
+            .apply(
+                Ok(Some(SinkAck {
+                    max_position: Some(at(0x100)),
+                    rejected: vec![pg2osync_core::sink::Rejection {
+                        index: "users".into(),
+                        doc_id: "2".into(),
+                        reason: "mapper_parsing_exception".into(),
+                        position: Some(at(0x100)),
+                        source_table: None,
+                        op: DocumentOp::Upsert {
+                            index: "users".into(),
+                            id: "2".into(),
+                            routing: None,
+                            doc: json!({"id": 2}),
+                            version: Some(0x100),
+                            pipeline: None,
+                            alias: None,
+                        },
+                    }],
+                })),
+                true,
+            )
+            .await
+            .expect("transient quarantine write error must be returned");
+        assert!(matches!(err, CoreError::SinkTransient(_)));
+        assert!(ack_rx.borrow().is_none());
     }
 
     #[tokio::test]
@@ -4091,7 +4624,7 @@ mod pipeline_tests {
         commands: mpsc::Sender<SinkCommand>,
         acked: watch::Receiver<Option<Position>>,
         load_done: watch::Receiver<u64>,
-        task: tokio::task::JoinHandle<()>,
+        task: tokio::task::JoinHandle<Result<(), CoreError>>,
     }
 
     fn writer(sink: Arc<GatedSink>, concurrency: usize) -> Writer {
@@ -6782,9 +7315,12 @@ mod pipeline_tests {
             ],
         )
         .await;
-        let message = outcome
-            .expect_err("an update on a keyless table must stop the pipeline")
-            .to_string();
+        let err = outcome.expect_err("an update on a keyless table must stop the pipeline");
+        assert!(
+            matches!(err.halt_reason(), Some(HaltReason::RowMapping { .. })),
+            "unexpected error: {err:?}"
+        );
+        let message = err.to_string();
         assert!(
             message.contains("public.users")
                 && message.contains("an UPDATE arrived on an append-only table"),
@@ -7007,10 +7543,10 @@ mod pipeline_tests {
             quarantined: 0,
             display_position: &display,
         };
-        let keep_going = acks
+        let err = acks
             .apply(Err(CoreError::SinkAuth("403 forbidden".into())), true)
             .await;
-        assert!(!keep_going);
+        assert!(matches!(err, Some(CoreError::SinkAuth(_))));
         assert!(metrics.sink_auth_failed());
         assert_eq!(metrics.sink_auth_errors_total.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.sink_errors_total.load(Ordering::Relaxed), 1);
@@ -7233,7 +7769,7 @@ mod pipeline_tests {
         let seen_while_first_open = sink.started.lock().unwrap().clone();
         sink.release_first.notify_one();
         drop(tx);
-        loop_task.await.unwrap();
+        loop_task.await.unwrap().unwrap();
         assert_eq!(
             seen_while_first_open,
             vec!["delete:a".to_string()],
@@ -7452,7 +7988,7 @@ mod pipeline_tests {
         let seen_while_child_open = sink.started.lock().unwrap().clone();
         sink.release_child.notify_one();
         drop(tx);
-        loop_task.await.unwrap();
+        loop_task.await.unwrap().unwrap();
         assert_eq!(
             seen_while_child_open,
             vec!["upsert:child-1".to_string()],

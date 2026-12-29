@@ -401,10 +401,11 @@ impl LeaseState {
     }
 
     fn taken_over_error(&self) -> CoreError {
-        CoreError::Sink(
-            self.taken_over_reason()
+        CoreError::halted(pg2osync_core::error::HaltReason::LeaseLost {
+            reason: self
+                .taken_over_reason()
                 .unwrap_or_else(|| format!("lease taken over for {}; stopping", self.desc)),
-        )
+        })
     }
 
     async fn ensure_valid(&self, pinned_gen: Option<u64>) -> Result<(), CoreError> {
@@ -1111,7 +1112,10 @@ async fn sleep_or_wake(duration: Duration, state: &LeaseState) {
 }
 
 fn is_permanent_lease_error(e: &CoreError) -> bool {
-    matches!(e, CoreError::SinkAuth(_) | CoreError::Sink(_))
+    matches!(
+        e,
+        CoreError::SinkAuth(_) | CoreError::Sink(_) | CoreError::Halted(_)
+    )
 }
 
 fn owner_label(lease: &Lease) -> &str {
