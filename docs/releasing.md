@@ -76,7 +76,7 @@ off: the one that did land (`Merge pull request #52 …`) made release-please
 consider zero commits and propose nothing.
 
 Watch the **Release** workflow afterwards. It builds static binaries for Linux
-and macOS on x86-64 and arm64, attaches them with checksums, and pushes
+on x86-64 and arm64, attaches them with checksums, and pushes
 `ghcr.io/emresimseeek/pg2osync` and `ghcr.io/emresimseeek/pg2osync-operator`,
 each tagged with the version and with `major.minor`. Both images come from the
 same Dockerfile and always ship together: `deploy/operator` pins both, so an

@@ -15,20 +15,14 @@ env:
 jobs:
   binaries:
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04
-          - target: x86_64-apple-darwin
-            os: macos-15
-          - target: aarch64-apple-darwin
-            os: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,18 +38,12 @@ jobs:
           # main's cache still works.
           save-if: false
       - name: Install cross-compilation tooling
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
           cargo install cross --version 0.2.5 --locked
       - name: Build
-        run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            cross build --release --locked -p pg2osync -p pg2osync-operator --target ${{ matrix.target }}
-          else
-            cargo build --release --locked -p pg2osync --target ${{ matrix.target }}
-          fi
+        run: cross build --release --locked -p pg2osync -p pg2osync-operator --target ${{ matrix.target }}
       - name: Package
         run: |
           mkdir -p "$RUNNER_TEMP/pkg" out
@@ -72,7 +60,6 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
         with:
           name: image-bin-${{ matrix.target }}
           path: |
