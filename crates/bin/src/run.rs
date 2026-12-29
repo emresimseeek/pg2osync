@@ -1237,7 +1237,7 @@ where
         if metrics.state() == SourceState::Streaming {
             metrics.set_state(SourceState::Starting);
         }
-        let outcome = match &lease {
+        let mut outcome = match &lease {
             Some(handle) => {
                 let handle = handle.clone();
                 tokio::select! {
@@ -1256,6 +1256,25 @@ where
         if *shutdown.borrow() {
             metrics.set_state(SourceState::Stopped);
             return Ok(());
+        }
+        // Preserve a deliberate non-lease halt (e.g. permanent rejection) even if
+        // the lease happened to be fenced at the same moment, so waiting for
+        // reclaim never discards the rejection and reloads the source.
+        if let Err(e) = outcome {
+            let non_lease_halt = e
+                .downcast_ref::<pg2osync_core::CoreError>()
+                .is_some_and(|c| {
+                    c.is_halt()
+                        && !matches!(
+                            c.halt_reason(),
+                            Some(pg2osync_core::error::HaltReason::LeaseLost { .. })
+                        )
+                });
+            if non_lease_halt {
+                metrics.set_state(SourceState::Halted);
+                return Err(e);
+            }
+            outcome = Err(e);
         }
         if let Some(handle) = &lease {
             match handle.status() {
