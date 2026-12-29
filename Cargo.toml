@@ -16,7 +16,6 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/emresimseeek/pg2osync"
-homepage = "https://github.com/emresimseeek/pg2osync"
 authors = ["pg2osync contributors"]
 keywords = ["cdc", "postgresql", "mysql", "opensearch", "elasticsearch"]
 categories = ["database", "command-line-utilities"]

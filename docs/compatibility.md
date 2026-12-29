@@ -18,7 +18,8 @@ so a regression there would ship unnoticed.
 | MariaDB | 10.6 (the declared floor) | nightly |
 | MariaDB | 11.8 LTS | nightly |
 | OpenSearch | 2.19.6 | every pull request |
-| OpenSearch | other 2.x | not tested |
+| OpenSearch | 3.10.0 | nightly, full suite |
+| OpenSearch | other 2.x, 3.x | not tested |
 | [Quorix](sinks/quorix.md) | 1.1.0 | nightly, full suite |
 | Elasticsearch | 8.19.20 | nightly, full suite |
 | Elasticsearch | 7.x | not tested, known gaps |

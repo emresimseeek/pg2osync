@@ -4,7 +4,7 @@
 ARG PG2OSYNC_PIPELINE_BIN=builder
 ARG PG2OSYNC_OPERATOR_BIN=operator-builder
 
-FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
+FROM rust:1.101.0-alpine@sha256:fe64528d8717657eee4fabfeebf47335ac9e4f3b942008276853e8e0adb12c09 AS builder
 RUN apk add --no-cache musl-dev perl make cmake g++
 WORKDIR /build
 

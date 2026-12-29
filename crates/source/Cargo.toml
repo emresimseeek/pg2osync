@@ -8,7 +8,6 @@ repository.workspace = true
 description = "PostgreSQL logical-replication source for pg2osync"
 
 [dependencies]
-tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 base64 = "=0.23.1"
 bytes = "=1.12.2"
 pg2osync-core = { path = "../core" }
@@ -26,3 +25,4 @@ tokio-postgres-rustls = "=0.14.0"
 # The examples are small binaries, not library code: they may report with
 # anyhow the way `crates/bin` does.
 anyhow.workspace = true
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
