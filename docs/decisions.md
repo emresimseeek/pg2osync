@@ -216,7 +216,7 @@ write-first, delete-second. Concurrent batches with `write_concurrency > 1`
 drain before starting another batch that touches the same `(index, id)`. A
 non-key routing column therefore needs `REPLICA IDENTITY FULL` for the same
 reason a non-key `id` does. Refused together with `join`, which already owns
-the child's shard; refused on Meilisearch, which ignores routing. `reconcile`
+the child's shard. `reconcile`
 is not refused: it never derives a routing, it reads each hit's `_routing`, so
 the only thing it cannot see is a duplicate left under a stale routing — and
 that document's row is still there, which is precisely what reconcile does not
@@ -406,8 +406,6 @@ through the pipeline again instead of landing without its vector. It is per
 section, not per index, because the pipeline rides on the operation rather
 than on the index: two tables feeding one index can embed different columns.
 A delete carries none, since an ingest pipeline runs on index actions only.
-Meilisearch has no ingest pipelines, and refuses the option at config load
-rather than ignoring it.
 
 **A table without a key syncs as insert-only, under a content hash.**
 (`append_only`, #70.) The key requirement was right for a mutable row — an
@@ -862,9 +860,7 @@ every copy row before it is durable.
 
 It stays at one request by default. Raising it multiplies the load placed on
 someone's production target, which is not a default anyone should inherit
-unmeasured, and it needs a target that decides between two writes by their
-version: Meilisearch and Qdrant keep whichever landed last, so they refuse the
-setting outright rather than reordering writes quietly.
+unmeasured.
 
 **A re-snapshot is a subcommand, not a signal table.** Debezium triggers an
 ad-hoc snapshot by writing to a table in the user's database. pg2osync will not
@@ -939,16 +935,11 @@ replication path rather than in it: one mutex-guarded connection shared with the
 writes would queue the refresh behind a long batch and make a busy pipeline look
 stopped. A writer acquires, renews, and releases its lease conditionally rather than
 with unconditional overwrites or deletes: `op_type=create` and
-`if_seq_no` / `if_primary_term` on OpenSearch, Quorix, and Elasticsearch;
-`INSERT ... ON CONFLICT DO NOTHING` and `UPDATE`/`DELETE ... WHERE` on
-PostgreSQL. If another run already holds the lease, a starting instance stays
+`if_seq_no` / `if_primary_term` on OpenSearch, Quorix and Elasticsearch.
+If another run already holds the lease, a starting instance stays
 not-ready (`503 lease_waiting`, `pg2osync_lease_waiting = 1`) and writes
 nothing until that run's counter has not moved for `wait_for(interval)` (`18s`
-at the `5s` default), measured on its own monotonic clock. Because Qdrant
-v1.15.1 lacks `update_filter` (v1.16) and `update_mode` (v1.17), and
-Meilisearch has no REST CAS over its local lease file, those two targets use
-exclusive create on absence (Meilisearch) and read-check-write with a 50ms
-delayed second read on updates, leaving a narrow non-atomic window. A writer
+at the `5s` default), measured on its own monotonic clock. A writer
 stops mutating the target if its lease cannot be renewed within three
 intervals (`15s` at the `5s` default, with attempts capped at `2s` and `1s`
 retry delay so several attempts fit before fencing), strictly shorter than the
@@ -975,10 +966,7 @@ offer atomic server-side fencing tokens; a VM suspend that freezes the
 monotonic clock is outside what a process can detect; and an expiry time
 compared across hosts' clocks is still rejected because clock skew would make
 live pipelines look dead or dead ones look live. A lock that refuses to start
-a second pipeline is also not enforced by the target. Meilisearch keeps its
-lease in a file beside its checkpoint file, so there it is visible only to a
-command run against the same state directory, which is the reach that target's
-checkpoint already has.
+a second pipeline is also not enforced by the target.
 
 The alias is flipped before the restart because it costs nothing to: the old
 index is exactly as stale as the new one at that moment, and both catch up
@@ -1020,12 +1008,8 @@ option exists to make unnecessary, so there is nothing to forget.
 **An alias is a contract, not an API call.** (#108.) `Sink::switch_alias` names
 an outcome — after it returns, the name readers use resolves to the documents
 the rebuild wrote, and it never resolved to nothing in between — and leaves the
-mechanism to the target. OpenSearch and Elasticsearch have an alias namespace
-and move a pointer inside it. Meilisearch has none: the name readers use *is*
-an index uid, and its atomic operation is `POST /swap-indexes`, which exchanges
-the contents of two uids in one task. Modelling that as "this target has no
-aliases" was the easy reading and the wrong one; the contract holds there, so
-the sink implements it.
+mechanism to the target. OpenSearch, Quorix and Elasticsearch have an alias
+namespace and move a pointer inside it.
 
 A templated table moves many aliases at once, one per tenant, and N calls to
 `switch_alias` would be N atomic steps. Between two of them, half the tenants
@@ -1039,26 +1023,7 @@ holders takes one request per alias, but only the switch has to be atomic.
 The trait default refuses instead of looping over `switch_alias`, so a target
 that cannot make the switch atomic says so. The conformance kit checks the
 switch where a target opts in and reports the check as skipped where it does
-not. Meilisearch keeps the default because templates are refused there,
-although `/swap-indexes` takes several pairs and could implement it later.
-
-Two things follow from the swap, and the command says both out loud.
-`--alias` on Meilisearch has to be the index the section already writes to,
-because that is the only name a reader is using; any other value is refused
-rather than quietly creating an index nobody reads. And the exchange runs both
-ways, so once it is done the timestamped `<index>-<unix seconds>` holds the
-*previous* documents, not the new ones — it is the rollback, `--drop-old`
-deletes it, and the kept-index message says which name it is. No config edit
-follows a rebuild here, only the restart, because the section's `index` never
-changed. The checkpoint is a file in `state_dir` rather than a document in the
-target, so it sits outside the uid namespace entirely and no swap can touch it.
-
-A rebuild on this target is therefore never about a mapping — Meilisearch has
-no field types to declare, and `ensure_ready` refuses a spec that carries a
-mapping. What it is for is an index settings change that only applies to
-documents indexed after it, or a decoding bug whose wrong values are already
-written: both need the documents built again, and both want the live name to
-keep answering until they are.
+not.
 
 **Children resolve in the source, once per transaction.** The engine is
 source-agnostic and runs no SQL against the source, so the only place that can
@@ -1291,19 +1256,16 @@ two pipelines writing to the same target otherwise overwrite each other's
 position — which is what a zero-downtime re-index runs, and what splitting
 tables across instances means. A local file breaks on ephemeral containers, and a table in
 the source database pollutes the user's schema and risks replicating itself.
-Meilisearch has nowhere to put an arbitrary document, so it uses a
-write-then-rename state file — the documented exception. Each stream's lease
-(see [Initial load](#initial-load)) sits beside its checkpoint under an id of its
-own, so neither write can replace the other. A PostgreSQL target
-keeps the same document in a `pg2osync_state` table and Qdrant in a
-`pg2osync_state` collection: different spellings of the one rule, that only the
-target is visible to both the process that stopped and the one that takes over.
+Each stream's lease (see [Initial load](#initial-load)) sits beside its
+checkpoint under an id of its own, so neither write can replace the other: only
+the target is visible to both the process that stopped and the one that takes
+over.
 
 **One position format for every source.** Schema v3 stores the ordering bytes
 as a hex string plus the source's own textual position; the bytes are what the
 engine compares, the text is what the source resumes from. Earlier layouts —
-v1's `confirmed_lsn`, v2's numeric token, the shared `default` document and
-Meilisearch's shared pre-stream file — are not resumed from, so a pipeline
+v1's `confirmed_lsn`, v2's numeric token, and the shared `default` document —
+are not resumed from, so a pipeline
 upgraded from 1.x starts with a fresh initial load; resuming from them would
 have needed a per-source rule to turn a number into bytes.
 
@@ -1425,15 +1387,8 @@ version = version_base + lsn
   key through the load path), and every other command read `generation` and
   `version_base` from `stream-state-*` and encode exclusively through
   `VersionBase::encode(lsn)`.
-- Targets without external ordering: PostgreSQL sink has `_version bigint` with
-  `<=` guards on upserts and deletes (`crates/sink/src/postgres.rs:102,332`), so
-  `encode_version` works and sweep can `DELETE ... WHERE _version < border` (no
-  tombstones; lease prevents stale writers). Qdrant
-  (`crates/sink/src/qdrant.rs:601`) and Meilisearch
-  (`crates/sink/src/meilisearch.rs:219`) set `orders_by_version() == false`: on
-  continuity loss, stop with an error naming the rebuild command (clear/rebuild
-  collection or index and restart). MySQL stays at generation 0 and keeps its
-  own `GENERATION_MARGIN = 1 << 40` (`crates/bin/src/run.rs:3257`).
+- MySQL stays at generation 0 and keeps its own `GENERATION_MARGIN = 1 << 40`
+  (`crates/bin/src/run.rs:3257`).
 - Rollback to 2.0.1 stays open while `generation == 0`. After the first
   recovery (`generation >= 1`), rollback requires a new target. `v2.0.1` has no
   sentinel that halts startup: `checkpoint_from_doc` returns `None` for any
@@ -1933,42 +1888,19 @@ outcome, with one write path instead of two. Worth revisiting only if something
 a data stream alone can do turns up in practice: a `logs-*` convention that has
 to be honoured, or a managed service that refuses a plain index.
 
-**PostgreSQL is a target because pgvector is a search backend. This is not
-database replication.** (#185.) Retrieval increasingly lives in PostgreSQL
-itself — the embeddings in pgvector, full-text search beside them — and a team
-on that stack needs exactly what this tool gives every other backend: a
-consistent initial load, live upserts, real deletes, transforms and
-projections, a checkpoint in the target. So PostgreSQL is a fourth `Sink`, on
-the same terms as the other three, and on no others: **no schema mirroring, no
-DDL propagation, no promise beyond the document model every other sink gets.**
-
-The distinction is not pedantry, because the two products diverge at the first
-design question. A replica derives the target's shape from the source's;
-this derives it from the operator's, who writes the `CREATE TABLE` in
-`mapping_file` the way they write a mapping today. A replica applies the
-source's DDL; here a field with no column of that name is a permanent
-rejection naming the column, which takes the same quarantine-or-halt path as a
-mapping conflict on OpenSearch. A replica copies a table; here a section writes
-a *document* — projected, transformed, with its children embedded and its id
-derived — into a table that need not resemble the source at all. Anyone who
-actually wants a replica has logical replication, which is better at it than
-this will ever be.
-
-**Vector columns are bring-your-own-embedding: a vector produced by the source
-database or the application is carried like any other column; the sink computes
-nothing.** It calls no model and has no embedding configuration; a JSON array of
-numbers reaches a `vector(n)` column through PostgreSQL's own input function,
-so the value in the index is the value you produced. This is the same refusal
-`pipeline` makes on the other targets — the embedding is computed by something
-that holds the model, and that is never this process.
-
-What the target does not have, it refuses by name rather than approximating:
-`require_alias`, `join`, `routing`, `pipeline`, a per-row index, and `reindex`,
-which ends in an atomic switch of the name readers use and has no equivalent
-here. What it does have is a `_version` column, which is what lets a `TRUNCATE`
-clear the rows written before it and keep the ones written after — the same
-ordering rule external versions give on OpenSearch, expressed as a comparison
-in the `WHERE` clause.
+**Only OpenSearch, Quorix and Elasticsearch are supported targets.**
+(2026-12-30, #301.) Meilisearch, Qdrant and PostgreSQL (pgvector) were removed
+after 2.0.1. They had no known users, accounted for roughly 4,100 lines of sink
+code and three compatibility matrix jobs, and forced every lease, checkpoint,
+TLS and write-ordering change to be designed, implemented and tested across
+targets with incompatible guarantees (no external version ordering, no atomic
+lease CAS, or no alias switching). Keeping them with a deprecation warning for
+one release would only defer the same maintenance cost. Configurations setting
+`flavor = "meilisearch"`, `"qdrant"` or `"postgres"` are refused when read with
+a message naming OpenSearch, Quorix and Elasticsearch and noting that 2.0.1 is
+the last release that supports them. PostgreSQL and MySQL/MariaDB remain
+supported sources, and vector fields (`knn_vector`, `dense_vector`, embeddings
+via ingest pipelines) remain supported on OpenSearch, Quorix and Elasticsearch.
 
 **A sink conformance kit, so the contract has more than one witness.** (#186.)
 The `Sink` trait's doc comments state the rules; before this, only the
@@ -1979,84 +1911,12 @@ versioned truncate, read-back in request order and in a form the target takes
 back, a partial batch around a refused document, checkpoint durability, and a
 lease that round-trips per stream without touching the checkpoint beside it —
 the one check with no opt-out, since a target that could not keep a lease would
-let a rebuild switch an alias away from a running pipeline. Two
-things stay the caller's — the documents its target accepts, and one it
-refuses — because only the caller knows them, and a target with no document it
-can refuse reports that check as skipped rather than faking it. Behind a
-feature flag, so a release binary carries none of it.
+let a rebuild switch an alias away from a running pipeline. Behind a feature
+flag, so a release binary carries none of it.
 
-A kit two targets answer is a kit that describes those two. All five answer it
-now, each where a toolchain already is: pgvector and OpenSearch on every pull
-request, Qdrant inside its own cell, and Elasticsearch and Meilisearch in a
-`sink conformance kit` job that starts both containers and runs one
-`cargo test` across them. Their own cells could not have it — those run the
-prebuilt binary the matrix hands around and download no toolchain, so a
-section there would have compiled the whole workspace once per cell for a test
-that compiles once for both. The job is nightly like the rest of the matrix,
-and runs on a pull request that touches a sink crate or the contract itself,
-which is the change that would break it.
-
-**A document id becomes a Qdrant point id as a UUIDv5, and the id itself lives
-in the payload.** (#187.) A point id there is a `u64` or a UUID and nothing
-else, so the ids this pipeline files documents under — a primary key, a derived
-`tenant-{tenant_id}-{id}`, a content hash for an append-only table — cannot be
-one. The mapping has to be *deterministic*, because delivery is at-least-once:
-the same document arrives again after every restart, and a random or counted id
-would insert a second point instead of overwriting the first. A UUIDv5 over a
-fixed namespace is that function, and the namespace is a constant rather than a
-setting, since changing it would file every document under a new point and
-leave the old one behind.
-
-One rule for every id, including an id that reads as an integer. Mapping those
-onto `u64` points would have been free, and it would have meant `7` and `"7"`
-landing on different points depending on which spelling the source produced.
-The original id is kept in the reserved `_pg2osync_id` payload field, which is
-what lets a read-back, a filter and a quarantined document name the document
-rather than a hash of it.
-
-**Qdrant is last-write-wins, and the sink says so rather than pretending
-otherwise.** Its upsert overwrites whatever the point held; there is no
-external version to compare against, and the only honest alternative — reading
-each point's stored position before writing it — is not atomic under
-concurrency either, just slower. So `orders_by_version` is false here, which is
-what refuses `write_concurrency` above 1: with one write in flight the engine
-delivers the operations of one document in order, and a full-document upsert
-replayed after a restart is the same document again.
-
-That is a different question from whether a truncate can happen *at* a
-position, and the two used to be one flag. Every point still carries a
-`_version` payload field, and a source-side `TRUNCATE` is a delete-by-filter
-over it — `_version <= the truncate's position`, plus the points that carry
-none — with a payload index created at `ensure_ready` so the filter is an index
-lookup rather than a scan. A target can record what it holds and clear up to a
-point without being able to arbitrate two writes in flight, so `Sink` asks the
-two questions separately (`orders_by_version`, `truncates_at_a_position`) and
-the conformance kit gates the truncate check on the second.
-
-**Qdrant's vectors are bring-your-own-embedding, and the collection's *named
-vectors* are the mapping.** The section's `mapping_file` is the JSON of
-`PUT /collections/<name>`, so the operator declares the dimensions and the
-distance the way they declare a mapping today; a document field whose name
-matches one of the declared vectors is written as that vector, and every other
-field becomes payload. One rule, no second configuration block, and — as on
-pgvector — the sink calls no model and computes nothing. A row whose embedding
-has not been computed yet is stored as a point without that vector: it is found
-by id and by filter, and it joins the similarity search the moment the vector
-arrives, which is better than quarantining every row an embedding worker has
-not reached. A value that is present but is not an array of the declared length
-is a permanent rejection naming the field.
-
-A write is `PUT /collections/<name>/points?wait=true`: with `wait=false` Qdrant
-answers `acknowledged` before the operation is applied, and acknowledging a
-source position on that would lose data on a crash. Batch upserts are
-all-or-nothing rather than per item, so a request the target refuses is retried
-one point at a time — this target's savepoint — and each refusal is attributed
-to the document that caused it while the rest of the batch still lands. What
-Qdrant does not have is refused by name: `join`, `routing`, `pipeline`, a
-per-row collection, `reconcile`, and `reindex` with `require_alias` — Qdrant
-does have collection aliases, so that last one is a gap in this sink rather
-than in the target, and a rebuild there is the same "build beside it and
-repoint your readers" recipe the PostgreSQL target gives.
+OpenSearch runs the kit on every pull request in `ci.yml`, and Elasticsearch
+runs it in the nightly `sink conformance kit` job of `compat.yml` (whose cell
+runs a prebuilt binary).
 
 **Sinks are search targets, and nothing else.** pgstream and Conduit fan the
 same change stream out to webhooks, and the request here was a `webhook` sink

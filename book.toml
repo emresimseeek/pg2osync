@@ -1,6 +1,6 @@
 [book]
 title = "pg2osync"
-description = "Real-time PostgreSQL and MySQL replication into OpenSearch, Quorix, Elasticsearch, Meilisearch, pgvector and Qdrant"
+description = "Real-time PostgreSQL and MySQL replication into OpenSearch, Quorix and Elasticsearch"
 authors = ["emresimseeek"]
 language = "en"
 # The book is built straight out of docs/, so the site and the files people read

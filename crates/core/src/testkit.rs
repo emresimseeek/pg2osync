@@ -113,7 +113,7 @@ impl SinkTestHarness {
     /// Run every check, in order, stopping at the first failure.
     ///
     /// The index must already be ready — the caller has run `ensure_ready`,
-    /// because only it knows the mapping or DDL that goes with the documents it
+    /// because only it knows the mapping that goes with the documents it
     /// builds.
     pub async fn run(&self, sink: &dyn Sink) -> Result<Conformance, CoreError> {
         let mut report = Conformance::default();
@@ -125,16 +125,10 @@ impl SinkTestHarness {
             .map_err(named("idempotent replay"))?;
         report.passed.push("idempotent replay".into());
 
-        if sink.truncates_at_a_position() {
-            self.versioned_truncate(sink)
-                .await
-                .map_err(named("versioned truncate"))?;
-            report.passed.push("versioned truncate".into());
-        } else {
-            // A target that records no position for the documents it holds has
-            // nothing for a truncate to compare against.
-            report.skipped.push("versioned truncate".into());
-        }
+        self.versioned_truncate(sink)
+            .await
+            .map_err(named("versioned truncate"))?;
+        report.passed.push("versioned truncate".into());
 
         match &self.unacceptable {
             Some(doc) => {
@@ -191,10 +185,9 @@ impl SinkTestHarness {
     /// back — because completing a TOAST marker means writing the read-back
     /// document again.
     ///
-    /// Deliberately not "the same JSON that went in". A target renders what it
-    /// stored in its own vocabulary — a `vector` column comes back as pgvector's
-    /// text form rather than the array that was written — and demanding the
-    /// original spelling would fail a target that loses nothing.
+    /// Deliberately not "the same JSON that went in". A target may normalize
+    /// what it stored in its own representation, and demanding the original
+    /// spelling would fail a target that loses nothing.
     async fn read_back(&self, sink: &dyn Sink) -> Result<(), CoreError> {
         self.clear(sink).await?;
         let ids = ["kit-1", "kit-2"];

@@ -252,15 +252,10 @@ fn default_publication() -> String {
 pub struct TargetConfig {
     #[serde(default)]
     pub url: String,
-    /// Environment variable holding the target URL.
-    ///
-    /// A PostgreSQL target's URL carries its password, so it belongs in the
-    /// environment for the reason `[source] url_env` does. The other targets
-    /// keep their secret in `password_env` or `api_key_env` and have nothing
-    /// in the URL worth hiding.
+    /// Environment variable holding the target URL, when keeping the URL out
+    /// of the config file (for example, if it contains credentials).
     pub url_env: Option<String>,
-    /// "opensearch" (default) | "elasticsearch" | "meilisearch" | "postgres"
-    /// | "qdrant"
+    /// "opensearch" (default, also used for Quorix) | "elasticsearch"
     #[serde(default = "default_target_flavor")]
     pub flavor: String,
     pub username: Option<String>,
@@ -269,9 +264,6 @@ pub struct TargetConfig {
     pub api_key_env: Option<String>,
     #[serde(default = "default_true")]
     pub tls_verify: bool,
-    /// meilisearch only: checkpoint fallback directory
-    #[serde(default = "default_state_dir")]
-    pub state_dir: String,
     /// Refuse a write whose target is an index rather than an alias.
     ///
     /// Off by default because it is a claim about the deployment — that every
@@ -283,9 +275,6 @@ pub struct TargetConfig {
 
 impl TargetConfig {
     /// How to name the target in output, with no secret in it.
-    ///
-    /// A PostgreSQL target's URL carries its password, and a line saying where
-    /// the target is must never be the place it leaks.
     pub fn endpoint(&self) -> String {
         match &self.url_env {
             Some(key) => format!("the URL in {key}"),
@@ -310,8 +299,19 @@ fn default_target_flavor() -> String {
     "opensearch".into()
 }
 
-fn default_state_dir() -> String {
-    "./.pg2osync-state".into()
+fn check_target_flavor(flavor: &str) -> Result<()> {
+    match flavor {
+        "opensearch" | "elasticsearch" => Ok(()),
+        "meilisearch" | "qdrant" | "postgres" => anyhow::bail!(
+            "[target] flavor {flavor:?} was removed after 2.0.1; supported targets are \
+             OpenSearch, Quorix and Elasticsearch (flavor = \"opensearch\" or \"elasticsearch\"). \
+             Stay on 2.0.1 if you need {flavor}"
+        ),
+        other => anyhow::bail!(
+            "[target] flavor {other:?} is not supported; supported targets are \
+             OpenSearch, Quorix and Elasticsearch (flavor = \"opensearch\" or \"elasticsearch\")"
+        ),
+    }
 }
 
 fn default_true() -> bool {
@@ -1023,13 +1023,10 @@ impl AppConfig {
             .with_context(|| format!("cannot read config file {}", path.display()))?;
         let mut cfg: AppConfig =
             toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        // Check target flavor before reading mapping_file so a removed target
+        // with a non-JSON mapping (for example .sql) fails with the flavor error.
+        check_target_flavor(&cfg.target.flavor)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        // What a mapping *is* differs by target: an index mapping is JSON, and
-        // the equivalent for a table is the DDL that creates it. Both arrive
-        // through mapping_file because both answer the same question — what
-        // this section's documents are stored as — and the sink is the only
-        // thing that has to know which.
-        let ddl_target = cfg.target.flavor == "postgres";
         for (key, table) in cfg.sync.iter_mut() {
             let Some(file) = &table.mapping_file else {
                 continue;
@@ -1038,17 +1035,6 @@ impl AppConfig {
             let text = std::fs::read_to_string(&full).with_context(|| {
                 format!("[sync.{key}] cannot read mapping_file {}", full.display())
             })?;
-            if ddl_target {
-                if text.trim().is_empty() {
-                    anyhow::bail!(
-                        "[sync.{key}] {} is empty; it has to hold the CREATE TABLE this \
-                         section writes to",
-                        full.display()
-                    );
-                }
-                table.mapping = Some(serde_json::Value::String(text));
-                continue;
-            }
             let mapping: serde_json::Value = serde_json::from_str(&text)
                 .with_context(|| format!("[sync.{key}] {} is not valid JSON", full.display()))?;
             if !mapping.is_object() {
@@ -1080,33 +1066,10 @@ impl AppConfig {
         }
     }
 
-    /// How to name this target in a refusal, when it has none of the data model
-    /// `join`, `routing` and `pipeline` are expressed in — or `None` when it
-    /// does.
-    ///
-    /// One place rather than a check per feature per flavor: every one of those
-    /// options is refused for the same reason, and the reason is a property of
-    /// the target rather than of the option.
-    fn target_without_the_search_engine_model(&self) -> Option<&'static str> {
-        match self.target.flavor.as_str() {
-            "meilisearch" => Some("Meilisearch"),
-            "postgres" => Some("PostgreSQL"),
-            "qdrant" => Some("Qdrant"),
-            _ => None,
-        }
-    }
-
     /// Structural validation. Connection checks happen in `validate` command;
     /// this function never touches the network.
     pub fn validate(&self) -> Result<()> {
         const SOURCE_FLAVORS: [&str; 3] = ["postgres", "postgresql", "mysql"];
-        const TARGET_FLAVORS: [&str; 5] = [
-            "opensearch",
-            "elasticsearch",
-            "meilisearch",
-            "postgres",
-            "qdrant",
-        ];
         const SOURCE_MODES: [&str; 2] = ["wal", "poll"];
 
         if let Some(name) = &self.source.name {
@@ -1118,68 +1081,9 @@ impl AppConfig {
                 self.source.flavor
             );
         }
-        if !TARGET_FLAVORS.contains(&self.target.flavor.as_str()) {
-            anyhow::bail!(
-                "[target] flavor {:?} is not one of {TARGET_FLAVORS:?}",
-                self.target.flavor
-            );
-        }
+        check_target_flavor(&self.target.flavor)?;
         if self.target.url.is_empty() && self.target.url_env.is_none() {
             anyhow::bail!("either [target] url or [target] url_env is required");
-        }
-        // Neither of these targets creates an index on its own: PostgreSQL has
-        // no dynamic mapping to infer a table from the first document that
-        // arrives, and Qdrant cannot create a collection without being told the
-        // vectors it holds. So the file is required, once per index rather than
-        // once per section, because two sections feeding one index still
-        // describe one index.
-        if matches!(self.target.flavor.as_str(), "postgres" | "qdrant") {
-            let described: std::collections::HashSet<String> = self
-                .sync
-                .iter()
-                .filter(|(_, tbl)| tbl.mapping_file.is_some())
-                .map(|(key, tbl)| tbl.index_name(key))
-                .collect();
-            if let Some((key, tbl)) = self
-                .sync
-                .iter()
-                .find(|(key, tbl)| !described.contains(&tbl.index_name(key)))
-            {
-                let index = tbl.index_name(key);
-                anyhow::bail!(match self.target.flavor.as_str() {
-                    "qdrant" => format!(
-                        "[sync.{key}] needs mapping_file: a Qdrant target writes collection \
-                         {index} and cannot create one without being told the vectors it \
-                         holds, so the section has to name the .json file that creates it"
-                    ),
-                    _ => format!(
-                        "[sync.{key}] needs mapping_file: a PostgreSQL target writes table \
-                         {index} and creates nothing on its own, so the section has to name \
-                         the .sql file that creates it"
-                    ),
-                });
-            }
-        }
-        if self.target.require_alias && self.target.flavor == "meilisearch" {
-            anyhow::bail!(
-                "[target] require_alias is an OpenSearch and Elasticsearch flag; Meilisearch \
-                 has no alias namespace — the name a section writes to is an index uid — so \
-                 there is nothing for it to require"
-            );
-        }
-        if self.target.require_alias && self.target.flavor == "postgres" {
-            anyhow::bail!(
-                "[target] require_alias is an OpenSearch and Elasticsearch flag; PostgreSQL \
-                 has no alias namespace — the name a section writes to is a table — so there \
-                 is nothing for it to require"
-            );
-        }
-        if self.target.require_alias && self.target.flavor == "qdrant" {
-            anyhow::bail!(
-                "[target] require_alias refuses every write to a name that is not an alias, \
-                 and an alias is what a rebuild leaves behind — which this target has no \
-                 reindex to produce, so the flag could only ever refuse every write"
-            );
         }
         if !SOURCE_MODES.contains(&self.source.mode.as_str()) {
             anyhow::bail!(
@@ -1296,12 +1200,6 @@ impl AppConfig {
                          join field"
                     );
                 }
-                if let Some(target) = self.target_without_the_search_engine_model() {
-                    anyhow::bail!(
-                        "[sync.{key}] join is an OpenSearch and Elasticsearch data model, which \
-                         {target} has no equivalent for; remove join for this target"
-                    );
-                }
                 if tbl
                     .columns
                     .as_ref()
@@ -1324,16 +1222,10 @@ impl AppConfig {
                     );
                 }
             }
-            if let Some(pipeline) = &tbl.pipeline {
-                if pipeline.is_empty() {
-                    anyhow::bail!("[sync.{key}] pipeline must not be empty");
-                }
-                if let Some(target) = self.target_without_the_search_engine_model() {
-                    anyhow::bail!(
-                        "[sync.{key}] pipeline is an OpenSearch and Elasticsearch feature, which \
-                         {target} has no equivalent for; remove pipeline for this target"
-                    );
-                }
+            if let Some(pipeline) = &tbl.pipeline
+                && pipeline.is_empty()
+            {
+                anyhow::bail!("[sync.{key}] pipeline must not be empty");
             }
             if let Some(routing) = &tbl.routing {
                 if routing.is_empty() {
@@ -1344,12 +1236,6 @@ impl AppConfig {
                         "[sync.{key}] routing and join cannot be combined: a join child is \
                          already routed to its parent, and a second rule would move it off \
                          the shard its parent is on"
-                    );
-                }
-                if let Some(target) = self.target_without_the_search_engine_model() {
-                    anyhow::bail!(
-                        "[sync.{key}] routing is an OpenSearch and Elasticsearch feature, which \
-                         {target} has no equivalent for; remove routing for this target"
                     );
                 }
             }
@@ -2487,132 +2373,81 @@ table = "public.users"
 "#;
 
     /// A PostgreSQL target, which needs the DDL of the table it writes.
-    const PG_TARGET: &str = r#"
-[source]
-url = "postgres://u:p@localhost/db"
-[target]
-flavor = "postgres"
-url_env = "PG2OSYNC_TEST_TARGET_URL"
-[sync.users]
-table = "public.users"
-mapping_file = "users.sql"
-"#;
+    #[test]
+    fn removed_target_flavors_are_refused_with_version_and_supported_targets() {
+        for flavor in ["meilisearch", "qdrant", "postgres"] {
+            let text = MINIMAL.replace("[target]", &format!("[target]\nflavor = \"{flavor}\""));
+            let why = refused(&text, flavor);
+            assert!(why.contains(flavor), "{flavor}: {why}");
+            assert!(why.contains("2.0.1"), "{flavor}: {why}");
+            assert!(
+                why.contains("OpenSearch, Quorix and Elasticsearch"),
+                "{flavor}: {why}"
+            );
+        }
+    }
 
     #[test]
-    fn a_postgres_target_takes_its_url_from_the_environment() {
-        let cfg = parse(PG_TARGET).expect("valid");
-        assert_eq!(cfg.target.flavor, "postgres");
+    fn removed_target_flavor_fails_at_load_before_parsing_mapping_file() {
+        let dir =
+            std::env::temp_dir().join(format!("pg2osync-removed-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("users.sql"), "CREATE TABLE users (id int);").expect("sql");
+        let cfg_path = dir.join("pg2osync.toml");
+        std::fs::write(
+            &cfg_path,
+            "[source]\nurl = \"postgres://u:p@localhost/db\"\n\
+             [target]\nflavor = \"postgres\"\nurl = \"postgres://u:p@localhost/t\"\n\
+             [sync.users]\ntable = \"public.users\"\nmapping_file = \"users.sql\"\n",
+        )
+        .expect("config");
+        let why = AppConfig::load(&cfg_path)
+            .expect_err("removed target must fail at load")
+            .to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(why.contains("postgres"), "{why}");
+        assert!(why.contains("2.0.1"), "{why}");
+        assert!(
+            why.contains("OpenSearch, Quorix and Elasticsearch"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn removed_target_state_dir_option_is_refused_as_unknown() {
+        let text = MINIMAL.replace("[target]", "[target]\nstate_dir = \"/tmp/state\"");
+        let why = refused(&text, "state_dir must be unknown");
+        assert!(why.contains("unknown field"), "{why}");
+        assert!(why.contains("state_dir"), "{why}");
+    }
+
+    #[test]
+    fn a_target_url_from_the_environment_is_accepted_and_redacted() {
+        let text = MINIMAL.replace(
+            "url = \"http://localhost:9200\"",
+            "url_env = \"PG2OSYNC_TEST_TARGET_URL\"",
+        );
+        let cfg = parse(&text).expect("valid");
         assert_eq!(cfg.target.endpoint(), "the URL in PG2OSYNC_TEST_TARGET_URL");
     }
 
     #[test]
     fn a_target_named_nowhere_is_refused() {
-        let missing = PG_TARGET.replace("url_env = \"PG2OSYNC_TEST_TARGET_URL\"\n", "");
+        let missing = MINIMAL.replace("url = \"http://localhost:9200\"\n", "");
         assert!(parse(&missing).is_err(), "a target with no url at all");
     }
 
     #[test]
-    fn a_postgres_target_needs_the_ddl_of_the_table_it_writes() {
-        let no_ddl = PG_TARGET.replace("mapping_file = \"users.sql\"\n", "");
-        let why = parse(&no_ddl)
-            .expect_err("a section with no DDL")
-            .to_string();
-        assert!(why.contains("mapping_file"), "{why}");
-        assert!(why.contains(".sql"), "{why}");
-    }
-
-    #[test]
-    fn the_search_engine_features_are_refused_for_a_postgres_target_by_name() {
-        for (option, line) in [
-            ("routing", "routing = \"tenant_id\"\n"),
-            ("pipeline", "pipeline = \"enrich\"\n"),
-            (
-                "join",
-                "[sync.users.join]\nfield = \"rel\"\nname = \"user\"\n",
-            ),
-        ] {
-            let why = parse(&format!("{PG_TARGET}{line}"))
-                .expect_err("an OpenSearch-only option")
-                .to_string();
-            assert!(why.contains(option), "{option}: {why}");
-            assert!(why.contains("PostgreSQL"), "{option}: {why}");
-        }
-    }
-
-    #[test]
-    fn require_alias_is_refused_for_a_target_with_no_alias_namespace() {
-        let why = parse(&PG_TARGET.replace(
-            "flavor = \"postgres\"",
-            "flavor = \"postgres\"\nrequire_alias = true",
-        ))
-        .expect_err("require_alias against a table")
-        .to_string();
-        assert!(why.contains("no alias namespace"), "{why}");
-    }
-
-    /// A Qdrant target, which needs the configuration of the collection it
-    /// writes.
-    const QDRANT_TARGET: &str = r#"
-[source]
-url = "postgres://u:p@localhost/db"
-[target]
-flavor = "qdrant"
-url = "http://localhost:6333"
-[sync.users]
-table = "public.users"
-mapping_file = "users.json"
-"#;
-
-    #[test]
-    fn a_qdrant_target_needs_the_configuration_of_the_collection_it_writes() {
-        let no_collection = QDRANT_TARGET.replace("mapping_file = \"users.json\"\n", "");
-        let why = parse(&no_collection)
-            .expect_err("a section with no collection configuration")
-            .to_string();
-        assert!(why.contains("mapping_file"), "{why}");
-        assert!(why.contains(".json"), "{why}");
-        assert!(why.contains("vectors"), "{why}");
-    }
-
-    #[test]
-    fn the_search_engine_features_are_refused_for_a_qdrant_target_by_name() {
-        for (option, line) in [
-            ("routing", "routing = \"tenant_id\"\n"),
-            ("pipeline", "pipeline = \"enrich\"\n"),
-            (
-                "join",
-                "[sync.users.join]\nfield = \"rel\"\nname = \"user\"\n",
-            ),
-        ] {
-            let why = parse(&format!("{QDRANT_TARGET}{line}"))
-                .expect_err("an OpenSearch-only option")
-                .to_string();
-            assert!(why.contains(option), "{option}: {why}");
-            assert!(why.contains("Qdrant"), "{option}: {why}");
-        }
-    }
-
-    #[test]
-    fn require_alias_is_refused_for_a_target_with_no_rebuild_to_produce_one() {
-        let why = parse(&QDRANT_TARGET.replace(
-            "flavor = \"qdrant\"",
-            "flavor = \"qdrant\"\nrequire_alias = true",
-        ))
-        .expect_err("require_alias against a collection")
-        .to_string();
-        assert!(why.contains("require_alias"), "{why}");
-    }
-
-    #[test]
     fn a_password_in_a_target_url_is_never_printed() {
-        let cfg = parse(&PG_TARGET.replace(
-            "url_env = \"PG2OSYNC_TEST_TARGET_URL\"",
-            "url = \"postgres://writer:hunter2@db.internal:5432/search\"",
+        let cfg = parse(&MINIMAL.replace(
+            "url = \"http://localhost:9200\"",
+            "url = \"https://writer:hunter2@search.internal:9200\"",
         ))
         .expect("valid");
         let shown = cfg.target.endpoint();
         assert!(!shown.contains("hunter2"), "{shown}");
-        assert_eq!(shown, "postgres://db.internal:5432/search");
+        assert_eq!(shown, "https://search.internal:9200");
     }
 
     #[test]
@@ -2662,18 +2497,6 @@ mapping_file = "users.json"
         let asked = parse(&MINIMAL.replace("[target]", "[target]\nrequire_alias = true"))
             .expect("a fixed index and an alias namespace");
         assert!(asked.target.require_alias);
-    }
-
-    #[test]
-    fn require_alias_is_refused_where_there_are_no_aliases_to_require() {
-        // Meilisearch's live name is an index uid; there is no namespace the
-        // flag could ask a write to go through
-        let err = parse(&MINIMAL.replace(
-            "[target]",
-            "[target]\nflavor = \"meilisearch\"\nrequire_alias = true",
-        ))
-        .expect_err("refused");
-        assert!(err.to_string().contains("no alias namespace"), "{err}");
     }
 
     #[test]
@@ -4224,23 +4047,6 @@ parent = "customer_id"
             "{refusal}"
         );
 
-        let refusal = refused(
-            &MINIMAL
-                .replace("[target]", "[target]\nflavor = \"meilisearch\"")
-                .replace(
-                    "table = \"public.users\"",
-                    "table = \"public.users\"\npipeline = \"embed-users\"",
-                ),
-            "a target without ingest pipelines",
-        );
-        assert!(
-            refusal.contains(
-                "[sync.users] pipeline is an OpenSearch and Elasticsearch feature, which \
-                 Meilisearch has no equivalent for; remove pipeline for this target"
-            ),
-            "{refusal}"
-        );
-
         // per section, not per index: the pipeline rides on the operation, so
         // two sections writing one index may each name their own
         let cfg = parse(
@@ -4296,18 +4102,6 @@ parent = "customer_id"
             refusal.contains("[sync.orders] routing and join cannot be combined"),
             "{refusal}"
         );
-
-        let refusal = refused(
-            &routed.replace("[target]", "[target]\nflavor = \"meilisearch\""),
-            "a target that ignores routing",
-        );
-        assert!(
-            refusal.contains(
-                "[sync.users] routing is an OpenSearch and Elasticsearch feature, which \
-                 Meilisearch has no equivalent for; remove routing for this target"
-            ),
-            "{refusal}"
-        );
     }
 
     /// The pair with the child fanned over a delimited column, each element
@@ -4351,15 +4145,6 @@ parent = "customer_id"
             refusal.contains("fan_out and join cannot be combined")
                 && refusal.contains("parent = \"{element}\""),
             "the refusal points at the shape that works: {refusal}"
-        );
-
-        let refusal = refused(
-            &element_parent_pair().replace("[target]", "[target]\nflavor = \"meilisearch\""),
-            "a target with no parent-child model",
-        );
-        assert!(
-            refusal.contains("Meilisearch has no equivalent"),
-            "{refusal}"
         );
 
         let refusal = refused(
@@ -4420,11 +4205,6 @@ parent = "customer_id"
                 PAIR.replace("[sync.orders.join]", "[sync.orders.fan_out]\nfield = \"lines\"\nid = \"order-{id}-{line}\"\n[sync.orders.join]"),
                 "fan_out and join cannot be combined",
                 "a fanned row has no single parent",
-            ),
-            (
-                PAIR.replace("[target]", "[target]\nflavor = \"meilisearch\""),
-                "Meilisearch has no equivalent",
-                "a target without a parent-child model",
             ),
             (
                 PAIR.replace("field = \"relation\"\nname = \"customer\"", "field = \"\"\nname = \"customer\""),

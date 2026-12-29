@@ -314,10 +314,7 @@ impl WriteGuard {
 pub enum LeaseToken {
     /// Lucene document version pair (`_seq_no`, `_primary_term`).
     SeqNo { seq_no: u64, primary_term: u64 },
-    /// SQL row match `(lease_run, lease_counter)`.
-    Sql { run: String, counter: u64 },
-    /// Non-atomic snapshot `(lease_run, lease_counter)` for targets without
-    /// conditional writes (Qdrant v1.15.1, local Meilisearch lease file).
+    /// Non-atomic snapshot `(lease_run, lease_counter)` for unit-test fakes.
     Snapshot { run: String, counter: u64 },
 }
 
@@ -601,45 +598,6 @@ pub trait Sink: Send + Sync {
         Ok(None)
     }
 
-    /// Whether this target decides between two writes of one document by the
-    /// version they carry rather than by which arrived last.
-    ///
-    /// This is what makes more than one write request safe to have open at
-    /// once: two in-flight requests can land in either order, and only a target
-    /// that compares versions still ends up holding the later document. A
-    /// target without versions would keep whichever request happened to finish
-    /// second, so concurrency is refused there at startup instead of quietly
-    /// reordering writes.
-    fn orders_by_version(&self) -> bool {
-        true
-    }
-
-    /// Whether this target provides atomic compare-and-swap for the stream
-    /// lease document (true on OpenSearch, Quorix, Elasticsearch and
-    /// PostgreSQL; false on Qdrant and Meilisearch, which support a single
-    /// instance per stream only).
-    fn supports_atomic_lease(&self) -> bool {
-        true
-    }
-
-    /// Whether a truncate at a position clears what was written before it and
-    /// keeps what was written after.
-    ///
-    /// Deliberately a different question from `orders_by_version`: recording
-    /// the position of every document it holds is enough to clear at one, and
-    /// that is a comparison against what is stored rather than a race between
-    /// two writes in flight. A target that can do the first and not the second
-    /// answers yes here and no there.
-    fn truncates_at_a_position(&self) -> bool {
-        true
-    }
-
-    /// Whether this target can durably record a rejected document.
-    ///
-    /// Required (no default) so wrapper sinks cannot silently report the wrong
-    /// capability.
-    fn can_quarantine(&self) -> bool;
-
     /// Record documents the target refused, durably, before their position is
     /// acknowledged. Required (no default) so wrapper sinks cannot silently
     /// refuse or drop quarantine writes.
@@ -792,8 +750,7 @@ pub trait Sink: Send + Sync {
     }
 }
 
-/// Non-atomic snapshot fallback for sinks that lack native lease CAS
-/// (Qdrant v1.15.1, Meilisearch file store, and unit-test fakes).
+/// Non-atomic snapshot fallback for unit-test fakes without native lease CAS.
 pub async fn read_lease_guarded_snapshot<S: Sink + ?Sized>(
     sink: &S,
     stream: &crate::checkpoint::StreamId,
@@ -815,10 +772,9 @@ pub async fn write_lease_if_unchanged_snapshot<S: Sink + ?Sized>(
     let current = sink.read_lease(&lease.stream).await?;
     let matches = match (current.as_ref(), expected) {
         (None, None) => true,
-        (
-            Some(cur),
-            Some(LeaseToken::Snapshot { run, counter } | LeaseToken::Sql { run, counter }),
-        ) => cur.run == *run && cur.counter == *counter,
+        (Some(cur), Some(LeaseToken::Snapshot { run, counter })) => {
+            cur.run == *run && cur.counter == *counter
+        }
         _ => false,
     };
     if !matches {

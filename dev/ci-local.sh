@@ -27,13 +27,12 @@
 #   e2e-postgres         e2e PostgreSQL to OpenSearch          (ci.yml)
 #   e2e-mysql            e2e MySQL to OpenSearch               (ci.yml)
 #   e2e-multi-source     e2e several sources in one process    (ci.yml)
-#   e2e-postgres-sink    e2e PostgreSQL to pgvector            (ci.yml)
 #   docker               container image builds                (ci.yml)
 #   helm                 helm chart lints                      (ci.yml)
 #   docs                 the book builds                       (docs.yml)
 #   pr-title             the title is a conventional commit    (pr-title.yml)
 #   audit                dependencies have no known advisories (audit.yml)
-#   compat-*             the ten compatibility cells and the
+#   compat-*             the eight compatibility cells and the
 #                        sink conformance kit                  (compat.yml)
 #
 # By default the e2e jobs use the shared dev stack (dev/docker-compose.yml plus
@@ -88,16 +87,9 @@ export RUSTFLAGS=${RUSTFLAGS:--D warnings}
 # Under --isolated a second run would collide with the first on exactly these,
 # so there the ports are Docker's to pick and read back.
 COMPAT_PG_PORT=15433
-COMPAT_PGSINK_PORT=15435
 COMPAT_OS_PORT=9201
 COMPAT_ES_PORT=9202
-COMPAT_MEILI_PORT=7701
-COMPAT_QDRANT_PORT=6334
 COMPAT_MYSQL_PORT=13307
-# Throwaway keys, as compat.yml sets on its cells, so the sink's api-key and
-# Bearer paths are the ones exercised rather than unauthenticated ones.
-QDRANT_E2E_KEY=e2e-api-key
-MEILI_E2E_KEY=e2e-master-key
 
 ONLY=""
 SKIP=""
@@ -108,11 +100,11 @@ MATRIX=auto
 PR_TITLE=""
 PR_TITLE_GIVEN=0
 
-ALL_JOBS="lint msrv e2e-postgres e2e-mysql e2e-multi-source e2e-postgres-sink
+ALL_JOBS="lint msrv e2e-postgres e2e-mysql e2e-multi-source
 docker helm docs
 pr-title audit
 compat-postgres15 compat-timescaledb compat-supabase compat-opensearch3 compat-quorix compat-elasticsearch
-compat-meilisearch compat-qdrant compat-conformance-kit compat-mysql84
+compat-conformance-kit compat-mysql84
 compat-mariadb106 compat-mariadb118 compat-operator"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -144,7 +136,6 @@ first_match() { sed -n "$1" "$2" | head -1; }
 PG_IMAGE=${PG_IMAGE:-$(first_match 's|^ *image: \(postgres:[^ ]*\)$|\1|p' "$CI_WF")}
 OS_IMAGE=${OS_IMAGE:-$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\)$|\1|p' "$CI_WF")}
 MYSQL_IMAGE=$(first_match 's|^ *image: \(mysql:[^ ]*\)$|\1|p' "$CI_WF")
-PGVECTOR_IMAGE=$(first_match 's|^ *image: \(pgvector/pgvector:[^ ]*\)$|\1|p' "$CI_WF")
 MSRV=$(awk '/^  msrv:/{f=1} f && /^ *toolchain: "/{sub(/^ *toolchain: "/,""); sub(/".*$/,""); print; exit}' "$CI_WF")
 CARGO_MSRV=$(first_match 's|^rust-version = "\([0-9.]*\)"$|\1|p' Cargo.toml)
 MDBOOK_VERSION=$(first_match 's|^ *MDBOOK_VERSION: "\([0-9.]*\)"$|\1|p' "$DOCS_WF")
@@ -164,16 +155,14 @@ COMPAT_OS_IMAGE=$(first_match 's|^ *image: \(opensearchproject/opensearch:[^ ]*\
 COMPAT_OS3_IMAGE=$(first_match 's|^ *image: \(opensearchproject/opensearch:3\.[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_QUORIX_IMAGE=$(first_match 's|^ *image: \(ghcr.io/emresimseeek/quorix:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_ES_IMAGE=$(first_match 's|^ *image: \(docker.elastic.co/elasticsearch/elasticsearch:[^ ]*\)$|\1|p' "$COMPAT_WF")
-COMPAT_MEILI_IMAGE=$(first_match 's|^ *image: \(getmeili/meilisearch:[^ ]*\)$|\1|p' "$COMPAT_WF")
-COMPAT_QDRANT_IMAGE=$(first_match 's|^ *image: \(qdrant/qdrant:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_MYSQL_IMAGE=$(first_match 's|^ *image: \(mysql:[^ ]*\)$|\1|p' "$COMPAT_WF")
 COMPAT_MARIADB_1=$(sed -n 's|^ *image: \(mariadb:[^ ]*\)$|\1|p' "$COMPAT_WF" | sed -n 1p)
 COMPAT_MARIADB_2=$(sed -n 's|^ *image: \(mariadb:[^ ]*\)$|\1|p' "$COMPAT_WF" | sed -n 2p)
 
-for name in PG_IMAGE OS_IMAGE MYSQL_IMAGE PGVECTOR_IMAGE MSRV CARGO_MSRV MDBOOK_VERSION \
+for name in PG_IMAGE OS_IMAGE MYSQL_IMAGE MSRV CARGO_MSRV MDBOOK_VERSION \
   TITLE_PATTERN AUDIT_CMD COMPAT_PG15_IMAGE COMPAT_PG_IMAGE \
   COMPAT_TIMESCALE_IMAGE COMPAT_SUPABASE_IMAGE COMPAT_OS_IMAGE COMPAT_OS3_IMAGE COMPAT_QUORIX_IMAGE \
-  COMPAT_ES_IMAGE COMPAT_MEILI_IMAGE COMPAT_QDRANT_IMAGE COMPAT_MYSQL_IMAGE \
+  COMPAT_ES_IMAGE COMPAT_MYSQL_IMAGE \
   COMPAT_MARIADB_1 COMPAT_MARIADB_2; do
   eval "value=\${$name}"
   [ -n "$value" ] || { echo "could not read $name out of the workflow files" >&2; exit 2; }
@@ -217,28 +206,19 @@ cell_use() {
     # 0 means "Docker, pick one": probing for a free port and then binding it
     # leaves a window in which the cell beside this one binds the same port.
     CELL_PG_PORT=0
-    CELL_PGSINK_PORT=0
     CELL_OS_PORT=0
     CELL_ES_PORT=0
-    CELL_MEILI_PORT=0
-    CELL_QDRANT_PORT=0
     CELL_MYSQL_PORT=0
   else
     CELL=$CELL_BASE
     CELL_PG_PORT=$COMPAT_PG_PORT
-    CELL_PGSINK_PORT=$COMPAT_PGSINK_PORT
     CELL_OS_PORT=$COMPAT_OS_PORT
     CELL_ES_PORT=$COMPAT_ES_PORT
-    CELL_MEILI_PORT=$COMPAT_MEILI_PORT
-    CELL_QDRANT_PORT=$COMPAT_QDRANT_PORT
     CELL_MYSQL_PORT=$COMPAT_MYSQL_PORT
   fi
   CELL_PG=$CELL-postgres
-  CELL_PGSINK=$CELL-postgres-sink
   CELL_OS=$CELL-opensearch
   CELL_ES=$CELL-elasticsearch
-  CELL_MEILI=$CELL-meilisearch
-  CELL_QDRANT=$CELL-qdrant
   CELL_MYSQL=$CELL-mysql
 }
 cell_use default
@@ -513,15 +493,12 @@ pick_port_base() {
 # then stops it and starts the real one. The socket answers during the first,
 # so a seed sent then meets "the database system is shutting down".
 pg_ready() { docker exec "$1" pg_isready -h 127.0.0.1 -U postgres -d sourcedb; }
-pgsink_ready() { docker exec "$1" pg_isready -h 127.0.0.1 -U postgres -d targetdb; }
 os_green() { curl -s "$1/_cluster/health" | grep -q green; }
 # The dev stack's OpenSearch is a single node that outlives one run, so an index
 # left behind with a replica keeps the cluster yellow for good. This is the
 # healthcheck dev/docker-compose.yml uses; a throwaway cell still waits on green.
 os_ready() { curl -s "$1/_cluster/health" | grep -q '"status":"\(green\|yellow\)"'; }
 es_yellow() { curl -sf "$1/_cluster/health?wait_for_status=yellow"; }
-meili_up() { curl -s "$1/health" | grep -q available; }
-qdrant_up() { curl -s -H "api-key: $QDRANT_E2E_KEY" "$1/healthz" | grep -q passed; }
 mysql_ready() { docker exec "$1" mysqladmin ping -h 127.0.0.1 -pmysqlpw; }
 maria_ready() { docker exec "$1" mariadb-admin ping -h 127.0.0.1 -uroot -pmysqlpw; }
 
@@ -564,18 +541,14 @@ mysql_enable_gtid() {
 # CI gets PostgreSQL and OpenSearch as service containers; locally they are the
 # dev stack, brought up here when it is not already running.
 dev_stack_up() {
-  local pg_state os_state sink_state
+  local pg_state os_state
   pg_state=$(container_state dev-postgres-1)
   os_state=$(container_state dev-opensearch-1)
-  sink_state=$(container_state dev-postgres-sink-1)
-  if [ "$pg_state" != "running" ] || [ "$os_state" != "running" ] ||
-    [ "$sink_state" != "running" ]; then
-    echo "bringing up dev/docker-compose.yml ($PG_IMAGE + $OS_IMAGE + $PGVECTOR_IMAGE)"
+  if [ "$pg_state" != "running" ] || [ "$os_state" != "running" ]; then
+    echo "bringing up dev/docker-compose.yml ($PG_IMAGE + $OS_IMAGE)"
     docker compose -f dev/docker-compose.yml up -d || return 1
   fi
   wait_for_container dev-postgres-1 "PostgreSQL" 60 pg_ready dev-postgres-1 || return 1
-  wait_for_container dev-postgres-sink-1 "the PostgreSQL target" 60 \
-    pgsink_ready dev-postgres-sink-1 || return 1
   wait_for_container dev-opensearch-1 "OpenSearch" 60 os_ready http://localhost:9200 || return 1
   docker exec -i dev-postgres-1 psql -U postgres -d sourcedb < dev/seed.sql || return 1
 }
@@ -683,23 +656,6 @@ job_e2e_multi_source() {
   mysql_stack_up || return 1
   release_build || return 1
   E2E_LOG=$RUN_DIR/e2e-multi-source-pipeline.log ./dev/e2e-multi-source.sh || return 1
-}
-
-# PostgreSQL on both ends: the dev stack's source, and the pgvector database
-# beside it that stands in for a PostgreSQL target.
-job_e2e_postgres_sink() {
-  if [ "$ISOLATED" = 1 ]; then
-    cell_start "$CELL_PG" "$CELL_PGSINK" || return 1
-    cell_postgres "$PG_IMAGE" || return 1
-    cell_postgres_sink "$PGVECTOR_IMAGE" || return 1
-    PG_CONTAINER=$CELL_PG PG_PORT=$CELL_PG_PORT \
-      SINK_CONTAINER=$CELL_PGSINK SINK_PORT=$CELL_PGSINK_PORT \
-      E2E_LOG=$RUN_DIR/e2e-postgres-sink-pipeline.log ./dev/e2e-postgres-sink.sh || return 1
-    return 0
-  fi
-  dev_stack_up || return 1
-  release_build || return 1
-  E2E_LOG=$RUN_DIR/e2e-postgres-sink-pipeline.log ./dev/e2e-postgres-sink.sh || return 1
 }
 
 job_docker() {
@@ -817,17 +773,6 @@ cell_postgres() {
   docker exec -i "$CELL_PG" psql -U postgres -d sourcedb < dev/seed.sql || return 1
 }
 
-# A PostgreSQL in the *target* role: no replication settings, since nothing
-# streams out of it, and a database named for what it is.
-cell_postgres_sink() {
-  docker run -d --name "$CELL_PGSINK" -p "$CELL_PGSINK_PORT:5432" \
-    -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
-    -e POSTGRES_DB=targetdb "$1" > /dev/null || return 1
-  CELL_PGSINK_PORT=$(published_port "$CELL_PGSINK" 5432)
-  wait_for_container "$CELL_PGSINK" "the PostgreSQL target" 90 \
-    pgsink_ready "$CELL_PGSINK" || return 1
-}
-
 # Seeded the way ci.yml and compat.yml seed a service container: the user the
 # suite connects as, GTIDs on, and dev/mysql-seed.sql.
 cell_mysql() {
@@ -866,15 +811,6 @@ cell_elasticsearch() {
   CELL_ES_URL="http://localhost:$CELL_ES_PORT"
   # not "green": a single-node Elasticsearch leaves every replica unassigned
   wait_for_container "$CELL_ES" "Elasticsearch" 90 es_yellow "$CELL_ES_URL" || return 1
-}
-
-cell_meilisearch() {
-  docker run -d --name "$CELL_MEILI" -p "$CELL_MEILI_PORT:7700" \
-    -e MEILI_MASTER_KEY="$MEILI_E2E_KEY" -e MEILI_ENV=development \
-    "$1" > /dev/null || return 1
-  CELL_MEILI_PORT=$(published_port "$CELL_MEILI" 7700)
-  CELL_MEILI_URL="http://localhost:$CELL_MEILI_PORT"
-  wait_for_container "$CELL_MEILI" "Meilisearch" 60 meili_up "$CELL_MEILI_URL" || return 1
 }
 
 job_compat_postgres15() {
@@ -930,43 +866,14 @@ job_compat_elasticsearch() {
     E2E_LOG=$RUN_DIR/compat-elasticsearch-pipeline.log ./dev/e2e-test.sh || return 1
 }
 
-job_compat_meilisearch() {
-  cell_start "$CELL_PG" "$CELL_MEILI" || return 1
-  cell_meilisearch "$COMPAT_MEILI_IMAGE" || return 1
-  cell_postgres "$COMPAT_PG_IMAGE" || return 1
-  # Meilisearch has no mappings, no joins and no per-row indices, so the full
-  # suite cannot run against it; this is what it does support.
-  PG_CONTAINER=$CELL_PG PG_PORT=$CELL_PG_PORT \
-    MEILI_URL=$CELL_MEILI_URL MEILI_MASTER_KEY=$MEILI_E2E_KEY \
-    E2E_LOG=$RUN_DIR/compat-meilisearch-pipeline.log ./dev/e2e-meili-smoke.sh || return 1
-}
-
-# The two targets whose cells run a prebuilt binary answer the conformance kit
-# here instead, in one `cargo test` beside both containers: a section inside
-# each cell would compile the workspace twice for what compiles once. No
-# source database and no binary — the kit talks to the sinks directly.
+# Elasticsearch answers the conformance kit here rather than inside its cell:
+# the kit is a cargo test and that cell runs a prebuilt binary. No source
+# database and no binary — the kit talks to the sink directly.
 job_compat_conformance_kit() {
-  cell_containers "$CELL_ES" "$CELL_MEILI"
+  cell_containers "$CELL_ES"
   cell_elasticsearch "$COMPAT_ES_IMAGE" || return 1
-  cell_meilisearch "$COMPAT_MEILI_IMAGE" || return 1
   PG2OSYNC_TEST_ES_URL=$CELL_ES_URL \
-    PG2OSYNC_TEST_MEILI_URL=$CELL_MEILI_URL PG2OSYNC_TEST_MEILI_KEY=$MEILI_E2E_KEY \
     cargo test --locked -p pg2osync-sink --test conformance || return 1
-}
-
-job_compat_qdrant() {
-  cell_start "$CELL_PG" "$CELL_QDRANT" || return 1
-  docker run -d --name "$CELL_QDRANT" -p "$CELL_QDRANT_PORT:6333" \
-    -e QDRANT__SERVICE__API_KEY="$QDRANT_E2E_KEY" \
-    "$COMPAT_QDRANT_IMAGE" > /dev/null || return 1
-  CELL_QDRANT_PORT=$(published_port "$CELL_QDRANT" 6333)
-  wait_for_container "$CELL_QDRANT" "Qdrant" 60 qdrant_up "http://localhost:$CELL_QDRANT_PORT" || return 1
-  cell_postgres "$COMPAT_PG_IMAGE" || return 1
-  # Qdrant has no mappings, no joins and no per-row collections, so the full
-  # suite cannot run against it; this is what it does support.
-  PG_CONTAINER=$CELL_PG PG_PORT=$CELL_PG_PORT \
-    QDRANT_URL="http://localhost:$CELL_QDRANT_PORT" QDRANT_API_KEY="$QDRANT_E2E_KEY" \
-    E2E_LOG=$RUN_DIR/compat-qdrant-pipeline.log ./dev/e2e-qdrant.sh || return 1
 }
 
 job_compat_mysql84() {
@@ -1044,14 +951,12 @@ note "audit       $AUDIT_CMD ($AUDIT_WF) — $AUDIT_REASON"
 note "matrix      $([ "$MATRIX_ON" = 1 ] && echo on || echo off) — $MATRIX_REASON"
 if [ "$MATRIX_ON" = 1 ]; then
   note "  images    $COMPAT_PG15_IMAGE, $COMPAT_PG_IMAGE, $COMPAT_TIMESCALE_IMAGE,"
-  note "            $COMPAT_SUPABASE_IMAGE, $COMPAT_OS3_IMAGE, $COMPAT_QUORIX_IMAGE, $COMPAT_ES_IMAGE, $COMPAT_MEILI_IMAGE,"
-  note "            $COMPAT_QDRANT_IMAGE, $COMPAT_MYSQL_IMAGE, $COMPAT_MARIADB_1,"
-  note "            $COMPAT_MARIADB_2"
+  note "            $COMPAT_SUPABASE_IMAGE, $COMPAT_OS3_IMAGE, $COMPAT_QUORIX_IMAGE, $COMPAT_ES_IMAGE,"
+  note "            $COMPAT_MYSQL_IMAGE, $COMPAT_MARIADB_1, $COMPAT_MARIADB_2"
   if [ "$ISOLATED" = 1 ]; then
     note "  ports     assigned by Docker"
   else
     note "  ports     postgres $COMPAT_PG_PORT, opensearch $COMPAT_OS_PORT, elasticsearch $COMPAT_ES_PORT,"
-    note "            meilisearch $COMPAT_MEILI_PORT, qdrant $COMPAT_QDRANT_PORT,"
     note "            mysql/mariadb $COMPAT_MYSQL_PORT"
   fi
 fi
@@ -1059,7 +964,7 @@ if [ "$FAST" = 1 ]; then
   warn "--fast: the e2e suites, the image build and the matrix are skipped."
   warn "It is a quick loop, not the definition of done. Run the whole script"
   warn "before you push, or CI finds what this one did not look at."
-  SKIP="$SKIP e2e-postgres e2e-mysql e2e-multi-source e2e-postgres-sink docker"
+  SKIP="$SKIP e2e-postgres e2e-mysql e2e-multi-source docker"
 fi
 if [ "$MATRIX" = never ]; then
   warn "--no-matrix: the compatibility cells are skipped. If they would have run,"
@@ -1072,7 +977,6 @@ run_job msrv "minimum supported Rust version"
 run_job e2e-postgres "e2e PostgreSQL to OpenSearch"
 run_job e2e-mysql "e2e MySQL to OpenSearch"
 run_job e2e-multi-source "e2e several sources in one process"
-run_job e2e-postgres-sink "e2e PostgreSQL to pgvector"
 run_job docker "container image builds"
 run_job helm "helm chart lints"
 run_job docs "the book builds"
@@ -1088,8 +992,6 @@ compat-supabase|Supabase PostgreSQL to OpenSearch|compat-derived
 compat-opensearch3|PostgreSQL 17 to OpenSearch 3|compat-opensearch3
 compat-quorix|PostgreSQL 17 to Quorix|compat-quorix
 compat-elasticsearch|PostgreSQL 17 to Elasticsearch|compat-elasticsearch
-compat-meilisearch|PostgreSQL 17 to Meilisearch|compat-meilisearch
-compat-qdrant|PostgreSQL 17 to Qdrant|compat-qdrant
 compat-conformance-kit|sink conformance kit|conformance-kit
 compat-mysql84|MySQL 8.4 to OpenSearch|compat-mysql
 compat-mariadb106|MariaDB 10.6 to OpenSearch|compat-mariadb

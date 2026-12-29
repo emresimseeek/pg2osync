@@ -313,9 +313,7 @@ A slot can be invalidated by `max_slot_wal_keep_size`, PostgreSQL 18's
    the owned `indices` set is rebuilt from the resolved configuration (keeping
    previously recorded concrete names as a union if any non-glob name cannot
    resolve); during a run it only grows. `run`, `resnapshot`, and `reindex` all
-   wire the same claimer via `attach_writing_sink`. On non-versioned targets
-   (Qdrant, Meilisearch), continuity loss stops immediately and prints the
-   rebuild command. Set `auto_recover_lost_slot = false` under `[source]` to
+   wire the same claimer via `attach_writing_sink`. Set `auto_recover_lost_slot = false` under `[source]` to
    stop on invalidated slots for manual inspection instead.
 3. If automatic recovery is disabled, blocked, or the role lacks permission to
    drop or recreate the slot, `pg2osync` halts instead of retrying forever. Run

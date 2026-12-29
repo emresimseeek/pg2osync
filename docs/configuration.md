@@ -54,7 +54,7 @@ startup. Secrets never appear in logs or error messages.
 | `poll_interval_secs` | `30` | Poll mode: seconds between cycles |
 | `poll_page_size` | `5000` | Poll mode: rows per table per page |
 | `poll_overlap_secs` | `5` | Poll mode: seconds to rewind temporal (`timestamp`/`timestamptz`) watermarks each cycle. Covers late-committing transactions within that window only; rows committing later with an older timestamp, clock skew, and hard deletes are not covered. Poll mode loads the full table via `to_jsonb` at every start and keeps no durable watermark |
-| `auto_recover_lost_slot` | `true` | PostgreSQL WAL mode: when `false`, stops on an invalidated slot (`wal_status = 'lost'` or `invalidation_reason` set) instead of replacing it. When `true`, continuity loss (invalidated/missing slot, timeline change, publication change, or re-added table into a non-empty index) bumps `generation` and `version_base`, recreates the slot, reloads into the live index, and runs a version-border sweep (`_version < version_base` with `if_seq_no`/`if_primary_term`), capped at once per 24 hours for continuity losses. Non-versioned targets (Qdrant, Meilisearch) stop and print the rebuild command |
+| `auto_recover_lost_slot` | `true` | PostgreSQL WAL mode: when `false`, stops on an invalidated slot (`wal_status = 'lost'` or `invalidation_reason` set) instead of replacing it. When `true`, continuity loss (invalidated/missing slot, timeline change, publication change, or re-added table into a non-empty index) bumps `generation` and `version_base`, recreates the slot, reloads into the live index, and runs a version-border sweep (`_version < version_base` with `if_seq_no`/`if_primary_term`), capped at once per 24 hours for continuity losses |
 | `slot_failover` | unset | PostgreSQL 17+: explicit `failover` property when creating or recreating the logical replication slot. When unset, recreating an invalidated slot preserves its previous `failover` value |
 | `lock_timeout_ms` | `5000` | PostgreSQL SQL connections: `lock_timeout` in ms (`0` disables) |
 | `statement_timeout_ms` | `30000` | PostgreSQL SQL connections: `statement_timeout` in ms (`0` disables; always `0` on `COPY` readers) |
@@ -137,35 +137,13 @@ It re-reads rows whose timestamp column advanced since the last cycle.
 
 | Option | Default | Description |
 |---|---|---|
-| `flavor` | `"opensearch"` | `"opensearch"`, `"elasticsearch"`, `"meilisearch"`, `"postgres"` or `"qdrant"` |
-| `url` / `url_env` | *(one required)* | Base URL, e.g. `http://localhost:9200`; for `postgres` a connection string, which carries a password and therefore belongs in `url_env` |
+| `flavor` | `"opensearch"` | `"opensearch"` (also used for Quorix) or `"elasticsearch"` |
+| `url` / `url_env` | *(one required)* | Base URL, e.g. `http://localhost:9200` |
 | `username` | — | Basic-auth user |
 | `password` / `password_env` | — | Basic-auth password |
-| `api_key_env` | — | Elasticsearch API key, Meilisearch master key, or Qdrant API key |
+| `api_key_env` | — | Elasticsearch API key |
 | `tls_verify` | `true` | Only disable for self-signed development certificates |
-| `state_dir` | `./.pg2osync-state` | Meilisearch only: directory for the checkpoint file |
 | `require_alias` | `false` | Refuse any write whose target is an index rather than an alias — see [Rebuilding an index](#rebuilding-an-index) |
-
-Meilisearch has no place to store an arbitrary document, so its checkpoint is a
-local file. Give that directory persistent storage, or a restart re-runs the
-initial load.
-
-A `postgres` target is a pgvector-equipped database used as a search backend:
-each section writes one table, the operator declares that table's DDL through
-`mapping_file`, and the checkpoint lives in a state table of the target
-database. It is not database replication — no schema is mirrored and no DDL is
-propagated. Everything it refuses, and why, is in
-[the PostgreSQL sink page](sinks/postgresql.md). TLS follows `sslmode` in the
-connection string, the way `[source]` reads it.
-
-A `qdrant` target is a vector database used the same way: each section writes
-one collection, the operator declares that collection through `mapping_file` —
-the JSON of `PUT /collections/<name>` — and the checkpoint lives in a state
-collection of the target. A document field named after one of the collection's
-*named vectors* becomes that vector; everything else becomes payload. Point ids
-are `u64` or UUID only, so a document id becomes a UUIDv5 and the id itself is
-kept in the `_pg2osync_id` payload field. Everything it refuses, and why, is in
-[the Qdrant sink page](sinks/qdrant.md).
 
 ## `[sync.<key>]`
 
@@ -391,8 +369,6 @@ and the document is then in the old index.
   partway, and running `reconcile --delete` again finishes it.
 - **`switch-alias` and `reindex` need the section's `alias`,** below.
   `resnapshot` works without it.
-- **Meilisearch, PostgreSQL and Qdrant refuse a template** at startup: none of
-  them can say what a name a row renders should be created with.
 - **Bulk-load settings are not relaxed** for a templated index. An index
   created during the initial load takes the target's defaults.
 
@@ -497,16 +473,12 @@ rollback — one alias flip away.
   default) before creating a new lease. A truly new stream with no lease and
   no checkpoint starts at once. A new instance acquires, renews, and releases
   the lease with compare-and-swap
-  (`op_type=create` / `if_seq_no` / `if_primary_term` on OpenSearch, Quorix, and
-  Elasticsearch; `INSERT ... ON CONFLICT DO NOTHING` and `UPDATE/DELETE ...
-  WHERE` on PostgreSQL): if another run holds the lease, it stays not-ready
+  (`op_type=create` / `if_seq_no` / `if_primary_term` on OpenSearch, Quorix and
+  Elasticsearch): if another run holds the lease, it stays not-ready
   (`503 lease_waiting`, `pg2osync_lease_waiting = 1`) and writes nothing until
   the other run's counter has not moved for `18s` (at the `5s` default),
   measured on the new instance's own monotonic clock so clock skew does not
-  matter. Qdrant (pinned at v1.15.1, which predates `update_filter` in v1.16
-  and `update_mode` in v1.17) and Meilisearch (local file lease) have no
-  atomic conditional update: **run exactly one instance** against those
-  targets; the lease check only reduces the risk of overlap. A running writer
+  matter. A running writer
   tries each renewal with a 2s timeout and 1s retry delay and fences writes if
   its lease cannot be renewed within three intervals (15s by default),
   including immediately on wake-up after a process pause. In-flight requests
@@ -522,11 +494,7 @@ rollback — one alias flip away.
   retrying forever. There is no `--force`. Remaining limit: an HTTP write
   already in flight before a pause or network partition can still land after
   the lease window passes, because targets do not enforce server-side fencing
-  tokens; on OpenSearch, Quorix, Elasticsearch, and PostgreSQL external
-  versions still reject older writes, whereas Qdrant and Meilisearch overwrite
-  unconditionally. On targets without
-  external document versions (Meilisearch, Qdrant), `resnapshot` also refuses
-  to run while the pipeline's lease is moving.
+  tokens; external versions still reject older writes.
 - **`switch-alias` makes the same lease check** before it moves anything, for
   the stream its config names, because a pipeline of that stream still running
   from the config before a rebuild keeps writing the index the alias leaves.
@@ -547,13 +515,6 @@ rollback — one alias flip away.
   [Aliases for per-row indices](#aliases-for-per-row-indices).
 - **Refused for** a [shared](#sharing-an-index) index or a join pair, a [fanned](#fan-out)
   table, and an `--alias` equal to the index the section already writes to.
-- **On Meilisearch the alias *is* the index,** so `--alias` there must be the
-  name the section already writes to and every other value is refused. There is
-  no alias namespace on that target; the rebuilt index is swapped into the live
-  name with `POST /swap-indexes` instead, which is atomic in the same way. Two
-  things differ afterwards: no config edit is needed, only the restart, and it
-  is `<index>-<unix seconds>` that ends up holding the documents from before the
-  rebuild — see [the Meilisearch sink](sinks/meilisearch.md#rebuilding-an-index).
 - **A live cutover with a freshness gap of seconds is still two instances,**
   as [operations.md](operations.md) describes: the new instance is stopped only
   for the switch. A rebuild trades the longer gap for one command.
@@ -595,11 +556,10 @@ config rather than by a halted pipeline an hour later:
 ✓ require_alias: every configured index is an alias
 ```
 
-Two configurations are refused outright rather than left to fail per write:
-Meilisearch, which has no alias namespace at all — the live name there *is* an
-index uid — and a [templated](#per-row-indices) index. A templated section's
-`alias` puts an alias on each index as it is created, but the stream writes
-to the concrete name a row renders, never through the alias.
+A [templated](#per-row-indices) index is refused outright rather than left to
+fail per write. A templated section's `alias` puts an alias on each index as
+it is created, but the stream writes to the concrete name a row renders, never
+through the alias.
 
 The target enforces the flag on writes that create or replace a document.
 A delete against a plain index is not refused by either engine, so the option
@@ -825,7 +785,7 @@ shard.
   per element and per shard, so a `"7,12,31"` that becomes `"7,31"` deletes
   exactly `note-{id}-12`, on the shard it was on — no rebuild.
 - `parent = "{element}"` on a section without `fan_out` is refused, as is
-  `fan_out` with a column parent, and `join` against Meilisearch.
+  `fan_out` with a column parent.
 
 ### Transforms
 
@@ -1187,17 +1147,6 @@ index is then created without a body and your template applies. Configuring
 both means the creation body wins and the template is ignored for these
 indices.
 
-Meilisearch has no field types to declare; `mapping_file` is refused for that
-target rather than ignored.
-
-For a `postgres` target the file is SQL rather than JSON, and it is required:
-what an index mapping is to OpenSearch, the `CREATE TABLE` is there. See
-[the PostgreSQL sink page](sinks/postgresql.md).
-
-For a `qdrant` target it is required too, and it is the JSON body of
-`PUT /collections/<name>` — the named vectors, their size and their distance.
-See [the Qdrant sink page](sinks/qdrant.md).
-
 ### Ingest pipelines
 
 A vector field is the one thing a mapping can declare that no row can fill:
@@ -1254,9 +1203,6 @@ the index:
   record kept by `on_permanent_rejection = "quarantine"` stores the pipeline
   with the operation, so `pg2osync rejects --replay` submits it the way it
   was first submitted, and the document does not land without its vector.
-
-Meilisearch has no ingest pipelines; `pipeline` is refused for that target at
-config load rather than ignored.
 
 ### Nested children
 
@@ -1780,8 +1726,7 @@ names a parent no other section provides; a child with `mapping_file`;
 `fan_out` together with `join` other than as an
 [element parent](#fanned-elements-as-join-parents); a `parent = "{element}"`
 on a section that does not fan out; a parent `id` naming a column outside its key;
-`join` against Meilisearch, which has no parent-child model; a `fields`
-rename, a constant, a `columns` entry or a `[[children]]` field that collides
+a `fields` rename, a constant, a `columns` entry or a `[[children]]` field that collides
 with the join field. `[[children]]` on a join child is allowed: embedding an
 array on this document and filing this document under a parent are unrelated.
 A table that is both an embedded child of another section and a section of
@@ -1843,8 +1788,7 @@ ten million.
   `id` has in poll mode.
 
 Refused at config load: `routing` together with `join`, which already routes
-a child to its parent's shard, and `routing` against Meilisearch, which
-ignores routing entirely.
+a child to its parent's shard.
 
 ## `[engine]`
 
@@ -1854,7 +1798,7 @@ Defaults are production-sane; tune only against measurements.
 |---|---|---|
 | `batch_size` | `500` | Rows per sink request |
 | `batch_max_bytes` | `10485760` | Approximate byte ceiling per request; whichever limit hits first splits the batch |
-| `write_concurrency` | `1` | Write requests open against the target at once. One at a time is what the initial load is limited by, not the source read; raising it multiplies the load on the target, and it needs a target that orders by document version, so Meilisearch and Qdrant refuse anything above 1 |
+| `write_concurrency` | `1` | Write requests open against the target at once. One at a time is what the initial load is limited by, not the source read; raising it multiplies the load on the target |
 | `load_max_rows_per_sec` | unset | Ceiling on how many rows a second the initial load, a re-snapshot and a rebuild take in. Unset means unlimited; `0` is refused. Load rows only — the stream is never held back |
 | `txn_buffer_cap_mb` | `256` | Warning threshold for one open transaction |
 | `retry_max` | `10` | Attempts per request before the pipeline stops |
@@ -1896,11 +1840,7 @@ stops the pipeline instead of skipping the document, because skipping is silent
 data loss. `on_permanent_rejection = "quarantine"` trades that for availability:
 the document is recorded with its position before the position is acknowledged,
 so nothing is lost, but the transaction it belonged to is applied without it.
-`pg2osync rejects --replay` puts it back once the mapping is fixed. The
-OpenSearch, Elasticsearch, PostgreSQL and Qdrant targets can quarantine — the
-last two in a `pg2osync_rejects` table and collection of the target;
-configuring it against Meilisearch, which has nowhere to keep a refused
-document, fails at startup.
+`pg2osync rejects --replay` puts it back once the mapping is fixed.
 
 ## `[api]`
 

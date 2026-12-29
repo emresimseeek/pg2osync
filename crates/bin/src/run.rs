@@ -172,7 +172,6 @@ pub async fn run_pipeline(
     rt: SourceRuntime,
 ) -> Result<()> {
     let sink = build_sink(&cfg, secrets.target_password.clone())?;
-    check_rejection_policy(&cfg, sink.as_ref())?;
     for note in embedded_children_with_own_section(&cfg)
         .into_iter()
         .chain(nested_amplification(&cfg))
@@ -182,7 +181,6 @@ pub async fn run_pipeline(
     let index_specs = index_specs(&cfg)?;
 
     let stream_id = cfg.stream_id();
-    crate::lease::warn_if_non_atomic(sink.as_ref(), &stream_id);
     // Deferred until read-only preflight succeeds so bad config never creates
     // metadata or acquires a lease before refusing. Both `run` and `bootstrap`
     // hold the lease while mutating the source or target.
@@ -273,50 +271,6 @@ pub fn embedded_children_with_own_section(cfg: &AppConfig) -> Vec<String> {
     notes
 }
 
-/// Refuse a configuration the target cannot honour, before the pipeline runs
-/// rather than at the first document that finds out.
-///
-/// A quarantine policy on a target that cannot record a refused document:
-/// silently falling back to halting would be defensible; silently dropping
-/// the document would not, and the difference between the two is exactly what
-/// a permissive default here would blur. Concurrent writes on a target that
-/// keeps whichever landed last. And a per-row index on a target without
-/// mappings, where nothing could create the index a row chose with the shape
-/// it should have.
-pub fn check_rejection_policy(cfg: &AppConfig, sink: &dyn Sink) -> Result<()> {
-    if matches!(
-        cfg.target.flavor.as_str(),
-        "meilisearch" | "postgres" | "qdrant"
-    ) && let Some((key, tbl)) = cfg.sync.iter().find(|(_, t)| t.is_templated())
-    {
-        bail!(
-            "[sync.{key}] index {:?} chooses an index per row, which needs a target that can \
-             create one on demand with the shape it should have, and {} cannot say what a name \
-             a row renders should be created with. Give this table a fixed index",
-            tbl.index_name(key),
-            cfg.target.flavor
-        );
-    }
-    if cfg.engine.on_permanent_rejection == pg2osync_engine::RejectionPolicy::Quarantine
-        && !sink.can_quarantine()
-    {
-        bail!(
-            "[engine] on_permanent_rejection = \"quarantine\" needs a target that can record a \
-             refused document, and {} cannot. Use \"halt\"",
-            cfg.target.flavor
-        );
-    }
-    if cfg.engine.write_concurrency > 1 && !sink.orders_by_version() {
-        bail!(
-            "[engine] write_concurrency = {} needs a target that decides between two writes of \
-             one document by their version, and {} keeps whichever landed last. Leave it at 1",
-            cfg.engine.write_concurrency,
-            cfg.target.flavor
-        );
-    }
-    Ok(())
-}
-
 /// Single wiring point for PostgreSQL writing sinks: attaches the per-process
 /// `IndexClaimer` so `run`, `resnapshot`, and `reindex` all claim concrete
 /// index names and mirror `_meta.pg2osync.version_base` before writing.
@@ -339,8 +293,6 @@ pub fn build_sink(cfg: &AppConfig, target_password: Option<String>) -> Result<Ar
         .api_key_env
         .as_ref()
         .and_then(|k| std::env::var(k).ok());
-    // A PostgreSQL target keeps its password in the URL, so the URL itself is
-    // the secret and `url_env` is how it stays out of a config file.
     let url = match &cfg.target.url_env {
         Some(key) => std::env::var(key).map_err(|_| {
             anyhow::anyhow!("target.url_env={key:?} is set but variable is missing")
@@ -364,13 +316,6 @@ pub fn build_sink(cfg: &AppConfig, target_password: Option<String>) -> Result<Ar
                 require_alias: cfg.target.require_alias,
             },
         )?),
-        "meilisearch" => Arc::new(pg2osync_sink::meilisearch::MeilisearchSink::new(
-            pg2osync_sink::meilisearch::MeilisearchSinkConfig {
-                url: url.clone(),
-                api_key: api_key.or(target_password),
-                state_dir: cfg.target.state_dir.clone(),
-            },
-        )?),
         "opensearch" => Arc::new(pg2osync_sink::OpenSearchSink::new(
             pg2osync_sink::OpenSearchSinkConfig {
                 url: url.clone(),
@@ -381,19 +326,9 @@ pub fn build_sink(cfg: &AppConfig, target_password: Option<String>) -> Result<Ar
                 require_alias: cfg.target.require_alias,
             },
         )?),
-        "postgres" => Arc::new(pg2osync_sink::postgres::PostgresSink::new(
-            pg2osync_sink::postgres::PostgresSinkConfig { url, retry },
-        )?),
-        "qdrant" => Arc::new(pg2osync_sink::qdrant::QdrantSink::new(
-            pg2osync_sink::qdrant::QdrantSinkConfig {
-                url: url.clone(),
-                api_key: api_key.or(target_password),
-                retry,
-            },
-        )?),
         other => bail!(
-            "unsupported target.flavor {other:?}; expected \"opensearch\", \
-             \"elasticsearch\", \"meilisearch\", \"postgres\" or \"qdrant\""
+            "unsupported target.flavor {other:?}; supported targets are OpenSearch, Quorix \
+             and Elasticsearch (flavor = \"opensearch\" or \"elasticsearch\")"
         ),
     };
     Ok(sink)
@@ -1851,8 +1786,7 @@ async fn run_postgres(
                             configured_tables: configured,
                             resolved_indices: None,
                             non_empty_indices,
-                            target_orders_by_version: sink.orders_by_version(),
-                            rebuild_command: rebuild_command_for(&cfg),
+                            rebuild_command: rebuild_command_for(),
                             now_epoch: now_epoch_secs(),
                         };
                         let dec_cfg = pg2osync_core::stream_state::DecisionConfig {
@@ -1998,9 +1932,8 @@ async fn run_postgres(
             sink: sink.clone(),
             nudge,
             current_position,
-            // a templated section's glob is refreshed as one: OpenSearch and
-            // Elasticsearch take a wildcard, and Meilisearch never sees a
-            // template
+            // a templated section's glob is refreshed as one: OpenSearch,
+            // Quorix and Elasticsearch take a wildcard
             indices: live.indices.subscribe(),
         },
     );
@@ -2109,15 +2042,8 @@ pub(crate) fn configured_table_indices(cfg: &AppConfig) -> Vec<(String, String)>
         .collect()
 }
 
-fn rebuild_command_for(cfg: &AppConfig) -> String {
-    match cfg.target.flavor.as_str() {
-        "qdrant" => {
-            "rebuild into a new collection and repoint readers (or drop the collection and restart)"
-                .into()
-        }
-        "meilisearch" => "clear/rebuild the Meilisearch index and restart".into(),
-        _ => "pg2osync reindex --table <table>".into(),
-    }
+fn rebuild_command_for() -> String {
+    "pg2osync reindex --table <table>".into()
 }
 
 async fn non_empty_new_indices(
@@ -2483,8 +2409,7 @@ async fn attempt_postgres(
         configured_tables: configured.clone(),
         resolved_indices: None,
         non_empty_indices,
-        target_orders_by_version: sink.orders_by_version(),
-        rebuild_command: rebuild_command_for(cfg),
+        rebuild_command: rebuild_command_for(),
         now_epoch: now_epoch_secs(),
     };
     let dec_cfg = pg2osync_core::stream_state::DecisionConfig {
@@ -4602,19 +4527,6 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("server_id nothing else uses"), "{warning}");
-    }
-
-    #[test]
-    fn an_upgrade_warning_on_a_target_whose_alias_is_the_index_names_the_index() {
-        let cfg = mysql_cfg(
-            "flavor = \"meilisearch\"\nstate_dir = \"/tmp/s\"",
-            "[sync.users]\ntable = \"shop.users\"\nindex = \"users\"\n",
-        );
-        let warning = mysql_upgrade_gap_warning(true, &cfg).expect("warns");
-        assert!(
-            warning.contains("pg2osync reindex --table shop.users --alias users"),
-            "{warning}"
-        );
     }
 
     #[test]

@@ -29,8 +29,8 @@ pub const AUTO_RECOVERY_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// raised so writes handed to the sink past the last durable checkpoint always
 /// stay strictly below the new generation's border.
 pub const BASE_MARGIN: u64 = 1u64 << 44;
-/// Maximum external document version accepted by OpenSearch, Elasticsearch,
-/// Quorix, and PostgreSQL's `bigint` `_version` column.
+/// Maximum external document version accepted by OpenSearch, Quorix and
+/// Elasticsearch.
 pub const MAX_EXTERNAL_VERSION: u64 = i64::MAX as u64;
 
 /// Single source of truth for constructing external document versions.
@@ -795,9 +795,7 @@ pub struct Observation {
     /// Target indices known to hold at least one document right now. Used only
     /// when a removed/new table joins an already-running stream (B4).
     pub non_empty_indices: Vec<String>,
-    /// False for targets without external version ordering (Qdrant, Meilisearch).
-    pub target_orders_by_version: bool,
-    /// Command printed when a non-versioned target suffers a continuity loss.
+    /// Command printed when recovery is blocked and operator rebuild is needed.
     pub rebuild_command: String,
     pub now_epoch: u64,
 }
@@ -816,7 +814,6 @@ impl Default for Observation {
             configured_tables: Vec::new(),
             resolved_indices: None,
             non_empty_indices: Vec::new(),
-            target_orders_by_version: true,
             rebuild_command: "pg2osync reindex --table <table>".into(),
             now_epoch: 0,
         }
@@ -1096,13 +1093,6 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     let mut is_continuity_loss = false;
 
     if let Some(reason) = continuity_loss {
-        if !obs.target_orders_by_version {
-            return Decision::Block {
-                reason: format!("{reason}; target does not order writes by external version"),
-                command: obs.rebuild_command.clone(),
-                is_cap: false,
-            };
-        }
         if obs.slot.lost && !cfg.auto_recover_lost_slot {
             return Decision::Block {
                 reason: format!("{reason} and auto_recover_lost_slot = false"),
@@ -1127,15 +1117,6 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     }
 
     if timeline_changed {
-        if !obs.target_orders_by_version {
-            return Decision::Block {
-                reason:
-                    "PostgreSQL timeline changed; target does not order writes by external version"
-                        .into(),
-                command: obs.rebuild_command.clone(),
-                is_cap: false,
-            };
-        }
         let (prev_tl, curr_tl) = match (&state.identity, &obs.identity) {
             (Some(p), Some(c)) => (p.timeline_id, c.timeline_id),
             _ => (0, 0),
@@ -1146,19 +1127,10 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     }
 
     if publication_changed {
-        if !obs.target_orders_by_version {
-            return Decision::Block {
-                reason: "PostgreSQL publication changed; target does not order writes by external version".into(),
-                command: obs.rebuild_command.clone(),
-                is_cap: false,
-            };
-        }
         bump_reasons.push("publication membership or identity changed".into());
     }
 
-    if let Some(reason) = readded_non_empty
-        && obs.target_orders_by_version
-    {
+    if let Some(reason) = readded_non_empty {
         bump_reasons.push(reason);
     }
 
@@ -1575,9 +1547,6 @@ mod tests {
             async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
                 Ok(())
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(&self, _: &[crate::sink::Rejection]) -> Result<(), CoreError> {
                 Ok(())
             }
@@ -1723,37 +1692,6 @@ mod tests {
     }
 
     #[test]
-    fn non_versioned_target_blocks_on_continuity_loss() {
-        let mut st = StreamState::new();
-        st.identity = Some(id("sys1", 1));
-        st.accepted_slot_lsn = Some(100);
-        st.set_table_loaded("public.a", "idx_a", 0);
-        let obs = Observation {
-            checkpoint_lsn: Some(100),
-            current_wal_lsn: Some(200),
-            identity: Some(id("sys1", 1)),
-            slot: SlotObservation {
-                exists: true,
-                lost: true,
-                reason: Some("wal_removed".into()),
-                current_lsn: Some(200),
-                ..Default::default()
-            },
-            configured_tables: tables(&[("public.a", "idx_a")]),
-            target_orders_by_version: false,
-            rebuild_command: "drop collection idx_a and restart".into(),
-            now_epoch: 1000,
-            ..Default::default()
-        };
-        match decide(&st, &obs, &DecisionConfig::default()) {
-            Decision::Block { command, .. } => {
-                assert!(command.contains("drop collection idx_a"));
-            }
-            other => panic!("expected Block, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn upgrade_from_201_only_marks_manifest_completed_tables_loaded() {
         struct MapSink(std::collections::HashMap<String, Value>);
         #[async_trait::async_trait]
@@ -1817,9 +1755,6 @@ mod tests {
             }
             async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {
                 Ok(())
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(&self, _: &[crate::sink::Rejection]) -> Result<(), CoreError> {
                 Ok(())

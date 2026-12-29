@@ -710,22 +710,6 @@ impl Sink for FencedSink {
         self.inner.switch_aliases(pairs).await
     }
 
-    fn orders_by_version(&self) -> bool {
-        self.inner.orders_by_version()
-    }
-
-    fn supports_atomic_lease(&self) -> bool {
-        self.inner.supports_atomic_lease()
-    }
-
-    fn truncates_at_a_position(&self) -> bool {
-        self.inner.truncates_at_a_position()
-    }
-
-    fn can_quarantine(&self) -> bool {
-        self.inner.can_quarantine()
-    }
-
     async fn quarantine(&self, rejected: &[Rejection]) -> Result<(), CoreError> {
         self.state.ensure_valid(self.pinned_gen).await?;
         self.inner.quarantine(rejected).await
@@ -966,18 +950,6 @@ where
     outcome
 }
 
-/// Emit one startup warning on targets that lack atomic lease CAS.
-pub(crate) fn warn_if_non_atomic(sink: &dyn Sink, stream: &StreamId) {
-    if !sink.supports_atomic_lease() {
-        tracing::warn!(
-            target: "pg2osync::lease",
-            "this target does not support atomic lease compare-and-swap for {}; \
-             run a single instance only",
-            describe(stream)
-        );
-    }
-}
-
 /// Extra state keys probed when a lease document is absent.
 ///
 /// An interrupted initial load stores progress under `load_progress_key`.
@@ -991,9 +963,8 @@ pub(crate) struct StreamStateProbe {
 /// Start refreshing `stream`'s lease every `every`, the first time at once.
 ///
 /// `sink` should be one of its own: a sink shared with the replication path
-/// can queue the refresh behind a batch — the PostgreSQL target holds one
-/// connection behind a mutex — and a refresh stuck behind a long batch would
-/// make a busy pipeline look stopped.
+/// can queue the refresh behind a long batch and make a busy pipeline look
+/// stopped.
 #[cfg(test)]
 pub(crate) fn hold(sink: Arc<dyn Sink>, stream: StreamId, every: Duration) -> Holder {
     hold_with_metrics(sink, stream, every, None)
@@ -1820,9 +1791,6 @@ pub(crate) mod tests {
         async fn health(&self) -> Result<Health, CoreError> {
             Ok(Health::Up)
         }
-        fn can_quarantine(&self) -> bool {
-            false
-        }
         async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
             Err(CoreError::Sink("no quarantine".into()))
         }
@@ -2286,9 +2254,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -2530,9 +2495,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -2732,9 +2694,6 @@ pub(crate) mod tests {
             }
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,
@@ -2940,9 +2899,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -3102,9 +3058,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -3251,9 +3204,6 @@ pub(crate) mod tests {
             }
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,
@@ -3559,9 +3509,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -3804,9 +3751,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -4016,9 +3960,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -4227,9 +4168,6 @@ pub(crate) mod tests {
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
             }
-            fn can_quarantine(&self) -> bool {
-                false
-            }
             async fn quarantine(
                 &self,
                 _: &[pg2osync_core::sink::Rejection],
@@ -4366,9 +4304,6 @@ pub(crate) mod tests {
             }
             async fn health(&self) -> Result<Health, CoreError> {
                 Ok(Health::Up)
-            }
-            fn can_quarantine(&self) -> bool {
-                false
             }
             async fn quarantine(
                 &self,
@@ -4554,9 +4489,6 @@ pub(crate) mod tests_support {
         }
         async fn health(&self) -> Result<Health, CoreError> {
             Ok(Health::Up)
-        }
-        fn can_quarantine(&self) -> bool {
-            false
         }
         async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
             Err(CoreError::Sink("no quarantine".into()))

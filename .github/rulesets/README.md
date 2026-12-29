@@ -36,7 +36,7 @@ gh api repos/emresimseeek/pg2osync/branches/main/protection \
 
 `main-branch-protection.json`
 
-- **Every change arrives by pull request.** No direct pushes, and the nine
+- **Every change arrives by pull request.** No direct pushes, and the eight
   required checks have to be green (`strict` is `false`, so a pull request does
   not have to be rebased onto `main` after unrelated merges; changes are
   verified together locally before merging). The **Docs** and **Audit**
@@ -44,7 +44,7 @@ gh api repos/emresimseeek/pg2osync/branches/main/protection \
   care about change, and a required check that never starts blocks the merge
   for ever.
 - **Required checks:** `container image builds`, `e2e MySQL to OpenSearch`,
-  `e2e PostgreSQL to OpenSearch`, `e2e PostgreSQL to pgvector`,
+  `e2e PostgreSQL to OpenSearch`,
   `e2e several sources in one process`, `fmt + clippy + unit tests`,
   `helm chart lints`, `minimum supported Rust version`, and
   `the title is a conventional commit`.

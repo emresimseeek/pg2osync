@@ -1,5 +1,4 @@
-# Local development stack: PostgreSQL (logical replication enabled), OpenSearch
-# and a pgvector database standing in for a PostgreSQL *target*.
+# Local development stack: PostgreSQL (logical replication enabled) and OpenSearch.
 # Keepable: becomes the basis of examples/docker-compose.yml later.
 
 services:
@@ -24,22 +23,6 @@ services:
       - "15432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d sourcedb"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  # A second database, as a target rather than a source: no replication
-  # settings, and pgvector on top of the same PostgreSQL the source runs.
-  postgres-sink:
-    image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: targetdb
-    ports:
-      - "15434:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d targetdb"]
       interval: 5s
       timeout: 3s
       retries: 10

@@ -19,7 +19,6 @@
       "container image builds",
       "e2e MySQL to OpenSearch",
       "e2e PostgreSQL to OpenSearch",
-      "e2e PostgreSQL to pgvector",
       "e2e several sources in one process",
       "fmt + clippy + unit tests",
       "helm chart lints",

@@ -37,14 +37,13 @@ publication = "pg2osync_pub"
 # poll_interval_secs = 30
 
 [target]
-# "opensearch" (default), "elasticsearch", "meilisearch", "postgres" or "qdrant"
+# "opensearch" (default, also used for Quorix) or "elasticsearch"
 flavor = "opensearch"
 url = "http://localhost:9200"
 username = "admin"
 password_env = "PG2OSYNC_TARGET_PASSWORD"
 tls_verify = true
-# api_key_env = "ES_API_KEY"             # Elasticsearch API key / Meilisearch key
-# state_dir = "./.pg2osync-state"        # Meilisearch checkpoint directory
+# api_key_env = "ES_API_KEY"             # Elasticsearch API key
 
 [engine]
 batch_size = 500
@@ -240,7 +239,7 @@ email = "redact"                     # "redact" -> "***", "hash" -> SHA-256 pref
 # covers it). Each index is created the first time a row lands in it, with
 # mapping_file if set. A TRUNCATE clears every index the template can render
 # (events-*), which is why the template needs a literal part. reconcile and
-# switch-alias refuse a templated table; Meilisearch refuses the template.
+# switch-alias refuse a templated table.
 # [sync.events]
 # table = "public.events"
 # index = "events-{tenant}"

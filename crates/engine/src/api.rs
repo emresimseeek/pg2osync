@@ -629,9 +629,6 @@ mod tests {
         ) -> Result<pg2osync_core::sink::Health, pg2osync_core::error::CoreError> {
             Ok(pg2osync_core::sink::Health::Up)
         }
-        fn can_quarantine(&self) -> bool {
-            false
-        }
         async fn quarantine(
             &self,
             _: &[pg2osync_core::sink::Rejection],

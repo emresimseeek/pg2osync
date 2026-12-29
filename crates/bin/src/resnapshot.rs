@@ -125,11 +125,10 @@ fn is_page_expired(err: &anyhow::Error) -> bool {
 /// Templated tables take the lease because indices created during the run can
 /// carry a different `index.gc_deletes` than any index known beforehand.
 fn resnapshot_safe_page_age(
-    orders_by_version: bool,
     is_templated: bool,
     gc_deletes: Option<std::time::Duration>,
 ) -> Option<std::time::Duration> {
-    if !orders_by_version || is_templated {
+    if is_templated {
         return None;
     }
     gc_deletes
@@ -273,19 +272,16 @@ pub async fn run_for(
         );
         Ok(())
     };
-    let gc_deletes = if sink.orders_by_version() && !is_templated {
+    let gc_deletes = if !is_templated {
         sink.index_gc_deletes(&pattern).await?
     } else {
         None
     };
-    if let Some(safe_age) =
-        resnapshot_safe_page_age(sink.orders_by_version(), is_templated, gc_deletes)
-    {
+    if let Some(safe_age) = resnapshot_safe_page_age(is_templated, gc_deletes) {
         do_resnapshot(sink, Some(PageGuard::new(safe_age))).await
     } else {
-        // Targets without delete tombstones (PostgreSQL, Meilisearch, Qdrant),
-        // templated tables, missing indices, or indices whose `index.gc_deletes`
-        // is unknown or shorter than 2s hold the stream lease.
+        // Templated tables, missing indices, or indices whose
+        // `index.gc_deletes` is unknown or shorter than 2s hold the stream lease.
         let lease_sink = run::build_sink(cfg, target_password)?;
         crate::lease::with_lease(
             sink,
@@ -595,21 +591,17 @@ mod tests {
     #[test]
     fn resnapshot_takes_lease_for_templated_and_unknown_or_short_gc_deletes() {
         assert_eq!(
-            resnapshot_safe_page_age(true, false, Some(Duration::from_secs(60))),
+            resnapshot_safe_page_age(false, Some(Duration::from_secs(60))),
             Some(Duration::from_secs(30))
         );
         assert_eq!(
-            resnapshot_safe_page_age(true, true, Some(Duration::from_secs(60))),
+            resnapshot_safe_page_age(true, Some(Duration::from_secs(60))),
             None,
             "templated tables must always hold the lease"
         );
-        assert_eq!(resnapshot_safe_page_age(true, false, None), None);
+        assert_eq!(resnapshot_safe_page_age(false, None), None);
         assert_eq!(
-            resnapshot_safe_page_age(true, false, Some(Duration::from_secs(1))),
-            None
-        );
-        assert_eq!(
-            resnapshot_safe_page_age(false, false, Some(Duration::from_secs(60))),
+            resnapshot_safe_page_age(false, Some(Duration::from_secs(1))),
             None
         );
     }
@@ -651,15 +643,5 @@ mod tests {
             is_page_expired(&err),
             "expected PAGE_EXPIRED_MARKER, got: {err}"
         );
-    }
-
-    #[test]
-    fn postgres_sink_does_not_order_by_version_for_resnapshot() {
-        let cfg = pg2osync_sink::postgres::PostgresSinkConfig {
-            url: "postgres://u:p@127.0.0.1:5432/db".into(),
-            retry: pg2osync_sink::RetryPolicy::new(1, 1, None),
-        };
-        let sink = pg2osync_sink::postgres::PostgresSink::new(cfg).expect("construct");
-        assert!(!pg2osync_core::sink::Sink::orders_by_version(&sink));
     }
 }

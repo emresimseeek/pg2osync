@@ -1,7 +1,7 @@
 # Deployment
 
-pg2osync is a single process with no local state (except the Meilisearch
-checkpoint file). One process can serve one source database or thirty; what it
+pg2osync is a single process with no local state; checkpoints live in the
+target cluster. One process can serve one source database or thirty; what it
 must never serve twice is one replication slot.
 
 > **One slot, one stream, one checkpoint.** Two processes streaming the same
@@ -148,7 +148,6 @@ Key values:
 | `command` / `args` | `[]` | Override the entrypoint, e.g. to source a file a Vault Agent rendered |
 | `extraVolumes` / `extraVolumeMounts` | `[]` | Extra mounts, e.g. a Secrets Store CSI volume |
 | `logFormat` | `text` | `json` sets `PG2OSYNC_LOG_FORMAT` on the pod, for Loki, Datadog or CloudWatch |
-| `persistence.enabled` | `false` | Enable for Meilisearch, whose checkpoint is a file |
 | `metrics.serviceMonitor.enabled` | `false` | Needs the Prometheus Operator CRDs |
 | `grafanaDashboard.enabled` | `false` | Ships `deploy/grafana/pg2osync.json` as a ConfigMap the Grafana sidecar picks up |
 | `probes.startup.failureThreshold` | `60` | 10 minutes of initial load headroom |
@@ -696,8 +695,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-# only needed for the Meilisearch state directory
-ReadWritePaths=/var/lib/pg2osync
 
 [Install]
 WantedBy=multi-user.target

@@ -429,7 +429,6 @@ pub fn classify(old: &AppConfig, new: &AppConfig) -> Plan {
             password_env,
             api_key_env,
             tls_verify,
-            state_dir,
             require_alias,
         ]
     );

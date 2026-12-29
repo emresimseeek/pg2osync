@@ -78,9 +78,6 @@ impl Sink for NoopSink {
         Ok(Health::Up)
     }
 
-    fn can_quarantine(&self) -> bool {
-        false
-    }
     async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
         Err(CoreError::Sink("no quarantine".into()))
     }
