@@ -562,9 +562,14 @@ can see.
 
 **Stop on permanent rejection, unless told to quarantine.** A document the target
 will never accept halts the pipeline by default. Skipping it would be silent data
-loss, and every later batch would widen the divergence. Halting means making no
-progress, not exiting: the attempt fails and is retried, so the position never
-passes the document and a mapping fix is picked up without a restart.
+loss, and every later batch would widen the divergence. Halting stops the source
+immediately with a typed error naming the index, document id, target error and
+`on_permanent_rejection` policy — it does **not** fail and retry the attempt,
+because retrying re-reads the source database repeatedly for a document that will
+never be accepted and buries the rejection behind `"batch channel closed"`. A
+halted source in a multi-source process leaves the other sources running; a
+single-source process exits non-zero so the supervisor surfaces the failure.
+(This replaces the earlier rule that retried halted attempts in a loop.)
 
 The cost of that default is that one malformed row stops replication for every
 table until someone edits a mapping, so `on_permanent_rejection = "quarantine"`

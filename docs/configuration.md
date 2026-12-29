@@ -1879,8 +1879,10 @@ exponential backoff. `retry_max` bounds that by attempts and
 `retry_max_elapsed_ms` bounds it by wall clock; with both set, whichever is
 reached first ends the retrying, and the error says which one it was and how
 long the request had been retried. A permanent rejection — a mapping conflict, for example —
-stops the pipeline instead of skipping the document, because skipping is silent
-data loss. `on_permanent_rejection = "quarantine"` trades that for availability:
+halts the source immediately (without retrying or re-reading the source) instead
+of skipping the document, because skipping is silent data loss. The final error
+names the index, document id, target error and `on_permanent_rejection`.
+`on_permanent_rejection = "quarantine"` trades that for availability:
 the document is recorded with its position before the position is acknowledged,
 so nothing is lost, but the transaction it belonged to is applied without it.
 `pg2osync rejects --replay` puts it back once the mapping is fixed.
