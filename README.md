@@ -38,7 +38,7 @@ docker compose -f examples/docker-compose.yml down -v
 Output: `{ "id": 1, "name": "espresso machine", "price": "249.00" }`.
 The whole configuration is [examples/quickstart/pg2osync.toml](examples/quickstart/pg2osync.toml).
 
-Against your own database, use a [release binary](https://github.com/emresimseeek/pg2osync/releases) (Linux/macOS, x86-64/arm64, with `SHA256SUMS` and SPDX SBOM) or the multi-arch container image:
+Against your own database, use a [release binary](https://github.com/emresimseeek/pg2osync/releases) (Linux, x86-64/arm64, with `SHA256SUMS` and SPDX SBOM) or the multi-arch container image:
 
 <!-- x-release-please-start-version -->
 ```sh
