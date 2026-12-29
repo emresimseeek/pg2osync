@@ -3594,6 +3594,36 @@ fn resume_generation(
     Ok(opened)
 }
 
+async fn write_mysql_load_manifest(
+    sink: &dyn Sink,
+    stream_id: &StreamId,
+    tables: &[String],
+) -> Result<()> {
+    let mut planned = tables.to_vec();
+    planned.sort();
+    planned.dedup();
+    let manifest = pg2osync_core::load::LoadManifest {
+        tables: planned,
+        finished: false,
+        generation: 0,
+    };
+    sink.write_state(
+        &pg2osync_core::load::load_manifest_key(stream_id),
+        &manifest.to_doc(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn mysql_initial_load_plan(
+    sink: &dyn Sink,
+    stream_id: &StreamId,
+    tables: &[String],
+    has_checkpoint: bool,
+) -> Result<pg2osync_core::load::LoadPlan> {
+    Ok(pg2osync_core::load::plan_load(sink, stream_id, tables, has_checkpoint).await?)
+}
+
 async fn attempt_mysql(
     live: Arc<Live>,
     source_url: Arc<str>,
@@ -3636,8 +3666,10 @@ async fn attempt_mysql(
     // across this await leaves the whole attempt future un-provably Send, and
     // the attempt is what the supervisor spawns.
     let synced_tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
-    let load_pending =
-        pg2osync_core::load::unfinished(sink.as_ref(), &stream_id, &synced_tables).await?;
+    let load_plan =
+        mysql_initial_load_plan(sink.as_ref(), &stream_id, &synced_tables, resume.is_some())
+            .await?;
+    let load_pending = !matches!(load_plan, pg2osync_core::load::LoadPlan::Complete);
     // The coordinate is a document version as well as a checkpoint, and
     // a version at the target only ever goes up. So a history that restarted —
     // RESET BINARY LOGS AND GTIDS, or a different server behind the same
@@ -3726,6 +3758,11 @@ async fn attempt_mysql(
             // else to put it, so it is persisted here, before the first chunk:
             // the load's replay argument rests on the stream resuming from a
             // position that predates every chunk, and this is what remembers it.
+            // Record the unfinished load manifest *before* persisting the first
+            // checkpoint so a halt, kill, or lost connection in chunk 0 of any
+            // table (before its own progress doc exists) still resumes the load
+            // instead of skipping unstarted tables forever.
+            write_mysql_load_manifest(sink.as_ref(), &stream_id, &synced_tables).await?;
             sink.write_checkpoint(&first_mysql_checkpoint(
                 &stream_id,
                 &file,
@@ -3818,9 +3855,21 @@ async fn attempt_mysql(
     // load would only make likelier.
     let load = async {
         let copy_tx = copy_tx.clone();
-        if resume.is_none() || load_pending {
+        let scope = match (&resume, &load_plan) {
+            (None, _) => Some(pg2osync_core::load::LoadScope::initial_load()),
+            (Some(_), pg2osync_core::load::LoadPlan::Full { generation }) => {
+                Some(pg2osync_core::load::LoadScope::initial_load().with_generation(*generation))
+            }
+            (Some(_), pg2osync_core::load::LoadPlan::Tables { tables, generation }) => Some(
+                pg2osync_core::load::LoadScope::initial_load()
+                    .with_only_tables(tables.clone())
+                    .with_generation(*generation),
+            ),
+            (Some(_), pg2osync_core::load::LoadPlan::Complete) => None,
+        };
+        if let Some(scope) = scope {
             let admitted = src_cfg.tables.snapshot();
-            let scope = pg2osync_core::load::LoadScope::initial_load()
+            let scope = scope
                 .with_marks(marks.clone())
                 .with_table_filters(table_filters(cfg)?);
             // as on PostgreSQL: the stream is already running, and the state
@@ -6558,5 +6607,334 @@ parent = "{element}"
             "attempt 1's healthy stream error must reset the streak (without reset it gives up at 3)"
         );
         assert!(format!("{err4:#}").contains("giving up after 3 consecutive source failures"));
+    }
+
+    struct MemoryStateSink {
+        checkpoint: std::sync::Mutex<Option<Checkpoint>>,
+        state: std::sync::Mutex<HashMap<String, serde_json::Value>>,
+    }
+
+    impl MemoryStateSink {
+        fn new() -> Self {
+            Self {
+                checkpoint: std::sync::Mutex::new(None),
+                state: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Sink for MemoryStateSink {
+        async fn ensure_ready(&self, _: &[IndexSpec]) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn get_documents(
+            &self,
+            _: &str,
+            _: &[(String, Option<String>)],
+        ) -> Result<Vec<Option<serde_json::Value>>, pg2osync_core::CoreError> {
+            Ok(vec![])
+        }
+        async fn write(
+            &self,
+            batch: Vec<pg2osync_core::sink::LsnOp>,
+        ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+            Ok(pg2osync_core::sink::SinkAck::written(
+                batch.last().and_then(|op| op.position.clone()),
+            ))
+        }
+        async fn truncate_index(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<(&str, &str)>,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn write_checkpoint(&self, cp: &Checkpoint) -> Result<(), pg2osync_core::CoreError> {
+            *self.checkpoint.lock().unwrap() = Some(cp.clone());
+            Ok(())
+        }
+        async fn read_checkpoint(
+            &self,
+            _: &StreamId,
+        ) -> Result<Option<Checkpoint>, pg2osync_core::CoreError> {
+            Ok(self.checkpoint.lock().unwrap().clone())
+        }
+        async fn write_lease(
+            &self,
+            _: &pg2osync_core::checkpoint::Lease,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn read_lease(
+            &self,
+            _: &StreamId,
+        ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError> {
+            Ok(None)
+        }
+        async fn clear_lease(&self, _: &StreamId) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn health(&self) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+            Ok(pg2osync_core::sink::Health::Up)
+        }
+        async fn quarantine(
+            &self,
+            _: &[pg2osync_core::sink::Rejection],
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn list_rejects(
+            &self,
+            _: usize,
+        ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+        {
+            Ok((vec![], 0))
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            pg2osync_core::CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError> {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &StreamId,
+            r: &str,
+        ) -> Result<bool, pg2osync_core::CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
+        fn set_write_guard(&self, _: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(
+            &self,
+            key: &str,
+        ) -> Result<Option<serde_json::Value>, pg2osync_core::CoreError> {
+            Ok(self.state.lock().unwrap().get(key).cloned())
+        }
+        async fn write_state(
+            &self,
+            key: &str,
+            doc: &serde_json::Value,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            self.state
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), doc.clone());
+            Ok(())
+        }
+        async fn clear_state(&self, key: &str) -> Result<(), pg2osync_core::CoreError> {
+            self.state.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::CoreError> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::CoreError> {
+            Ok(vec![])
+        }
+        async fn write_index_version_base(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<(), pg2osync_core::CoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mysql_restart_after_chunk0_failure_must_not_skip_unstarted_tables() {
+        use pg2osync_core::load::{
+            LoadCursor, LoadManifest, LoadPlan, LoadProgress, load_manifest_key, load_progress_key,
+        };
+        let stream_id = StreamId {
+            source: "mysql".into(),
+            stream: "srv1".into(),
+            publication: "binlog".into(),
+        };
+        for tables in [
+            vec!["db.a".to_string(), "db.b".to_string()],
+            vec!["db.a".to_string(), "db.b".to_string(), "db.c".to_string()],
+        ] {
+            for cause in ["halt", "kill", "lost_connection"] {
+                // Case 1: table 1 finished, table 2 failed in chunk 0 before
+                // sink.write_state ran.
+                let sink = MemoryStateSink::new();
+                write_mysql_load_manifest(&sink, &stream_id, &tables)
+                    .await
+                    .unwrap();
+                sink.write_checkpoint(&first_mysql_checkpoint(
+                    &stream_id,
+                    "mysql-bin.000001",
+                    154,
+                    0,
+                    None,
+                ))
+                .await
+                .unwrap();
+                sink.write_state(
+                    &load_progress_key(&stream_id, &tables[0]),
+                    &LoadProgress {
+                        cursor: LoadCursor::After(vec!["10".into()]),
+                        finished: true,
+                    }
+                    .to_doc(),
+                )
+                .await
+                .unwrap();
+                let plan = mysql_initial_load_plan(&sink, &stream_id, &tables, true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    plan,
+                    LoadPlan::Full { generation: 0 },
+                    "tables={} cause={cause}: table 2 chunk 0 failure must resume load",
+                    tables.len()
+                );
+
+                // Case 2: table 1 itself failed in chunk 0 before any progress
+                // document existed.
+                let sink_t1 = MemoryStateSink::new();
+                write_mysql_load_manifest(&sink_t1, &stream_id, &tables)
+                    .await
+                    .unwrap();
+                sink_t1
+                    .write_checkpoint(&first_mysql_checkpoint(
+                        &stream_id,
+                        "mysql-bin.000001",
+                        154,
+                        0,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    mysql_initial_load_plan(&sink_t1, &stream_id, &tables, true)
+                        .await
+                        .unwrap(),
+                    LoadPlan::Full { generation: 0 },
+                    "tables={} cause={cause}: table 1 chunk 0 failure must resume load",
+                    tables.len()
+                );
+            }
+        }
+
+        let two = vec!["db.a".to_string(), "db.b".to_string()];
+        // Crash between writing the manifest and writing first_mysql_checkpoint.
+        let between = MemoryStateSink::new();
+        write_mysql_load_manifest(&between, &stream_id, &two)
+            .await
+            .unwrap();
+        assert_eq!(
+            mysql_initial_load_plan(&between, &stream_id, &two, false)
+                .await
+                .unwrap(),
+            LoadPlan::Full { generation: 0 }
+        );
+
+        // Finished manifest prevents a false reload even if a per-table doc survived.
+        let finished = MemoryStateSink::new();
+        finished
+            .write_state(
+                &load_manifest_key(&stream_id),
+                &LoadManifest {
+                    tables: two.clone(),
+                    finished: true,
+                    generation: 0,
+                }
+                .to_doc(),
+            )
+            .await
+            .unwrap();
+        finished
+            .write_state(
+                &load_progress_key(&stream_id, "db.a"),
+                &LoadProgress {
+                    cursor: LoadCursor::After(vec!["10".into()]),
+                    finished: true,
+                }
+                .to_doc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mysql_initial_load_plan(&finished, &stream_id, &two, true)
+                .await
+                .unwrap(),
+            LoadPlan::Complete
+        );
+
+        // Adding a table after a finished manifest loads only the new table.
+        let three = vec!["db.a".to_string(), "db.b".to_string(), "db.c".to_string()];
+        assert_eq!(
+            mysql_initial_load_plan(&finished, &stream_id, &three, true)
+                .await
+                .unwrap(),
+            LoadPlan::Tables {
+                tables: vec!["db.c".to_string()],
+                generation: 0,
+            }
+        );
+
+        // Upgraded 2.0.1 target with checkpoint, no manifest, and no progress docs
+        // is treated as complete (never falsely reloaded).
+        let legacy_clean = MemoryStateSink::new();
+        assert_eq!(
+            mysql_initial_load_plan(&legacy_clean, &stream_id, &two, true)
+                .await
+                .unwrap(),
+            LoadPlan::Complete
+        );
+
+        // Upgraded 2.0.1 target interrupted between tables is resumed.
+        let legacy_partial = MemoryStateSink::new();
+        legacy_partial
+            .write_state(
+                &load_progress_key(&stream_id, "db.a"),
+                &LoadProgress {
+                    cursor: LoadCursor::After(vec!["10".into()]),
+                    finished: true,
+                }
+                .to_doc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mysql_initial_load_plan(&legacy_partial, &stream_id, &two, true)
+                .await
+                .unwrap(),
+            LoadPlan::Full { generation: 0 }
+        );
     }
 }

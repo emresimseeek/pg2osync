@@ -21,7 +21,9 @@ use crate::typemap::ValueShape;
 use pg2osync_core::checkpoint::StreamId;
 use pg2osync_core::children::ChildSpec;
 use pg2osync_core::event::{ChangeEvent, RowChange, RowKind, TransactionBoundary};
-use pg2osync_core::load::{LoadCursor, LoadProgress, LoadScope, load_progress_key};
+use pg2osync_core::load::{
+    LoadCursor, LoadManifest, LoadProgress, LoadScope, load_manifest_key, load_progress_key,
+};
 use pg2osync_core::sink::Sink;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::watch;
@@ -117,6 +119,36 @@ pub async fn run_with_hooks(
     // same channel: a mark only has to be increasing, and a single sequence
     // keeps the wait condition a comparison.
     let marks = &scope.marks;
+    let write_manifest = scope.resumable && scope.only.is_none();
+    let covered_tables: Vec<String> = tables
+        .iter()
+        .map(|(s, t)| format!("{s}.{t}"))
+        .filter(|q| scope.covers(q))
+        .collect();
+    let manifest_key = load_manifest_key(stream);
+    let mut manifest_tables = if write_manifest {
+        let mut prior = Vec::new();
+        if let Some(raw) = sink.read_state(&manifest_key).await?
+            && let Some(existing) = LoadManifest::from_doc(&raw)
+            && existing.generation == scope.generation
+        {
+            prior = existing.tables;
+        }
+        for t in &covered_tables {
+            if !prior.contains(t) {
+                prior.push(t.clone());
+            }
+        }
+        let manifest = LoadManifest {
+            tables: prior.clone(),
+            finished: false,
+            generation: scope.generation,
+        };
+        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
+        prior
+    } else {
+        covered_tables.clone()
+    };
     let mut progress_keys: Vec<String> = Vec::new();
 
     for (schema, table) in tables {
@@ -322,6 +354,23 @@ pub async fn run_with_hooks(
              (~{:.0} rows/s) over {chunks} chunk(s){}",
             count as f64 / secs.max(f64::EPSILON),
             pg2osync_core::load::rate_cap_note(rate_cap));
+    }
+
+    // Mark the whole load finished before clearing per-table documents so a
+    // failed clear or an unstarted table after chunk 0 never looks complete on
+    // the next start.
+    if write_manifest {
+        for t in &covered_tables {
+            if !manifest_tables.contains(t) {
+                manifest_tables.push(t.clone());
+            }
+        }
+        let manifest = LoadManifest {
+            tables: manifest_tables,
+            finished: true,
+            generation: scope.generation,
+        };
+        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
     }
 
     // Nothing left to resume, so nothing should claim otherwise on the next
