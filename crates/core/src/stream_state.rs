@@ -295,6 +295,10 @@ pub struct StreamState {
     pub recovery_blocked: Option<String>,
     pub recovery_history: Vec<RecoveryRecord>,
     pub active_recovery: Option<ActiveRecovery>,
+    /// Tables planned for the current generation's load that have not finished
+    /// yet. Kept across restarts so a concurrent WAL row or shared index never
+    /// makes an unstarted table look newly re-added (B4).
+    pub pending_load_tables: Vec<String>,
     /// Unknown fields preserved verbatim across read/modify/write cycles.
     pub extra: Map<String, Value>,
 }
@@ -319,6 +323,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "recovery_blocked",
     "recovery_history",
     "active_recovery",
+    "pending_load_tables",
 ];
 
 impl StreamState {
@@ -337,6 +342,7 @@ impl StreamState {
             recovery_blocked: None,
             recovery_history: Vec::new(),
             active_recovery: None,
+            pending_load_tables: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -364,6 +370,7 @@ impl StreamState {
         if generation > entry.loaded_generation {
             entry.loaded_generation = generation;
         }
+        self.pending_load_tables.retain(|t| t != table);
     }
 
     pub fn tables_to_load(&self, configured: &[(String, String)]) -> Vec<String> {
@@ -469,6 +476,12 @@ impl StreamState {
         if let Some(active) = &self.active_recovery {
             obj.insert("active_recovery".into(), active.to_doc());
         }
+        if !self.pending_load_tables.is_empty() {
+            obj.insert(
+                "pending_load_tables".into(),
+                json!(self.pending_load_tables),
+            );
+        }
         Value::Object(obj)
     }
 
@@ -570,6 +583,15 @@ impl StreamState {
                 recovery_history.push(RecoveryRecord::from_doc(item)?);
             }
         }
+        let pending_load_tables = obj
+            .get("pending_load_tables")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let mut extra = Map::new();
         for (k, v) in obj {
             if !KNOWN_FIELDS.contains(&k.as_str()) {
@@ -599,6 +621,7 @@ impl StreamState {
                 .map(str::to_string),
             recovery_history,
             active_recovery,
+            pending_load_tables,
             extra,
         })
     }
@@ -915,7 +938,13 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     let before_sweeps = next.sweeps_due.len();
     next.sweeps_due
         .retain(|t, _| configured_set.contains(t.as_str()));
-    if next.tables.len() != before_len || next.sweeps_due.len() != before_sweeps {
+    let before_pending = next.pending_load_tables.len();
+    next.pending_load_tables
+        .retain(|t| configured_set.contains(t.as_str()));
+    if next.tables.len() != before_len
+        || next.sweeps_due.len() != before_sweeps
+        || next.pending_load_tables.len() != before_pending
+    {
         state_changed = true;
     }
 
@@ -943,6 +972,13 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
             state_changed = true;
         }
         let tables_to_load = next.tables_to_load(&obs.configured_tables);
+        let mut planned = tables_to_load.clone();
+        planned.sort();
+        planned.dedup();
+        if next.pending_load_tables != planned {
+            next.pending_load_tables = planned;
+            state_changed = true;
+        }
         if next.recovery_blocked.take().is_some() {
             state_changed = true;
         }
@@ -1083,17 +1119,23 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
         None
     };
 
-    // Tables from an unfinished initial load (generation 0 with no table
-    // marked loaded yet) or an active recovery generation are not newly
-    // re-added (B4): a concurrent stream row or shared index can make them
-    // non-empty before their own load progress document exists.
-    let initial_load_in_progress = state.generation == 0 && state.tables.is_empty();
+    // Tables from an unfinished initial load (either recorded in
+    // `pending_load_tables`, or legacy gen-0 state with no completed table yet)
+    // or an active recovery generation are not newly re-added (B4): a
+    // concurrent stream row or shared index can make them non-empty before
+    // their own load progress document exists.
+    let initial_load_in_progress =
+        state.generation == 0 && state.tables.is_empty() && state.pending_load_tables.is_empty();
     let readded_non_empty: Option<String> = if recovering_same_gen || initial_load_in_progress {
         None
     } else {
         obs.configured_tables
             .iter()
-            .find(|(t, idx)| !state.tables.contains_key(t) && obs.non_empty_indices.contains(idx))
+            .find(|(t, idx)| {
+                !state.tables.contains_key(t)
+                    && !state.pending_load_tables.contains(t)
+                    && obs.non_empty_indices.contains(idx)
+            })
             .map(|(t, idx)| format!("table {t} added into non-empty index {idx}"))
     };
 
@@ -1205,6 +1247,10 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
         if is_continuity_loss {
             next.record_continuity_loss(new_gen, obs.now_epoch);
         }
+        let mut planned = next.tables_to_load(&obs.configured_tables);
+        planned.sort();
+        planned.dedup();
+        next.pending_load_tables = planned;
         state_changed = true;
     }
 
@@ -1539,6 +1585,90 @@ mod tests {
             }
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn initial_load_with_a_done_b_failing_c_non_empty_keeps_generation_zero() {
+        let cfg = DecisionConfig::default();
+        // A finished during the initial load, B hit a rejection mid-load, and C
+        // has not started yet but already received rows from the concurrent WAL.
+        let mut st = StreamState::new();
+        st.identity = Some(id("sys1", 1));
+        st.accepted_slot_lsn = Some(100);
+        st.pending_load_tables = vec!["public.a".into(), "public.b".into(), "public.c".into()];
+        st.set_table_loaded("public.a", "idx_a", 0);
+        assert_eq!(
+            st.pending_load_tables,
+            vec!["public.b", "public.c"],
+            "finishing A removes only A from pending_load_tables"
+        );
+        // Round-trip through JSON to verify persistence and compatibility.
+        let parsed = StreamState::from_doc(&st.to_doc()).unwrap();
+        let obs = Observation {
+            checkpoint_lsn: None,
+            current_wal_lsn: Some(120),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(100, 100, 120),
+            configured_tables: tables(&[
+                ("public.a", "idx_a"),
+                ("public.b", "idx_b"),
+                ("public.c", "idx_c"),
+            ]),
+            non_empty_indices: vec!["idx_c".into()],
+            now_epoch: 1000,
+            ..Default::default()
+        };
+        match decide(&parsed, &obs, &cfg) {
+            Decision::Run {
+                next_state,
+                tables_to_load,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 0);
+                assert!(!sweep_due);
+                assert_eq!(tables_to_load, vec!["public.b", "public.c"]);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // A genuinely new table D (absent from both tables and pending_load_tables)
+        // with a non-empty index still triggers B4.
+        let obs_with_d = Observation {
+            configured_tables: tables(&[
+                ("public.a", "idx_a"),
+                ("public.b", "idx_b"),
+                ("public.c", "idx_c"),
+                ("public.d", "idx_d"),
+            ]),
+            non_empty_indices: vec!["idx_c".into(), "idx_d".into()],
+            ..obs
+        };
+        match decide(&parsed, &obs_with_d, &cfg) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 1);
+                assert!(sweep_due);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // Legacy v3 doc from 2.0.1 / main without pending_load_tables still parses.
+        let legacy = json!({
+            "schema_version": 3,
+            "generation": 0,
+            "version_base": 0,
+            "sweeps_due": {},
+        });
+        assert!(
+            StreamState::from_doc(&legacy)
+                .unwrap()
+                .pending_load_tables
+                .is_empty()
+        );
     }
 
     #[test]
