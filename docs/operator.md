@@ -57,6 +57,15 @@ second — `--pipeline-image` is pinned in `deployment.yaml`, so upgrading every
 pipeline in the namespace is one reviewed edit. A single resource can pin
 another version with `spec.image`.
 
+At startup the operator waits until `Pg2osync` appears in API discovery and
+answers a single-object `LIST` before starting its watches — using the existing
+namespaced `Role`, without reading the cluster-scoped CRD object — and sets a
+30 s watch timeout (rather than kube-rs's 290 s default) so a watch that misses
+an event recovers on the next watch within ~35 s. Resuming after a watch
+timeout does not re-list, so API server load stays at two watch requests per
+minute per watched kind (6/min total) regardless of how many `Pg2osync`
+resources exist.
+
 ## What the resource says
 
 | Field | Meaning |

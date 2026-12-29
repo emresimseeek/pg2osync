@@ -11,11 +11,13 @@ use std::time::Duration;
 use futures::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Service};
-use kube::api::{Api, DeleteParams, DynamicObject, Patch, PatchParams};
+use kube::api::{
+    Api, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
+};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Client, Resource, ResourceExt};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::crd::{Invalid, Pg2osync, Pg2osyncStatus};
 use crate::render::render_files;
@@ -146,6 +148,84 @@ fn error_policy(cr: Arc<Pg2osync>, error: &Error, _ctx: Arc<Context>) -> Action 
     Action::requeue(Duration::from_secs(30))
 }
 
+/// Server-side watch timeout in seconds. kube-rs defaults to 290 s (plus a 5 s
+/// client idle margin), so a watch that opens while a new CRD settles and
+/// misses an event stalls for nearly five minutes before the next watch picks
+/// it up. Resuming a timed-out watch does not re-list, so 30 s keeps load at
+/// two watch requests per minute per kind regardless of resource count.
+const WATCH_TIMEOUT_SECS: u32 = 30;
+const CRD_WAIT_INITIAL: Duration = Duration::from_millis(250);
+const CRD_WAIT_MAX: Duration = Duration::from_secs(5);
+/// Repeats the reason about once a minute at the longest delay: a missing
+/// permission looks the same as a definition that is not there yet, and it
+/// never goes away by itself.
+const CRD_WAIT_WARN_EVERY: u32 = 12;
+
+fn watch_config() -> watcher::Config {
+    watcher::Config::default().timeout(WATCH_TIMEOUT_SECS)
+}
+
+async fn wait_for_probe<E, F, Fut, S, SFut>(
+    mut probe: F,
+    mut sleep: S,
+    initial_delay: Duration,
+    max_delay: Duration,
+) where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    S: FnMut(Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let mut delay = initial_delay;
+    let mut failures: u32 = 0;
+    loop {
+        match probe().await {
+            Ok(()) => {
+                if failures > 0 {
+                    info!("Pg2osync CRD is served; starting controller");
+                }
+                return;
+            }
+            Err(e) => {
+                if failures == 0 {
+                    info!("waiting for Pg2osync CRD to be served: {e}");
+                } else if failures.is_multiple_of(CRD_WAIT_WARN_EVERY) {
+                    warn!("still waiting for Pg2osync CRD to be served: {e}");
+                } else {
+                    debug!("Pg2osync CRD still not served: {e}");
+                }
+                failures = failures.saturating_add(1);
+                sleep(delay).await;
+                delay = delay.saturating_mul(2).min(max_delay);
+            }
+        }
+    }
+}
+
+/// Wait until `Pg2osync` appears in discovery and answers a `LIST`, without
+/// reading cluster-scoped `CustomResourceDefinition` objects (the operator
+/// intentionally runs with a namespaced `Role`, not a `ClusterRole`).
+async fn wait_for_crd(client: &Client, crs: &Api<Pg2osync>) {
+    let gvk = GroupVersionKind::gvk(
+        &Pg2osync::group(&()),
+        &Pg2osync::version(&()),
+        &Pg2osync::kind(&()),
+    );
+    let lp = ListParams::default().limit(1);
+    wait_for_probe(
+        || async {
+            kube::discovery::pinned_kind(client, &gvk).await?;
+            crs.list(&lp).await?;
+            Ok::<(), kube::Error>(())
+        },
+        tokio::time::sleep,
+        CRD_WAIT_INITIAL,
+        CRD_WAIT_MAX,
+    )
+    .await;
+}
+
 /// Watch the namespace the operator runs in until the process is stopped.
 pub async fn run(client: Client, images: Images) -> Result<(), Error> {
     let service_monitor_available =
@@ -160,21 +240,19 @@ pub async fn run(client: Client, images: Images) -> Result<(), Error> {
         };
 
     let crs: Api<Pg2osync> = Api::default_namespaced(client.clone());
+    wait_for_crd(&client, &crs).await;
     let context = Arc::new(Context {
         client: client.clone(),
         images,
         service_monitor_available,
     });
 
-    Controller::new(crs, watcher::Config::default())
+    Controller::new(crs, watch_config())
         .owns(
             Api::<Deployment>::default_namespaced(client.clone()),
-            watcher::Config::default(),
+            watch_config(),
         )
-        .owns(
-            Api::<ConfigMap>::default_namespaced(client),
-            watcher::Config::default(),
-        )
+        .owns(Api::<ConfigMap>::default_namespaced(client), watch_config())
         .run(reconcile, error_policy, context)
         .for_each(|result| async move {
             match result {
@@ -184,4 +262,53 @@ pub async fn run(client: Client, images: Images) -> Result<(), Error> {
         })
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn watch_timeout_is_bounded_below_the_default_290_seconds() {
+        let cfg = watch_config();
+        assert!(
+            matches!(cfg.timeout, Some(secs) if secs > 0 && secs < 290),
+            "expected watch timeout below 290s default, got {:?}",
+            cfg.timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_probe_retries_with_capped_backoff_until_ready() {
+        let attempts = AtomicUsize::new(0);
+        let delays = Mutex::new(Vec::new());
+        wait_for_probe(
+            || async {
+                if attempts.fetch_add(1, Ordering::Relaxed) < 3 {
+                    Err("404 not found")
+                } else {
+                    Ok(())
+                }
+            },
+            |d| {
+                delays.lock().expect("unpoisoned").push(d);
+                std::future::ready(())
+            },
+            Duration::from_millis(250),
+            Duration::from_millis(600),
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            *delays.lock().expect("unpoisoned"),
+            vec![
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_millis(600),
+            ]
+        );
+    }
 }
