@@ -264,6 +264,9 @@ pub struct TargetConfig {
     pub api_key_env: Option<String>,
     #[serde(default = "default_true")]
     pub tls_verify: bool,
+    /// PEM bundle of private CA certificates trusted in addition to platform
+    /// roots.
+    pub sslrootcert: Option<String>,
     /// Refuse a write whose target is an index rather than an alias.
     ///
     /// Off by default because it is a claim about the deployment — that every
@@ -1099,6 +1102,9 @@ impl AppConfig {
                 "[engine] retry_max_elapsed_ms = 0 leaves no time to retry in; remove it to \
                  retry by attempt count alone"
             );
+        }
+        if let Some(sslrootcert) = &self.target.sslrootcert {
+            pg2osync_sink::validate_target_ca_file(std::path::Path::new(sslrootcert))?;
         }
         if let Some(sslmode) = &self.source.sslmode {
             pg2osync_source::tls::SslMode::parse(sslmode)
@@ -4325,5 +4331,38 @@ parent = "customer_id"
         .expect("valid");
         let err = cfg.resolve_secrets().expect_err("must fail");
         assert!(err.to_string().contains("PG2OSYNC_TEST_MISSING_VAR"));
+    }
+
+    #[test]
+    fn target_sslrootcert_rejects_missing_empty_and_non_pem_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pg2osync-cfg-ca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.pem");
+        let empty = dir.join("empty.pem");
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&garbage, b"not a pem").unwrap();
+
+        for path in [&missing, &empty, &garbage] {
+            let p = path.to_string_lossy().into_owned();
+            let toml_text = MINIMAL.replace(
+                "url = \"http://localhost:9200\"",
+                &format!("url = \"https://localhost:9200\"\nsslrootcert = \"{p}\""),
+            );
+            let err = parse(&toml_text).expect_err("broken target sslrootcert must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("sslrootcert") && msg.contains(&p),
+                "expected sslrootcert and {p}, got: {msg}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

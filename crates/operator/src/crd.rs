@@ -61,6 +61,75 @@ pub struct ConfigTree {
     /// `[[sync.x.children.children]]` blocks nested inside them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_config: Option<String>,
+    /// Override whether `spec.targetCa` injects `[target] sslrootcert` into
+    /// this entry (`false` skips injection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ca: Option<bool>,
+}
+
+fn default_ca_key() -> String {
+    "ca.crt".to_string()
+}
+
+/// Private CA certificate bundle mounted read-only into the pod and wired
+/// into `[target] sslrootcert`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetCaRef {
+    /// Secret in this namespace holding the PEM CA bundle. Mount-only: the
+    /// operator never reads Secrets, so changing the Secret requires a manual
+    /// rollout restart. Alternative to `configMapName`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_name: Option<String>,
+    /// ConfigMap in this namespace holding the PEM CA bundle. In `restart`
+    /// mode the operator watches it and updates `checksum/target-ca` on change.
+    /// Alternative to `secretName`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_map_name: Option<String>,
+    /// Key holding the PEM CA bundle.
+    #[serde(default = "default_ca_key")]
+    pub key: String,
+}
+
+impl TargetCaRef {
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match (&self.secret_name, &self.config_map_name) {
+            (Some(_), Some(_)) => {
+                return Err(Invalid(
+                    "targetCa.secretName and targetCa.configMapName are both set: set one or \
+                     the other, not both"
+                        .into(),
+                ));
+            }
+            (None, None) => {
+                return Err(Invalid(
+                    "targetCa needs either secretName or configMapName".into(),
+                ));
+            }
+            _ => {}
+        }
+        if self.secret_name.as_deref().is_some_and(str::is_empty) {
+            return Err(Invalid("targetCa.secretName must not be empty".into()));
+        }
+        if self.config_map_name.as_deref().is_some_and(str::is_empty) {
+            return Err(Invalid("targetCa.configMapName must not be empty".into()));
+        }
+        if self.key.is_empty()
+            || self.key.contains('/')
+            || self.key == "."
+            || self.key.starts_with("..")
+        {
+            return Err(Invalid(format!(
+                "targetCa.key must be a single file name not starting with '..', not {:?}",
+                self.key
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn mount_file_path(&self) -> String {
+        format!("{}/{}", crate::resources::CA_DIR, self.key)
+    }
 }
 
 /// What a change to the rendered config does to the running pod.
@@ -106,6 +175,10 @@ pub struct Pg2osyncSpec {
     /// the spec is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_refs: Vec<String>,
+    /// Private CA certificate bundle mounted read-only into the pod and wired
+    /// into `[target] sslrootcert` unless an entry sets it itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ca: Option<TargetCaRef>,
     /// Plain environment variables — never credentials.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -307,6 +380,9 @@ impl Pg2osyncSpec {
     /// The files this spec renders to, in the order `--config-dir` will read
     /// them, or the reason it renders to none.
     pub fn files(&self) -> Result<Vec<(String, &ConfigTree)>, Invalid> {
+        if let Some(target_ca) = &self.target_ca {
+            target_ca.validate()?;
+        }
         let files = match (&self.config, &self.configs) {
             (Some(_), Some(_)) => {
                 return Err(Invalid(
@@ -490,5 +566,62 @@ mod tests {
         let files = spec.files().expect("a valid spec");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "pg2osync");
+    }
+
+    #[test]
+    fn target_ca_requires_exactly_one_source_and_a_safe_key() {
+        let base = || Pg2osyncSpec {
+            config: Some(tree(serde_json::json!({ "source": { "url_env": "A" } }))),
+            ..Default::default()
+        };
+        for bad in [
+            TargetCaRef {
+                secret_name: None,
+                config_map_name: None,
+                key: "ca.crt".into(),
+            },
+            TargetCaRef {
+                secret_name: Some("s".into()),
+                config_map_name: Some("cm".into()),
+                key: "ca.crt".into(),
+            },
+            TargetCaRef {
+                secret_name: Some("".into()),
+                config_map_name: None,
+                key: "ca.crt".into(),
+            },
+            TargetCaRef {
+                secret_name: Some("s".into()),
+                config_map_name: None,
+                key: "../ca.crt".into(),
+            },
+            TargetCaRef {
+                secret_name: Some("s".into()),
+                config_map_name: None,
+                key: "..data".into(),
+            },
+            TargetCaRef {
+                secret_name: None,
+                config_map_name: Some("cm".into()),
+                key: "..hidden.crt".into(),
+            },
+            TargetCaRef {
+                secret_name: None,
+                config_map_name: Some("cm".into()),
+                key: "".into(),
+            },
+        ] {
+            let mut s = base();
+            s.target_ca = Some(bad.clone());
+            assert!(s.files().is_err(), "expected invalid targetCa: {bad:?}");
+        }
+
+        let mut ok = base();
+        ok.target_ca = Some(TargetCaRef {
+            secret_name: Some("quorix-ca".into()),
+            config_map_name: None,
+            key: "ca.crt".into(),
+        });
+        assert!(ok.files().is_ok());
     }
 }

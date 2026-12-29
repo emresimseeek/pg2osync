@@ -143,7 +143,50 @@ It re-reads rows whose timestamp column advanced since the last cycle.
 | `password` / `password_env` | — | Basic-auth password |
 | `api_key_env` | — | Elasticsearch API key |
 | `tls_verify` | `true` | Only disable for self-signed development certificates |
+| `sslrootcert` | — | PEM bundle of one or more private CA certificates (see [Target TLS](#target-tls)) |
 | `require_alias` | `false` | Refuse any write whose target is an index rather than an alias — see [Rebuilding an index](#rebuilding-an-index) |
+
+### Target TLS
+
+`tls_verify` and `sslrootcert` apply to the HTTP targets (`opensearch` /
+Quorix and `elasticsearch`). `sslrootcert` accepts a PEM file holding one or
+more CA certificates; every certificate in the file is loaded and validated, not
+only the first. Hostname verification stays enabled.
+
+- **Additive trust:** `sslrootcert` is trusted *in addition to* the platform
+  roots, not instead of them. `opensearch =2.4.0`'s `TransportBuilder` only
+  exposes `CertificateValidation::Full`, which calls `add_root_certificate`
+  (`tls_certs_merge` on `reqwest =0.13.5`); using `tls_certs_merge` on
+  Elasticsearch keeps one meaning across both. The trade-off is that the
+  verifier's existing roots (the OS store, or `SSL_CERT_FILE` / `SSL_CERT_DIR`
+  on Linux) remain trusted, so `sslrootcert` cannot pin exclusively to a
+  private CA.
+- **Interaction with `SSL_CERT_FILE` / `SSL_CERT_DIR`:** on Linux (and other
+  non-Apple, non-Android Unix targets), `reqwest =0.13.5` verifies via
+  `rustls-platform-verifier =0.7.0`, which loads platform roots through
+  `rustls-native-certs =0.8.4`. When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set,
+  `rustls-native-certs` reads those locations instead of the OS trust store.
+  Leaving `[target] sslrootcert` unset preserves that behaviour unchanged;
+  setting both trusts the union of `[target] sslrootcert` and `SSL_CERT_FILE` /
+  `SSL_CERT_DIR` (without the OS trust store).
+- **Validation:** `pg2osync validate` and startup open and parse the file (up
+  to 1 MiB) and stop if it is missing, unreadable, empty, malformed PEM, or
+  contains no certificates, naming `[target] sslrootcert` and the path. Setting
+  `sslrootcert` together with `tls_verify = false` or an `http://` URL logs a
+  warning, matching `[source]`.
+- **Connection errors:** failed target requests walk the error's `.source()`
+  chain so TLS causes such as `UnknownIssuer`, `Expired`, or `NotValidForName`
+  appear instead of only `error sending request`, with URL userinfo stripped or
+  redacted.
+- **Redirects:** Elasticsearch disables HTTP redirects (`Policy::none()`) and
+  fails on 3xx responses naming only the destination host. `opensearch =2.4.0`'s
+  `TransportBuilder` exposes no redirect policy; on a 307 redirect the host
+  answering 307 has already received the body and could forward it itself, so
+  what remains is a possible hop to plain `http://` (`https_only` defaults to
+  `false`).
+- **Renewal:** the target client is built once at startup, so a renewed CA file
+  (for example from cert-manager) takes effect on **restart** (`SIGHUP` refuses
+  changes to `[target] sslrootcert` and keeps the running client).
 
 ## `[sync.<key>]`
 

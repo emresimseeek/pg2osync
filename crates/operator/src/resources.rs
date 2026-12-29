@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
 use k8s_openapi::api::core::v1::{
     ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EnvFromSource, EnvVar,
-    EnvVarSource, HTTPGetAction, ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec,
-    Probe, ResourceRequirements, SeccompProfile, SecretEnvSource, SecurityContext, Service,
-    ServicePort, ServiceSpec, Volume, VolumeMount,
+    EnvVarSource, HTTPGetAction, KeyToPath, ObjectFieldSelector, PodSecurityContext, PodSpec,
+    PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, SecretEnvSource,
+    SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::crd::{Pg2osync, ReloadMode};
 
 pub const CONFIG_DIR: &str = "/etc/pg2osync";
+pub const CA_DIR: &str = "/etc/pg2osync-ca";
 pub const METRICS_PORT: i32 = 9100;
 pub const MANAGER: &str = "pg2osync-operator";
 
@@ -82,6 +83,16 @@ pub fn checksum(files: &BTreeMap<String, String>) -> String {
         hasher.update(body.as_bytes());
         hasher.update(b"\0");
     }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn bytes_checksum(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
     hasher
         .finalize()
         .iter()
@@ -191,7 +202,12 @@ done
     }
 }
 
-pub fn deployment(cr: &Pg2osync, images: &Images, checksum: &str) -> Deployment {
+pub fn deployment(
+    cr: &Pg2osync,
+    images: &Images,
+    checksum: &str,
+    ca_checksum: Option<&str>,
+) -> Deployment {
     let signal = cr.spec.reload_on_change == ReloadMode::Signal;
 
     let mut env: Vec<EnvVar> = cr
@@ -216,6 +232,51 @@ pub fn deployment(cr: &Pg2osync, images: &Images, checksum: &str) -> Deployment 
         }),
         ..Default::default()
     });
+
+    let mut volume_mounts = vec![config_mount()];
+    let mut volumes = vec![Volume {
+        name: "config".to_string(),
+        config_map: Some(ConfigMapVolumeSource {
+            name: cr.name_any(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    if let Some(target_ca) = &cr.spec.target_ca {
+        let items = Some(vec![KeyToPath {
+            key: target_ca.key.clone(),
+            path: target_ca.key.clone(),
+            ..Default::default()
+        }]);
+        volume_mounts.push(VolumeMount {
+            name: "target-ca".to_string(),
+            mount_path: CA_DIR.to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+        let volume = if let Some(secret_name) = &target_ca.secret_name {
+            Volume {
+                name: "target-ca".to_string(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(secret_name.clone()),
+                    items,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        } else {
+            Volume {
+                name: "target-ca".to_string(),
+                config_map: Some(ConfigMapVolumeSource {
+                    name: target_ca.config_map_name.clone().unwrap_or_default(),
+                    items,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        volumes.push(volume);
+    }
 
     let pipeline = Container {
         name: "pg2osync".to_string(),
@@ -254,7 +315,7 @@ pub fn deployment(cr: &Pg2osync, images: &Images, checksum: &str) -> Deployment 
         liveness_probe: Some(probe("/healthz", 30, 3)),
         readiness_probe: Some(probe("/healthz", 10, 3)),
         security_context: Some(container_security_context()),
-        volume_mounts: Some(vec![config_mount()]),
+        volume_mounts: Some(volume_mounts),
         ..Default::default()
     };
 
@@ -266,6 +327,9 @@ pub fn deployment(cr: &Pg2osync, images: &Images, checksum: &str) -> Deployment 
     let mut annotations = BTreeMap::new();
     if !signal {
         annotations.insert("checksum/config".to_string(), checksum.to_string());
+        if let Some(ca_sum) = ca_checksum {
+            annotations.insert("checksum/target-ca".to_string(), ca_sum.to_string());
+        }
     }
 
     Deployment {
@@ -308,14 +372,7 @@ pub fn deployment(cr: &Pg2osync, images: &Images, checksum: &str) -> Deployment 
                     // Shared by every source in the pod: SIGTERM drains them
                     // in parallel, but the budget is the whole set's.
                     termination_grace_period_seconds: Some(30),
-                    volumes: Some(vec![Volume {
-                        name: "config".to_string(),
-                        config_map: Some(ConfigMapVolumeSource {
-                            name: cr.name_any(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }]),
+                    volumes: Some(volumes),
                     ..Default::default()
                 }),
             },
@@ -377,15 +434,16 @@ mod tests {
             reload_sidecar: "busybox:1.37".to_string(),
         };
 
-        let restart = deployment(&cr(minimal()), &images, &sum);
+        let restart = deployment(&cr(minimal()), &images, &sum, None);
         let pod = restart.spec.expect("a spec").template;
         let annotations = pod.metadata.expect("metadata").annotations.expect("a sum");
         assert_eq!(annotations["checksum/config"], sum);
+        assert!(!annotations.contains_key("checksum/target-ca"));
         assert_eq!(pod.spec.expect("a pod").containers.len(), 1);
 
         let mut spec = minimal();
         spec["reloadOnChange"] = serde_json::json!("signal");
-        let signal = deployment(&cr(spec), &images, &sum);
+        let signal = deployment(&cr(spec), &images, &sum, Some("ca-sum"));
         let pod = signal.spec.expect("a spec").template;
         assert!(pod.metadata.expect("metadata").annotations.is_none());
         let pod = pod.spec.expect("a pod");
@@ -394,12 +452,51 @@ mod tests {
     }
 
     #[test]
+    fn target_ca_mounts_read_only_and_sets_checksum_in_restart_mode() {
+        let images = Images {
+            pipeline: "img".to_string(),
+            reload_sidecar: "busybox:1.37".to_string(),
+        };
+        let mut spec = minimal();
+        spec["targetCa"] = serde_json::json!({ "secretName": "quorix-ca", "key": "ca.crt" });
+        let deploy = deployment(&cr(spec), &images, "cfg-sum", Some("ca-sum"));
+        let pod = deploy.spec.expect("spec").template;
+        let annotations = pod
+            .metadata
+            .expect("metadata")
+            .annotations
+            .expect("annotations");
+        assert_eq!(annotations["checksum/config"], "cfg-sum");
+        assert_eq!(annotations["checksum/target-ca"], "ca-sum");
+        let pod_spec = pod.spec.expect("pod spec");
+        let mount = pod_spec.containers[0]
+            .volume_mounts
+            .as_ref()
+            .expect("mounts")
+            .iter()
+            .find(|m| m.name == "target-ca")
+            .expect("target-ca mount");
+        assert_eq!(mount.mount_path, CA_DIR);
+        assert_eq!(mount.read_only, Some(true));
+        let vol = pod_spec
+            .volumes
+            .as_ref()
+            .expect("volumes")
+            .iter()
+            .find(|v| v.name == "target-ca")
+            .expect("target-ca volume");
+        let secret = vol.secret.as_ref().expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("quorix-ca"));
+        assert_eq!(secret.items.as_ref().expect("items")[0].key, "ca.crt");
+    }
+
+    #[test]
     fn the_pipeline_reads_the_mounted_directory() {
         let images = Images {
             pipeline: "img".to_string(),
             reload_sidecar: "busybox:1.37".to_string(),
         };
-        let deployment = deployment(&cr(minimal()), &images, "sum");
+        let deployment = deployment(&cr(minimal()), &images, "sum", None);
         let container = deployment
             .spec
             .expect("a spec")

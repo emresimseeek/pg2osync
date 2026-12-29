@@ -1,3 +1,5 @@
+{{- $ca := .Values.targetCa | default dict -}}
+{{- $targetCaPath := include "pg2osync.targetCaPath" . -}}
 {{- if not (has .Values.reloadOnChange (list "restart" "signal")) }}
 {{- fail (printf "reloadOnChange must be \"restart\" or \"signal\", not %q" (toString .Values.reloadOnChange)) }}
 {{- end }}
@@ -126,6 +128,11 @@ spec:
             - name: config
               mountPath: /etc/pg2osync
               readOnly: true
+            {{- if $targetCaPath }}
+            - name: target-ca
+              mountPath: {{ include "pg2osync.targetCaMountPath" . | quote }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -172,6 +179,22 @@ spec:
         - name: config
           configMap:
             name: {{ include "pg2osync.fullname" . }}
+        {{- if $targetCaPath }}
+        - name: target-ca
+          {{- if $ca.secretName }}
+          secret:
+            secretName: {{ $ca.secretName | toString | quote }}
+            items:
+              - key: {{ $ca.key | toString | quote }}
+                path: {{ $ca.key | toString | quote }}
+          {{- else }}
+          configMap:
+            name: {{ $ca.configMapName | toString | quote }}
+            items:
+              - key: {{ $ca.key | toString | quote }}
+                path: {{ $ca.key | toString | quote }}
+          {{- end }}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

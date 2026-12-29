@@ -15,11 +15,12 @@ use kube::api::{
     Api, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
 };
 use kube::runtime::controller::{Action, Controller};
+use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher;
 use kube::{Client, Resource, ResourceExt};
 use tracing::{debug, error, info, warn};
 
-use crate::crd::{Invalid, Pg2osync, Pg2osyncStatus};
+use crate::crd::{Invalid, Pg2osync, Pg2osyncStatus, ReloadMode};
 use crate::render::render_files;
 use crate::resources::{self, Images, MANAGER};
 
@@ -40,6 +41,72 @@ pub struct Context {
     pub service_monitor_available: bool,
 }
 
+/// Read the SHA-256 checksum of a CA ConfigMap key.
+///
+/// Only ConfigMaps are read: the operator holds no permission on Secrets, so a
+/// `targetCa.secretName` is mounted directly by the kubelet without checksum
+/// tracking.
+async fn resolve_target_ca_configmap_checksum(
+    client: &Client,
+    namespace: &str,
+    cm_name: &str,
+    key: &str,
+) -> Result<Result<String, String>, Error> {
+    let config_maps: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    let cm = match config_maps.get_opt(cm_name).await? {
+        Some(cm) => cm,
+        None => {
+            return Ok(Err(format!(
+                "targetCa ConfigMap {cm_name:?} does not exist in namespace {namespace}"
+            )));
+        }
+    };
+    let bytes = cm
+        .data
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .map(String::as_bytes)
+        .or_else(|| {
+            cm.binary_data
+                .as_ref()
+                .and_then(|d| d.get(key))
+                .map(|b| b.0.as_slice())
+        });
+    let Some(bytes) = bytes else {
+        return Ok(Err(format!(
+            "targetCa ConfigMap {cm_name:?} has no key {key:?}"
+        )));
+    };
+    if bytes.is_empty() {
+        return Ok(Err(format!(
+            "targetCa ConfigMap {cm_name:?} key {key:?} is empty"
+        )));
+    }
+    Ok(Ok(resources::bytes_checksum(bytes)))
+}
+
+fn crs_referencing_config_map(
+    store: &kube::runtime::reflector::Store<Pg2osync>,
+    namespace: &str,
+    cm_name: &str,
+) -> Vec<ObjectRef<Pg2osync>> {
+    store
+        .state()
+        .into_iter()
+        .filter(|cr| {
+            cr.namespace().as_deref() == Some(namespace)
+                && cr.spec.reload_on_change == ReloadMode::Restart
+                && cr
+                    .spec
+                    .target_ca
+                    .as_ref()
+                    .and_then(|ca| ca.config_map_name.as_deref())
+                    == Some(cm_name)
+        })
+        .map(|cr| ObjectRef::from_obj(cr.as_ref()))
+        .collect()
+}
+
 async fn reconcile(cr: Arc<Pg2osync>, ctx: Arc<Context>) -> Result<Action, Error> {
     let namespace = cr.namespace().ok_or(Error::NoNamespace)?;
     let name = cr.name_any();
@@ -57,6 +124,32 @@ async fn reconcile(cr: Arc<Pg2osync>, ctx: Arc<Context>) -> Result<Action, Error
     let sources = files.len() as i32;
     let checksum = resources::checksum(&files);
 
+    // Only compute a CA checksum when it will actually be placed in
+    // `checksum/target-ca`: restart mode with a ConfigMap source.
+    let ca_checksum = match (cr.spec.reload_on_change, &cr.spec.target_ca) {
+        (ReloadMode::Restart, Some(target_ca)) => match target_ca.config_map_name.as_deref() {
+            Some(cm_name) => {
+                match resolve_target_ca_configmap_checksum(
+                    &ctx.client,
+                    &namespace,
+                    cm_name,
+                    &target_ca.key,
+                )
+                .await?
+                {
+                    Ok(sum) => Some(sum),
+                    Err(why) => {
+                        warn!(%namespace, %name, "{why}");
+                        set_status(&crs, &cr, false, sources, Some(why)).await?;
+                        return Ok(Action::requeue(Duration::from_secs(30)));
+                    }
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    };
+
     let config_maps: Api<ConfigMap> = Api::namespaced(ctx.client.clone(), &namespace);
     let services: Api<Service> = Api::namespaced(ctx.client.clone(), &namespace);
     let deployments: Api<Deployment> = Api::namespaced(ctx.client.clone(), &namespace);
@@ -69,7 +162,7 @@ async fn reconcile(cr: Arc<Pg2osync>, ctx: Arc<Context>) -> Result<Action, Error
     services
         .patch(&name, &params, &Patch::Apply(&resources::service(&cr)))
         .await?;
-    let deployment = resources::deployment(&cr, &ctx.images, &checksum);
+    let deployment = resources::deployment(&cr, &ctx.images, &checksum, ca_checksum.as_deref());
     let deployment = deployments
         .patch(&name, &params, &Patch::Apply(&deployment))
         .await?;
@@ -247,12 +340,27 @@ pub async fn run(client: Client, images: Images) -> Result<(), Error> {
         service_monitor_available,
     });
 
-    Controller::new(crs, watch_config())
+    let controller = Controller::new(crs, watch_config());
+    let store = controller.store();
+    controller
         .owns(
             Api::<Deployment>::default_namespaced(client.clone()),
             watch_config(),
         )
-        .owns(Api::<ConfigMap>::default_namespaced(client), watch_config())
+        .owns(
+            Api::<ConfigMap>::default_namespaced(client.clone()),
+            watch_config(),
+        )
+        .watches(
+            Api::<ConfigMap>::default_namespaced(client),
+            watch_config(),
+            move |cm| {
+                let Some(namespace) = cm.namespace() else {
+                    return Vec::new();
+                };
+                crs_referencing_config_map(&store, &namespace, &cm.name_any())
+            },
+        )
         .run(reconcile, error_policy, context)
         .for_each(|result| async move {
             match result {

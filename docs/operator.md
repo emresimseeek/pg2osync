@@ -73,6 +73,7 @@ resources exist.
 | `config` | one source database, rendered as `pg2osync.toml` |
 | `configs` | several, rendered as `<name>.toml` each — the alternative to `config`, never both |
 | `secretRefs` | Secrets in the same namespace whose keys become environment variables on the pod |
+| `targetCa` | Existing Secret (`secretName`) or ConfigMap (`configMapName`) and `key` (default `ca.crt`) mounted read-only at `/etc/pg2osync-ca` and wired into `[target] sslrootcert` |
 | `env` | plain environment variables, such as `RUST_LOG` |
 | `image` | overrides the operator's pipeline image for this resource |
 | `serviceMonitor` | ask Prometheus to scrape it |
@@ -83,8 +84,58 @@ an API key or a metrics token written into a `Pg2osync` is refused — the
 reason lands in `status.message` and nothing is deployed. Everyone with `get`
 on the resource can read its spec, and specs end up in git; put it in a Secret,
 list the Secret under `secretRefs`, and name the variable with the matching
-`*_env` option. The operator itself has no access to secrets at all: the
-kubelet resolves `envFrom`, so a bug in the controller cannot leak one.
+`*_env` option. The operator has no verb on Secrets at all: the kubelet
+resolves `envFrom` and mounts `targetCa.secretName` directly, so a bug in the
+controller cannot leak a Secret.
+
+### Private CA for the target
+
+Set `spec.targetCa` with either `secretName` or `configMapName` (never both):
+
+```yaml
+apiVersion: pg2osync.io/v1alpha1
+kind: Pg2osync
+metadata:
+  name: shop
+  namespace: pg2osync
+spec:
+  secretRefs: [pg2osync-credentials]
+  targetCa:
+    configMapName: quorix-ca # or secretName: quorix-tls (mount-only)
+    key: ca.crt
+  config:
+    source:
+      url_env: PG2OSYNC_SOURCE_URL
+    target:
+      url: https://quorix.quorix.svc.cluster.local:9200
+      username: pg2osync
+      password_env: QUORIX_PASSWORD
+    sync:
+      products:
+        table: public.products
+        index: products
+```
+
+The operator mounts the selected key read-only at `/etc/pg2osync-ca/<key>` and
+sets `[target] sslrootcert` in each rendered entry unless that entry sets
+`sslrootcert` or `targetCa: false`. A `[target]` defined only inside
+`extraConfig` without `sslrootcert` is refused.
+
+**Upgrade order:** apply the CRD, upgrade the operator, upgrade the pipeline
+image, and only then set `spec.targetCa`. A `2.0.1` pipeline binary rejects
+`sslrootcert` under `[target]` because `TargetConfig` uses `deny_unknown_fields`
+(`unknown field \`sslrootcert\`, expected one of ...`).
+
+- **ConfigMap (`configMapName`):** in `restart` mode the operator watches the
+  ConfigMap and writes the SHA-256 digest of that key into `checksum/target-ca`,
+  so a renewal (for example from trust-manager) rolls the pod automatically. In
+  `signal` mode no checksum is computed or written.
+- **Secret (`secretName`):** mount-only. After the CA inside a Secret changes,
+  restart the deployment (`kubectl -n pg2osync rollout restart deploy/<name>`),
+  or copy the CA into a ConfigMap such as with trust-manager. A renewed leaf
+  certificate on the target signed by the same CA needs no action here.
+
+See [Target TLS](configuration.md#target-tls).
 
 A spec is also refused when two entries end up as the same source name — the
 name labels every metric and answers `/healthz/<name>` — or when an entry's

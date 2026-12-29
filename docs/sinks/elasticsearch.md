@@ -9,6 +9,8 @@ url = "http://localhost:9200"
 username = "elastic"
 password_env = "ES_PASSWORD"
 # api_key_env = "ES_API_KEY"       # alternative to user/password
+# tls_verify = true
+# sslrootcert = "/etc/pg2osync-ca/ca.crt" # private CA bundle (additive to platform roots)
 ```
 
 ## Behavior
@@ -56,4 +58,7 @@ issue — the fix is usually small.
 ## Security notes
 
 - Prefer `api_key_env` over basic auth for long-running deployments.
+- For private CAs, set `sslrootcert` (additive to platform roots, hostname
+  verification enabled; renewed files take effect on restart). See
+  [Target TLS](../configuration.md#target-tls).
 - `tls_verify = false` is for local development only; never in production.

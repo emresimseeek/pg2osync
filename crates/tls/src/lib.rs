@@ -13,8 +13,9 @@ use error::Result;
 pub use error::TlsError;
 // through rustls rather than as a dependency of its own: rustls-pemfile, which
 // used to do this, was folded into pki-types and is now unmaintained
+pub use rustls::pki_types::CertificateDer;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -245,32 +246,83 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
         .clone()
 }
 
-fn load_roots(path: &Path) -> Result<rustls::RootCertStore> {
-    let pem = std::fs::read(path).map_err(|e| {
-        TlsError::certificate(
-            format!("cannot read root certificate {}", path.display()),
+/// Upper bound on a PEM CA bundle file read into memory.
+const MAX_CA_BYTES: u64 = 1024 * 1024;
+
+/// Read and validate every PEM certificate in `path` as trust anchors.
+///
+/// Errors name `option` and `path` so a missing, empty, unreadable, oversized
+/// or malformed bundle stops `validate` and startup at the exact config line.
+pub fn load_root_certificates(
+    option: &'static str,
+    path: &Path,
+) -> Result<Vec<CertificateDer<'static>>> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => TlsError::missing_file(option, path),
+        std::io::ErrorKind::PermissionDenied => TlsError::certificate(
+            format!(
+                "cannot read {option} {} (permission denied)",
+                path.display()
+            ),
             e,
-        )
+        ),
+        _ => TlsError::certificate(format!("cannot read {option} {}", path.display()), e),
     })?;
+    let mut pem = Vec::new();
+    file.take(MAX_CA_BYTES + 1)
+        .read_to_end(&mut pem)
+        .map_err(|e| {
+            TlsError::certificate(format!("cannot read {option} {}", path.display()), e)
+        })?;
+    if pem.len() as u64 > MAX_CA_BYTES {
+        return Err(TlsError::NoMaterial(format!(
+            "{option} {} exceeds the 1 MiB limit",
+            path.display()
+        )));
+    }
     let mut store = rustls::RootCertStore::empty();
-    let mut added = 0usize;
+    let mut certs = Vec::new();
     for cert in CertificateDer::pem_slice_iter(&pem) {
         let cert = cert.map_err(|e| {
-            TlsError::certificate(format!("malformed PEM in {}", path.display()), e)
+            TlsError::certificate(format!("malformed PEM in {option} {}", path.display()), e)
         })?;
-        store.add(cert).map_err(|e| {
+        // Adding each cert to a RootCertStore rejects corrupt DER inside valid
+        // PEM headers immediately instead of waiting for the first handshake.
+        store.add(cert.clone()).map_err(|e| {
             TlsError::certificate(
-                format!("cannot trust a certificate from {}", path.display()),
+                format!(
+                    "cannot trust a certificate from {option} {}",
+                    path.display()
+                ),
                 e,
             )
         })?;
-        added += 1;
+        certs.push(cert);
     }
-    if added == 0 {
+    if certs.is_empty() {
         return Err(TlsError::NoMaterial(format!(
-            "no certificates found in {}",
+            "no certificates found in {option} {}",
             path.display()
         )));
+    }
+    Ok(certs)
+}
+
+fn load_roots(path: &Path) -> Result<rustls::RootCertStore> {
+    let certs = load_root_certificates("sslrootcert", path)?;
+    let mut store = rustls::RootCertStore::empty();
+    for cert in certs {
+        store.add(cert).map_err(|e| {
+            TlsError::certificate(
+                format!(
+                    "cannot trust a certificate from sslrootcert {}",
+                    path.display()
+                ),
+                e,
+            )
+        })?;
     }
     Ok(store)
 }
@@ -642,5 +694,40 @@ mod tests {
             .client_config()
             .expect_err("must fail");
         assert!(format!("{err:#}").contains("unencrypted"), "{err:#}");
+    }
+
+    #[test]
+    fn oversized_ca_bundle_is_refused() {
+        let path = std::env::temp_dir().join(format!("pg2osync-ca-big-{}.pem", std::process::id()));
+        std::fs::write(&path, vec![b'A'; (MAX_CA_BYTES as usize) + 1]).unwrap();
+        let err = load_root_certificates("[target] sslrootcert", &path)
+            .expect_err("oversized bundle must fail");
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1 MiB") && msg.contains("sslrootcert"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_ca_file_reports_permission_denied_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("pg2osync-ca-perm-{}.pem", std::process::id()));
+        std::fs::write(&path, b"placeholder").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = load_root_certificates("[target] sslrootcert", &path);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_file(&path);
+        // Root can still open 000 files; only assert when open actually failed.
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("permission denied") && !msg.contains("does not exist"),
+                "{msg}"
+            );
+        }
     }
 }

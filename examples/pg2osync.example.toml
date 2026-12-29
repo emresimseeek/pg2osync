@@ -43,6 +43,7 @@ url = "http://localhost:9200"
 username = "admin"
 password_env = "PG2OSYNC_TARGET_PASSWORD"
 tls_verify = true
+# sslrootcert = "/etc/pg2osync-ca/ca.crt" # PEM bundle of private CA certs
 # api_key_env = "ES_API_KEY"             # Elasticsearch API key
 
 [engine]

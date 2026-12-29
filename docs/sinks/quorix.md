@@ -23,6 +23,7 @@ url = "http://localhost:9200"
 # username = "admin"                # when security is enabled on Quorix
 # password_env = "QUORIX_PASSWORD"
 # tls_verify = true                 # set false only for self-signed dev certs
+# sslrootcert = "/etc/pg2osync-ca/ca.crt" # private CA bundle (additive to platform roots)
 ```
 
 Index naming, `_bulk` writes, the `.pg2osync_meta` checkpoint index, leases,
@@ -74,3 +75,59 @@ services:
 ```
 
 Set `url = "http://quorix:9200"` under `[target]` in `pg2osync.toml`.
+
+## Kubernetes with cert-manager
+
+When Quorix serves TLS with a certificate issued by a private cert-manager CA,
+mount the CA bundle read-only and wire it into `[target] sslrootcert` instead
+of setting `tls_verify = false`. Every certificate in the PEM file is trusted
+in addition to the platform roots, hostname verification stays enabled, and a
+renewed CA takes effect on pod restart.
+
+With the [Helm chart](../deployment.md#private-ca-for-the-target):
+
+```yaml
+# cert-manager Certificate creates Secret quorix-tls containing ca.crt
+config:
+  target:
+    url: https://quorix.quorix.svc.cluster.local:9200
+    username: pg2osync
+    password_env: QUORIX_PASSWORD
+
+targetCa:
+  secretName: quorix-tls
+  key: ca.crt
+```
+
+With the [Kubernetes operator](../operator.md#private-ca-for-the-target)
+(`secretName` is mount-only — run `kubectl rollout restart` after the CA itself
+changes; use `configMapName`, e.g. with trust-manager, for automatic rollout):
+
+```yaml
+apiVersion: pg2osync.io/v1alpha1
+kind: Pg2osync
+metadata:
+  name: shop
+  namespace: pg2osync
+spec:
+  secretRefs: [pg2osync-credentials]
+  targetCa:
+    secretName: quorix-tls
+    key: ca.crt
+  config:
+    source:
+      url_env: PG2OSYNC_SOURCE_URL
+    target:
+      url: https://quorix.quorix.svc.cluster.local:9200
+      username: pg2osync
+      password_env: QUORIX_PASSWORD
+    sync:
+      products:
+        table: public.products
+        index: products
+```
+
+A renewed leaf certificate for Quorix signed by the same CA requires no restart
+or ConfigMap change. The certificate presented by Quorix must list
+`quorix.quorix.svc.cluster.local` in its `dnsNames` (SAN), because hostname
+verification remains enabled.

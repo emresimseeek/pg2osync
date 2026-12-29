@@ -62,6 +62,12 @@ spec:
                   target:
                     type: object
                     x-kubernetes-preserve-unknown-fields: true
+                  targetCa:
+                    description: |-
+                      Override whether `spec.targetCa` injects `[target] sslrootcert` into
+                      this entry (`false` skips injection).
+                    nullable: true
+                    type: boolean
                 type: object
               configs:
                 additionalProperties:
@@ -96,6 +102,12 @@ spec:
                     target:
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    targetCa:
+                      description: |-
+                        Override whether `spec.targetCa` injects `[target] sslrootcert` into
+                        this entry (`false` skips injection).
+                      nullable: true
+                      type: boolean
                   type: object
                 description: |-
                   Several source databases in one process, each rendered as
@@ -134,6 +146,31 @@ spec:
                   Ask Prometheus to scrape this pipeline. Ignored, with a log line, in a
                   cluster without prometheus-operator.
                 type: boolean
+              targetCa:
+                description: |-
+                  Private CA certificate bundle mounted read-only into the pod and wired
+                  into `[target] sslrootcert` unless an entry sets it itself.
+                nullable: true
+                properties:
+                  configMapName:
+                    description: |-
+                      ConfigMap in this namespace holding the PEM CA bundle. In `restart`
+                      mode the operator watches it and updates `checksum/target-ca` on change.
+                      Alternative to `secretName`, never both.
+                    nullable: true
+                    type: string
+                  key:
+                    default: ca.crt
+                    description: Key holding the PEM CA bundle.
+                    type: string
+                  secretName:
+                    description: |-
+                      Secret in this namespace holding the PEM CA bundle. Mount-only: the
+                      operator never reads Secrets, so changing the Secret requires a manual
+                      rollout restart. Alternative to `configMapName`, never both.
+                    nullable: true
+                    type: string
+                type: object
             type: object
           status:
             nullable: true

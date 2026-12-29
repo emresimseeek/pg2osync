@@ -2307,12 +2307,15 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "opensearch",
+ "percent-encoding",
  "pg2osync-core",
+ "pg2osync-tls",
  "reqwest",
  "serde_json",
  "sha1",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -103,6 +103,18 @@ secrets: {}
 # SOPS). Takes precedence over `secrets`.
 existingSecret: ""
 
+# Private CA certificate bundle for [target] sslrootcert, mounted read-only
+# from an existing Secret or ConfigMap. Set either secretName or configMapName,
+# never both.
+#
+# Both `config` and `configs` entries receive the mounted path unless an entry
+# sets target.sslrootcert itself. A renewed CA takes effect on pod restart.
+targetCa:
+  secretName: ""
+  configMapName: ""
+  key: ca.crt
+  mountPath: /etc/pg2osync-ca
+
 env:
   RUST_LOG: pg2osync=info
 extraEnv: []

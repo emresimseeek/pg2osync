@@ -429,6 +429,7 @@ pub fn classify(old: &AppConfig, new: &AppConfig) -> Plan {
             password_env,
             api_key_env,
             tls_verify,
+            sslrootcert,
             require_alias,
         ]
     );
@@ -1049,5 +1050,23 @@ table = "public.users"
         assert!(rendered.ends_with("..."));
         assert_eq!(rendered.chars().count(), 80);
         assert_eq!(brief(&"short"), "\"short\"");
+    }
+
+    #[test]
+    fn changing_target_sslrootcert_is_refused_and_names_restart() {
+        let old = config(BASE);
+        let new = config(&BASE.replace(
+            "url = \"http://localhost:9200\"",
+            "url = \"http://localhost:9200\"\nsslrootcert = \"/etc/pg2osync-ca/ca.crt\"",
+        ));
+        let plan = classify(&old, &new);
+        assert_eq!(outcome(&plan.refusals), "refused");
+        assert!(
+            plan.refusals
+                .iter()
+                .any(|r| r.contains("[target] sslrootcert") && r.contains("restart")),
+            "{:?}",
+            plan.refusals
+        );
     }
 }
