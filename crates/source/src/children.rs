@@ -178,6 +178,32 @@ fn projected_element(spec: &ChildSpec) -> String {
     format!("(to_jsonb(t) - ARRAY[{}]::text[])", names.join(", "))
 }
 
+/// Cached PostgreSQL array type names (`format_type(typarray, -1)`) keyed by
+/// `(schema, table, column)`. Keeps key lookups typed across calls without
+/// paying a catalog round trip per batch.
+pub type ColumnTypeCache = HashMap<(String, String, String), String>;
+
+/// Look up (and cache) the PostgreSQL array type matching `schema.table.column`.
+pub async fn array_type_of(
+    client: &Client,
+    cache: &mut ColumnTypeCache,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<String> {
+    let key = (schema.to_string(), table.to_string(), column.to_string());
+    if let Some(cached) = cache.get(&key) {
+        return Ok(cached.clone());
+    }
+    let types = crate::catalog::column_types(client, schema, table, &[column.to_string()]).await?;
+    let ty = types.get(column).ok_or_else(|| {
+        SourceError::Config(format!("column {schema}.{table}.{column} not found"))
+    })?;
+    let arr = ty.array.clone();
+    cache.insert(key, arr.clone());
+    Ok(arr)
+}
+
 /// Every listed parent's child array, in one query.
 ///
 /// One query per collection per batch rather than per changed row: a
@@ -188,11 +214,18 @@ pub async fn fetch_many(
     spec: &ChildSpec,
     client: &Client,
     keys: &[Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<HashMap<String, (Value, i64)>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let (predicate, param) = any_predicate(&fk_ref(spec), keys);
+    let (fk_schema, fk_table) = match &spec.through {
+        Some(through) => (through.schema.as_str(), through.table.as_str()),
+        None => (spec.schema.as_str(), spec.table.as_str()),
+    };
+    let array_type =
+        array_type_of(client, key_types, fk_schema, fk_table, &spec.foreign_key).await?;
+    let (predicate, param) = any_predicate(&fk_ref(spec), keys, Some(&array_type));
     // to_jsonb of the key rather than its text: the caller matches on the
     // JSON form, so a number and its rendering cannot drift apart
     let sql = format!(
@@ -224,10 +257,29 @@ fn fk_ref(spec: &ChildSpec) -> String {
     format!("{alias}.{}", pg_quote_ident(&spec.foreign_key))
 }
 
+/// Build an index-friendly `col = ANY(...)` predicate.
+///
+/// When `array_type` (from `format_type(typarray, -1)`, e.g. `"uuid[]"`,
+/// `"bigint[]"`, `"text[]"`) is provided, the parameter array is cast to that
+/// type and the column stays uncast so PostgreSQL can use its B-tree index.
 pub(crate) fn any_predicate(
     quoted_column: &str,
     keys: &[Value],
+    array_type: Option<&str>,
 ) -> (String, Box<dyn tokio_postgres::types::ToSql + Sync + Send>) {
+    if let Some(arr_ty) = array_type {
+        return (
+            format!("{quoted_column} = ANY($1::text[]::{arr_ty})"),
+            Box::new(
+                keys.iter()
+                    .map(|k| match k {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<String>>(),
+            ),
+        );
+    }
     let all_ints: Option<Vec<i64>> = keys
         .iter()
         .map(|k| match k {
@@ -276,13 +328,14 @@ pub async fn attach_children_batch(
     docs: &mut [(Value, &mut Value)],
     children: &[ChildSpec],
     client: &Client,
+    key_types: &mut ColumnTypeCache,
 ) -> Result<()> {
     if docs.is_empty() {
         return Ok(());
     }
     let keys: Vec<Value> = docs.iter().map(|(key, _)| key.clone()).collect();
     for spec in children {
-        let by_key = fetch_many(spec, client, &keys).await?;
+        let by_key = fetch_many(spec, client, &keys, key_types).await?;
         // Summarised per collection rather than logged per document: a batch
         // where every parent is truncated would otherwise be one line each.
         let mut cut = 0usize;
@@ -311,7 +364,7 @@ pub async fn attach_children_batch(
             .iter_mut()
             .filter_map(|(_, doc)| doc.get_mut(&spec.field))
             .collect();
-        attach_second_level(spec, client, &mut collections).await?;
+        attach_second_level(spec, client, &mut collections, key_types).await?;
         match largest {
             Some((key, total)) if cut > 0 => tracing::warn!(target: "pg2osync::source",
                 "{cut} document(s) embed only max_rows of {}, and say so in {} and {}; \
@@ -343,6 +396,7 @@ pub async fn attach_second_level(
     spec: &ChildSpec,
     client: &Client,
     collections: &mut [&mut Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<()> {
     if spec.children.is_empty() {
         return Ok(());
@@ -350,7 +404,7 @@ pub async fn attach_second_level(
     let keys = distinct_element_keys(collections.iter().map(|c| &**c));
     let mut fetched = Vec::with_capacity(spec.children.len());
     for grand in &spec.children {
-        fetched.push(fetch_many(grand, client, &keys).await?);
+        fetched.push(fetch_many(grand, client, &keys, key_types).await?);
     }
     let mut tallies = vec![NestedTally::default(); spec.children.len()];
     for collection in collections.iter_mut() {
@@ -380,9 +434,10 @@ pub async fn parents_of_children(
     client: &Client,
     spec: &ChildSpec,
     child_keys: &[Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<Vec<Value>> {
     if spec.through.is_some() {
-        return parents_through(client, spec, child_keys).await;
+        return parents_through(client, spec, child_keys, key_types).await;
     }
     if child_keys.is_empty() {
         return Ok(Vec::new());
@@ -391,7 +446,12 @@ pub async fn parents_of_children(
         return Ok(Vec::new());
     };
     let fk = pg_quote_ident(&spec.foreign_key);
-    let (predicate, param) = any_predicate(&format!("c.{}", pg_quote_ident(key)), child_keys);
+    let array_type = array_type_of(client, key_types, &spec.schema, &spec.table, key).await?;
+    let (predicate, param) = any_predicate(
+        &format!("c.{}", pg_quote_ident(key)),
+        child_keys,
+        Some(&array_type),
+    );
     let sql = format!(
         "SELECT DISTINCT to_jsonb(c.{fk}) FROM {}.{} c WHERE {predicate} AND c.{fk} IS NOT NULL",
         pg_quote_ident(&spec.schema),
@@ -416,12 +476,14 @@ pub async fn refetch_parents(
     table: &str,
     pk_column: &str,
     keys: &[Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<HashMap<String, Value>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
     let quoted_pk = pg_quote_ident(pk_column);
-    let (predicate, param) = any_predicate(&quoted_pk, keys);
+    let array_type = array_type_of(client, key_types, schema, table, pk_column).await?;
+    let (predicate, param) = any_predicate(&quoted_pk, keys, Some(&array_type));
     let sql = format!(
         "SELECT to_jsonb(t.{quoted_pk})::text, to_jsonb(t) \
          FROM {}.{} t WHERE {predicate}",
@@ -452,6 +514,7 @@ pub async fn parents_through(
     client: &Client,
     spec: &ChildSpec,
     child_keys: &[Value],
+    key_types: &mut ColumnTypeCache,
 ) -> Result<Vec<Value>> {
     let Some(through) = &spec.through else {
         return Ok(Vec::new());
@@ -459,9 +522,18 @@ pub async fn parents_through(
     if child_keys.is_empty() {
         return Ok(Vec::new());
     }
+    let array_type = array_type_of(
+        client,
+        key_types,
+        &through.schema,
+        &through.table,
+        &through.through_key,
+    )
+    .await?;
     let (predicate, param) = any_predicate(
         &format!("j.{}", pg_quote_ident(&through.through_key)),
         child_keys,
+        Some(&array_type),
     );
     let sql = format!(
         "SELECT DISTINCT to_jsonb(j.{}) FROM {}.{} j WHERE {predicate}",
@@ -482,26 +554,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn typed_keys_cast_the_parameter_array_not_the_column() {
+        let (uuid_pred, _) = any_predicate(
+            "\"customer_id\"",
+            &[json!("c9077732-a294-f90a-75ac-ea3ce5f2a4e8")],
+            Some("uuid[]"),
+        );
+        assert_eq!(uuid_pred, "\"customer_id\" = ANY($1::text[]::uuid[])");
+        let (varchar_pred, _) =
+            any_predicate("\"tenant\"", &[json!("acme")], Some("character varying[]"));
+        assert_eq!(
+            varchar_pred,
+            "\"tenant\" = ANY($1::text[]::character varying[])"
+        );
+        let (bigint_pred, _) = any_predicate("\"id\"", &[json!(42)], Some("bigint[]"));
+        assert_eq!(bigint_pred, "\"id\" = ANY($1::text[]::bigint[])");
+    }
+
+    #[test]
     fn integer_keys_do_not_pin_a_width() {
-        // an int4 column cannot take an i64 parameter, and the column's width
-        // is not known here; ::bigint compares across all integer widths and
-        // still uses the index
-        let (predicate, _) = any_predicate("\"customer_id\"", &[json!(42), json!(43)]);
+        // fallback when no catalog type was provided
+        let (predicate, _) = any_predicate("\"customer_id\"", &[json!(42), json!(43)], None);
         assert_eq!(predicate, "\"customer_id\" = ANY($1::bigint[])");
     }
 
     #[test]
     fn text_keys_stay_on_the_portable_comparison() {
-        // a text parameter has no operator against uuid, so correctness wins
-        let (predicate, _) = any_predicate("\"tenant\"", &[json!("acme")]);
+        let (predicate, _) = any_predicate("\"tenant\"", &[json!("acme")], None);
         assert_eq!(predicate, "\"tenant\"::text = ANY($1::text[])");
     }
 
     #[test]
     fn one_non_integer_key_takes_the_whole_group_to_text() {
-        // the parameter is one array, so it has one type: a mixed group cannot
-        // send some keys as integers and the rest as text
-        let (predicate, _) = any_predicate("\"k\"", &[json!(1), json!("two")]);
+        let (predicate, _) = any_predicate("\"k\"", &[json!(1), json!("two")], None);
         assert_eq!(predicate, "\"k\"::text = ANY($1::text[])");
     }
 

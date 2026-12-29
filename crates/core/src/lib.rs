@@ -12,6 +12,7 @@ pub mod filter;
 pub mod load;
 pub mod position;
 pub mod sink;
+pub mod stream_state;
 pub mod tables;
 /// The conformance suite a sink implementation runs against a live target.
 ///

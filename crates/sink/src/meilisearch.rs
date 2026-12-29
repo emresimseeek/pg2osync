@@ -324,6 +324,9 @@ impl Sink for MeilisearchSink {
         *crate::lock(&self.write_guard) = Some(guard);
     }
 
+    /// Meilisearch has no external versions or index `_meta`, so claiming is a no-op.
+    fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
         crate::check_write_guard(&self.write_guard)?;
         for spec in tables {
@@ -673,6 +676,28 @@ impl Sink for MeilisearchSink {
         }
     }
 
+    /// Meilisearch does not share version-swept indices across streams.
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Meilisearch exposes no index `_meta` or external document versions.
+    async fn resolve_indices_with_base(
+        &self,
+        _index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Meilisearch exposes no index `_meta`.
+    async fn write_index_version_base(
+        &self,
+        _index: &str,
+        _version_base: u64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError> {
         let path = self.checkpoint_path(&checkpoint.stream);
         let tmp = format!("{path}.tmp");
@@ -946,6 +971,7 @@ mod tests {
                 stream: stream.clone(),
                 ordering: pg2osync_core::Position::from_bytes([0, 0, 0, 1, 0, 0, 0, 4]),
                 position: "binlog.000001:4".into(),
+                generation: None,
             }))
             .unwrap(),
         )
@@ -956,6 +982,7 @@ mod tests {
             stream: stream.clone(),
             ordering: pg2osync_core::Position::from_bytes([0, 0, 0, 4, 0, 0, 0x04, 0xD2]),
             position: "binlog.000004:1234;base=4096".into(),
+            generation: None,
         };
         sink.write_checkpoint(&checkpoint).await.unwrap();
         assert_eq!(
@@ -1002,6 +1029,7 @@ mod tests {
             stream: stream.clone(),
             ordering: pg2osync_core::Position::from_bytes([0, 0, 0, 4, 0, 0, 0x04, 0xD2]),
             position: "binlog.000004:1234;base=1099511627776".into(),
+            generation: None,
         })
         .await
         .unwrap();

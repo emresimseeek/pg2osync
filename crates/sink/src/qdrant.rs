@@ -840,6 +840,9 @@ impl Sink for QdrantSink {
         *crate::lock(&self.write_guard) = Some(guard);
     }
 
+    /// Qdrant has no external versions or index `_meta`, so claiming is a no-op.
+    fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
         if batch.is_empty() {
             return Err(CoreError::Sink(
@@ -1110,6 +1113,28 @@ impl Sink for QdrantSink {
     async fn clear_state(&self, key: &str) -> Result<(), CoreError> {
         self.drop_point(STATE_COLLECTION, &format!("state-{key}"))
             .await
+    }
+
+    /// Qdrant does not share version-swept indices across streams.
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Qdrant exposes no index `_meta` or external document versions.
+    async fn resolve_indices_with_base(
+        &self,
+        _index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Qdrant exposes no index `_meta`.
+    async fn write_index_version_base(
+        &self,
+        _index: &str,
+        _version_base: u64,
+    ) -> Result<(), CoreError> {
+        Ok(())
     }
 
     async fn write_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError> {

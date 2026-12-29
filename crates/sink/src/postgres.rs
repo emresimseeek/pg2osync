@@ -718,6 +718,9 @@ impl Sink for PostgresSink {
         *crate::lock(&self.write_guard) = Some(guard);
     }
 
+    /// PostgreSQL sink tables have no OpenSearch-style `_meta`, so claiming is a no-op.
+    fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+
     /// Physical `DELETE` removes the row and its `_pg2osync_version` column, so
     /// an older concurrent resnapshot upsert would resurrect a deleted row.
     /// Returning `false` ensures `resnapshot` holds the stream lease and
@@ -922,6 +925,42 @@ impl Sink for PostgresSink {
                 // already gone is the state the caller asked for
                 Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(()),
                 Err(e) => Err(db_err(&format!("clear reject {id}"), e)),
+            }
+        })
+        .await
+    }
+
+    /// PostgreSQL sink tables have no OpenSearch-style index `_meta`.
+    async fn resolve_indices_with_base(
+        &self,
+        _index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    /// PostgreSQL sink tables have no OpenSearch-style index `_meta`.
+    async fn write_index_version_base(
+        &self,
+        _index: &str,
+        _version_base: u64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        self.with_client(async |client| {
+            let sql = format!("SELECT key, doc FROM {}", quote_ident(STATE_TABLE));
+            match client.query(&sql, &[]).await {
+                Ok(rows) => Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let k: String = r.get(0);
+                        let key = k.strip_prefix("state-").unwrap_or(&k).to_string();
+                        (key, r.get(1))
+                    })
+                    .collect()),
+                Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(Vec::new()),
+                Err(e) => Err(db_err("list state", e)),
             }
         })
         .await

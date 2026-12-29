@@ -33,9 +33,14 @@ pub struct ElasticsearchSink {
     require_alias: bool,
     /// Notified immediately on 401/403 responses and recovery during retries.
     auth_observer: Mutex<Option<crate::AuthObserver>>,
+    /// Highest source WAL LSN observed on this source (0 when unknown).
+    source_lsn_ceiling: std::sync::atomic::AtomicU64,
     /// Checked before every mutating attempt to fence retries and split halves
     /// and cap request timeouts to the remaining lease window.
     write_guard: Mutex<Option<pg2osync_core::sink::WriteGuard>>,
+    /// Invoked before the first write into an index to claim ownership and
+    /// mirror `_meta.pg2osync.version_base`.
+    index_claimer: Mutex<Option<pg2osync_core::sink::IndexClaimer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,10 +62,12 @@ pub struct ElasticsearchSinkConfig {
 ///
 /// `external_gte` rather than `external`: a replay after a crash writes the
 /// same position again, which `external` rejects and `external_gte` accepts.
-fn version_fields(position: Option<u64>) -> String {
-    match crate::external_version(position) {
-        Some(v) => format!(",\"version\":{v},\"version_type\":\"external_gte\""),
-        None => String::new(),
+fn version_fields(position: Option<u64>) -> Result<String, CoreError> {
+    match crate::external_version(position)? {
+        Some(v) => Ok(format!(
+            ",\"version\":{v},\"version_type\":\"external_gte\""
+        )),
+        None => Ok(String::new()),
     }
 }
 
@@ -141,16 +148,16 @@ fn action_header(
     version: Option<u64>,
     pipeline: Option<&str>,
     require_alias: bool,
-) -> String {
-    format!(
+) -> Result<String, CoreError> {
+    Ok(format!(
         "{{\"{action}\":{{\"_index\":{},\"_id\":{}{}{}{}{}}}}}\n",
         serde_json::to_string(index).unwrap_or_default(),
         serde_json::to_string(id).unwrap_or_default(),
         routing_field(routing),
-        version_fields(version),
+        version_fields(version)?,
         pipeline_field(pipeline),
         require_alias_field(require_alias)
-    )
+    ))
 }
 
 impl ElasticsearchSink {
@@ -162,6 +169,23 @@ impl ElasticsearchSink {
     ///
     /// `index` may be the glob of a templated table. The search expands it,
     /// and each hit is deleted from the index it was found in.
+    async fn get_mapping_json(&self, index: &str) -> Result<Option<Value>, CoreError> {
+        let (status, body) = self
+            .send(reqwest::Method::GET, &format!("/{index}/_mapping"), None)
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(crate::status_error(
+                status,
+                &format!("read index _meta {index}"),
+                &body,
+            ));
+        }
+        Ok(Some(body))
+    }
+
     async fn clear_scroll(&self, scroll_id: Option<&str>) {
         let Some(sid) = scroll_id else {
             return;
@@ -460,7 +484,7 @@ impl ElasticsearchSink {
                     version,
                     None,
                     false,
-                ));
+                )?);
             }
             let del_res = crate::retry_transient_guarded(
                 &self.retry,
@@ -556,7 +580,9 @@ impl ElasticsearchSink {
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
             auth_observer: Mutex::new(None),
+            source_lsn_ceiling: std::sync::atomic::AtomicU64::new(0),
             write_guard: Mutex::new(None),
+            index_claimer: Mutex::new(None),
         })
     }
 
@@ -715,6 +741,28 @@ impl ElasticsearchSink {
     /// one action per operation, in order, so it identifies the operation even
     /// when a batch holds two writes for the same document.
     async fn bulk_once(&self, batch: &[LsnOp]) -> Result<crate::BulkAttempt, CoreError> {
+        let mut ceiling = self
+            .source_lsn_ceiling
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if ceiling > 0 {
+            let max_batch_ver = batch
+                .iter()
+                .filter_map(|op| match &op.op {
+                    DocumentOp::Upsert { version, .. } | DocumentOp::Delete { version, .. } => {
+                        *version
+                    }
+                    DocumentOp::DeleteChildren { version, .. } => *version,
+                })
+                .max();
+            if let Some(v) = max_batch_ver
+                && v > ceiling
+            {
+                ceiling = self
+                    .source_lsn_ceiling
+                    .fetch_max(v, std::sync::atomic::Ordering::Relaxed)
+                    .max(v);
+            }
+        }
         let ndjson = ndjson_body(batch, self.require_alias)?;
 
         let (status, body) = crate::run_guarded(&self.write_guard, async {
@@ -746,7 +794,11 @@ impl ElasticsearchSink {
             Ok((status, body))
         })
         .await?;
-        crate::parse_bulk_response(status, &body, batch)
+        let ceiling = self
+            .source_lsn_ceiling
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(ceiling);
+        crate::parse_bulk_response(status, &body, batch, ceiling)
     }
 
     async fn bulk_with_retry(
@@ -765,7 +817,16 @@ impl ElasticsearchSink {
             )
             .await?
             {
-                crate::BulkAttempt::Ok { permanent: part } => {
+                crate::BulkAttempt::Ok {
+                    permanent: part,
+                    concrete_indices,
+                } => {
+                    if !concrete_indices.is_empty() {
+                        let claimer = crate::lock(&self.index_claimer).clone();
+                        if let Some(claimer) = claimer {
+                            claimer(concrete_indices).await?;
+                        }
+                    }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
                 }
                 crate::BulkAttempt::Split { .. } if slice.len() > 1 => {
@@ -812,7 +873,7 @@ fn ndjson_body(batch: &[LsnOp], require_alias: bool) -> Result<String, CoreError
                     *version,
                     pipeline.as_deref(),
                     require_alias,
-                ));
+                )?);
                 ndjson.push_str(&serde_json::to_string(doc).unwrap_or_default());
                 ndjson.push('\n');
             }
@@ -831,7 +892,7 @@ fn ndjson_body(batch: &[LsnOp], require_alias: bool) -> Result<String, CoreError
                     *version,
                     None,
                     require_alias,
-                ));
+                )?);
             }
             DocumentOp::DeleteChildren {
                 index, parent_id, ..
@@ -896,6 +957,10 @@ impl Sink for ElasticsearchSink {
 
     fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
         *crate::lock(&self.write_guard) = Some(guard);
+    }
+
+    fn set_index_claimer(&self, claimer: pg2osync_core::sink::IndexClaimer) {
+        *crate::lock(&self.index_claimer) = Some(claimer);
     }
 
     async fn ensure_ready(&self, tables: &[IndexSpec]) -> Result<(), CoreError> {
@@ -963,6 +1028,10 @@ impl Sink for ElasticsearchSink {
             ));
         }
         self.ensure_batch_indexes(&batch).await?;
+        let claimer = crate::lock(&self.index_claimer).clone();
+        if let Some(claimer) = claimer {
+            claimer(crate::collect_batch_indices(&batch)).await?;
+        }
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
         // written in the runs between cascades, in order.
@@ -1011,6 +1080,10 @@ impl Sink for ElasticsearchSink {
             Some((field, value)) => json!({"term": {field: value}}),
             None => json!({"match_all": {}}),
         };
+        let claimer = crate::lock(&self.index_claimer).clone();
+        if let Some(claimer) = claimer {
+            claimer(vec![index.to_string()]).await?;
+        }
         // an unrefreshed write is invisible to _delete_by_query and would
         // outlive the TRUNCATE that is supposed to remove it. `index` may be a
         // templated table's glob; _refresh and _delete_by_query expand one
@@ -1020,7 +1093,7 @@ impl Sink for ElasticsearchSink {
         // above the document's own version and a replayed write is then
         // rejected forever. A versioned bulk delete puts the tombstone at the
         // truncate's position instead.
-        if let Some(version) = crate::external_version(version) {
+        if let Some(version) = crate::external_version(version)? {
             return self.truncate_at_version(index, version, &query).await;
         }
         let (status, body) = self
@@ -1449,6 +1522,168 @@ impl Sink for ElasticsearchSink {
         Ok(())
     }
 
+    async fn list_state(&self) -> Result<Vec<(String, Value)>, CoreError> {
+        // A search only sees refreshed segments; reading `.pg2osync_meta` stale
+        // can hide another stream written moments ago and sweep its documents.
+        let (refresh_status, refresh_body) = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/{META_INDEX}/_refresh"),
+                None,
+            )
+            .await?;
+        if refresh_status == 404 {
+            return Ok(Vec::new());
+        }
+        crate::check_refresh_body(
+            refresh_status,
+            &format!("refresh {META_INDEX}"),
+            &refresh_body,
+        )?;
+        let (status, mut body) = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/{META_INDEX}/_search?scroll=1m"),
+                Some(
+                    json!({
+                        "size": 1000,
+                        "sort": ["_doc"],
+                        "query": { "match_all": {} },
+                    })
+                    .to_string(),
+                ),
+            )
+            .await?;
+        if status == 404 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut scroll_id = body["_scroll_id"].as_str().map(str::to_string);
+        loop {
+            let hits = crate::check_search_body(status, "list state", &body)?;
+            if hits.is_empty() {
+                break;
+            }
+            for hit in hits {
+                if let (Some(id), Some(src)) = (hit["_id"].as_str(), hit.get("_source")) {
+                    out.push((id.to_string(), src.clone()));
+                }
+            }
+            let Some(sid) = scroll_id.clone() else {
+                break;
+            };
+            let (ns, nb) = self
+                .send(
+                    reqwest::Method::POST,
+                    "/_search/scroll",
+                    Some(json!({ "scroll": "1m", "scroll_id": sid }).to_string()),
+                )
+                .await?;
+            if !(200..300).contains(&ns) {
+                let _ = self.close_version_scan(&sid).await;
+                return Err(crate::status_error(ns, "list state scroll", &nb));
+            }
+            scroll_id = nb["_scroll_id"].as_str().map(str::to_string).or(scroll_id);
+            body = nb;
+        }
+        if let Some(sid) = scroll_id {
+            let _ = self.close_version_scan(&sid).await;
+        }
+        Ok(out)
+    }
+
+    async fn scan_versions_page(
+        &self,
+        index: &str,
+        cursor: Option<&str>,
+        size: usize,
+    ) -> Result<pg2osync_core::sink::VersionScanPage, CoreError> {
+        let what = format!("scan versions {index}");
+        let (status, body) = match cursor {
+            None => {
+                self.send(
+                    reqwest::Method::POST,
+                    &format!(
+                        "/{index}/_search?scroll=2m&allow_no_indices=true&expand_wildcards=open"
+                    ),
+                    Some(
+                        json!({
+                            "size": size.max(1),
+                            "sort": ["_doc"],
+                            "_source": false,
+                            "version": true,
+                            "seq_no_primary_term": true,
+                            "query": { "match_all": {} },
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await?
+            }
+            Some(sid) => {
+                self.send(
+                    reqwest::Method::POST,
+                    "/_search/scroll",
+                    Some(json!({ "scroll": "2m", "scroll_id": sid }).to_string()),
+                )
+                .await?
+            }
+        };
+        if cursor.is_none() && status == 404 {
+            return Ok(pg2osync_core::sink::VersionScanPage::default());
+        }
+        let raw_hits = crate::check_search_body(status, &what, &body)?;
+        let next_cursor = if raw_hits.is_empty() {
+            None
+        } else {
+            body["_scroll_id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| cursor.map(str::to_string))
+        };
+        let mut hits = Vec::with_capacity(raw_hits.len());
+        for hit in raw_hits {
+            let idx = hit["_index"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _index: {hit}")))?;
+            let id = hit["_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _id: {hit}")))?;
+            let version = hit["_version"]
+                .as_u64()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _version: {hit}")))?;
+            let seq_no = hit["_seq_no"]
+                .as_u64()
+                .ok_or_else(|| CoreError::Sink(format!("{what}: hit missing _seq_no: {hit}")))?;
+            let primary_term = hit["_primary_term"].as_u64().ok_or_else(|| {
+                CoreError::Sink(format!("{what}: hit missing _primary_term: {hit}"))
+            })?;
+            hits.push(pg2osync_core::sink::ScannedVersion {
+                index: idx.to_string(),
+                id: id.to_string(),
+                routing: hit["_routing"].as_str().map(str::to_string),
+                version,
+                seq_no,
+                primary_term,
+            });
+        }
+        Ok(pg2osync_core::sink::VersionScanPage {
+            cursor: next_cursor,
+            hits,
+        })
+    }
+
+    async fn close_version_scan(&self, cursor: &str) -> Result<(), CoreError> {
+        let _ = self
+            .send(
+                reqwest::Method::DELETE,
+                "/_search/scroll",
+                Some(json!({ "scroll_id": [cursor] }).to_string()),
+            )
+            .await;
+        Ok(())
+    }
+
     async fn read_state(&self, key: &str) -> Result<Option<Value>, CoreError> {
         let (status, body) = self
             .send(
@@ -1574,13 +1809,58 @@ impl Sink for ElasticsearchSink {
         Ok(())
     }
 
+    async fn resolve_indices_with_base(
+        &self,
+        index: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+        Ok(self
+            .get_mapping_json(index)
+            .await?
+            .map(|body| crate::indices_with_meta_version_base(&body))
+            .unwrap_or_default())
+    }
+
+    async fn write_index_version_base(
+        &self,
+        index: &str,
+        version_base: u64,
+    ) -> Result<(), CoreError> {
+        crate::check_write_guard(&self.write_guard)?;
+        crate::ensure_meta_version_base(
+            index,
+            version_base,
+            |target| async move { self.get_mapping_json(&target).await },
+            |real_index, payload| async move {
+                let (ps, pb) = crate::run_guarded(&self.write_guard, async {
+                    self.send(
+                        reqwest::Method::PUT,
+                        &format!("/{real_index}/_mapping"),
+                        Some(payload.to_string()),
+                    )
+                    .await
+                })
+                .await?;
+                if !(200..300).contains(&ps) {
+                    return Err(crate::status_error(
+                        ps,
+                        &format!("write index _meta {real_index}"),
+                        &pb,
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
     async fn write_state(&self, key: &str, doc: &Value) -> Result<(), CoreError> {
+        let path = if key.starts_with(pg2osync_core::stream_state::STREAM_STATE_PREFIX) {
+            format!("/{META_INDEX}/_doc/{key}?refresh=true")
+        } else {
+            format!("/{META_INDEX}/_doc/{key}")
+        };
         let (status, body) = self
-            .send(
-                reqwest::Method::PUT,
-                &format!("/{META_INDEX}/_doc/{key}"),
-                Some(doc.to_string()),
-            )
+            .send(reqwest::Method::PUT, &path, Some(doc.to_string()))
             .await?;
         if status != 200 && status != 201 {
             return Err(crate::status_error(
@@ -1859,6 +2139,11 @@ impl Sink for ElasticsearchSink {
         } else {
             Ok(Health::Down(format!("status {status}")))
         }
+    }
+
+    fn note_source_lsn(&self, lsn: u64) {
+        self.source_lsn_ceiling
+            .fetch_max(lsn, std::sync::atomic::Ordering::Relaxed);
     }
 
     async fn has_pipeline(&self, name: &str) -> Result<bool, CoreError> {
@@ -2232,6 +2517,13 @@ mod tests {
     async fn a_refused_refresh_stops_the_rejects_listing_before_it_counts() {
         let target = FakeTarget::start(refresh_is_refused).await;
         let result = target.sink().list_rejects(10).await.map(|_| ());
+        assert_stopped_at_refresh(result, &target.seen());
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_stops_list_state_before_it_searches() {
+        let target = FakeTarget::start(refresh_is_refused).await;
+        let result = target.sink().list_state().await.map(|_| ());
         assert_stopped_at_refresh(result, &target.seen());
     }
 
@@ -3313,5 +3605,133 @@ mod tests {
             1,
             "must not issue search after failed refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn meta_version_base_noop_when_gte_retries_and_errors_after_three_overwrites() {
+        // Review #8: already >= requested base performs a single GET and zero PUTs.
+        let (url, seen) = queued_target(vec![(
+            200,
+            r#"{"orders":{"mappings":{"_meta":{"owner":"app","pg2osync":{"version_base":500}}}}}"#
+                .into(),
+        )])
+        .await;
+        let sink = es_sink(url);
+        sink.write_index_version_base("orders", 400)
+            .await
+            .expect("no-op when already >= base");
+        assert_eq!(crate::lock(&seen).len(), 1);
+
+        // Concurrent lower overwrite on attempt 1, succeeds on attempt 2, keeps owner key.
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"owner":"app"}}}}"#.into(),
+            ),
+            (200, r#"{"acknowledged":true}"#.into()),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"owner":"app","pg2osync":{"version_base":100}}}}}"#
+                    .into(),
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"owner":"app","pg2osync":{"version_base":100}}}}}"#
+                    .into(),
+            ),
+            (200, r#"{"acknowledged":true}"#.into()),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"owner":"app","pg2osync":{"version_base":500}}}}}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let sink = es_sink(url);
+        sink.write_index_version_base("orders", 500)
+            .await
+            .expect("retries and succeeds on second attempt");
+        let calls = crate::lock(&seen).clone();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[1].1.contains(r#""owner":"app""#));
+        assert!(calls[1].1.contains(r#""version_base":500"#));
+
+        // Always overwritten by a lower value: errors after 3 attempts.
+        let (url, _seen) = queued_target(vec![
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+            (200, r#"{"acknowledged":true}"#.into()),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+            (200, r#"{"acknowledged":true}"#.into()),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+            (200, r#"{"acknowledged":true}"#.into()),
+            (
+                200,
+                r#"{"orders":{"mappings":{"_meta":{"pg2osync":{"version_base":10}}}}}"#.into(),
+            ),
+        ])
+        .await;
+        let sink = es_sink(url);
+        let err = sink
+            .write_index_version_base("orders", 500)
+            .await
+            .expect_err("must error after 3 failed verifications");
+        assert!(err.to_string().contains("after 3 attempts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bulk_response_concrete_index_is_claimed_before_write_returns() {
+        // Review #1 (round 3): alias switched mid-flight so the bulk response
+        // returns `_index: "orders-v2"` while the request targeted "orders-alias".
+        let (url, _seen) = queued_target(vec![(
+            200,
+            r#"{"errors":false,"items":[{"index":{"_index":"orders-v2","_id":"1","status":201}}]}"#
+                .into(),
+        )])
+        .await;
+        let sink = es_sink(url);
+        let claimed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let claimed_ref = claimed.clone();
+        sink.set_index_claimer(std::sync::Arc::new(move |names| {
+            let claimed_ref = claimed_ref.clone();
+            Box::pin(async move {
+                claimed_ref.lock().unwrap().push(names);
+                Ok(())
+            })
+        }));
+        sink.write(vec![LsnOp {
+            position: Some(pg2osync_core::position::Position::from_bytes(b"1")),
+            op: DocumentOp::Upsert {
+                index: "orders-alias".into(),
+                id: "1".into(),
+                alias: None,
+                routing: None,
+                doc: json!({"id": "1"}),
+                version: Some(10),
+                pipeline: None,
+            },
+        }])
+        .await
+        .expect("bulk write succeeds");
+        let calls = claimed.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "must claim pre-write and post-response");
+        assert_eq!(calls[0], vec!["orders-alias"]);
+        assert_eq!(calls[1], vec!["orders-v2"]);
     }
 }

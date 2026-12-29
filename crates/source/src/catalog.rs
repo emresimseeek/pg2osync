@@ -8,6 +8,60 @@ use tokio_postgres::Client;
 pub struct TableCatalogInfo {
     pub relreplident: char,
     pub pk_columns: Vec<String>,
+    /// Columns covered by the `REPLICA IDENTITY USING INDEX` index when
+    /// `relreplident == 'i'`; empty otherwise.
+    pub replident_columns: Vec<String>,
+}
+
+/// PostgreSQL type names for a column and its matching array type, read from
+/// `format_type(atttypid, -1)` / `format_type(typarray, -1)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnType {
+    pub scalar: String,
+    pub array: String,
+    pub oid: u32,
+}
+
+/// Fetch the scalar and array SQL type names for `columns` of `schema.table`.
+pub async fn column_types(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+) -> Result<std::collections::HashMap<String, ColumnType>> {
+    if columns.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT a.attname::text, \
+                    format_type(a.atttypid, -1), \
+                    format_type(t.typarray, -1), \
+                    a.atttypid::int4 \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_type t ON t.oid = a.atttypid \
+             WHERE n.nspname = $1 AND c.relname = $2 \
+               AND a.attname = ANY($3::text[]) \
+               AND a.attnum > 0 AND NOT a.attisdropped",
+            &[&schema, &table, &columns],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot read column types of {schema}.{table}"))?;
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.get(0);
+        out.insert(
+            name,
+            ColumnType {
+                scalar: row.get(1),
+                array: row.get(2),
+                oid: row.get::<_, i32>(3) as u32,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// A managed PostgreSQL, recognised so an error can name the switch that
@@ -113,7 +167,8 @@ pub async fn check_wal_level(client: &Client) -> Result<()> {
     Ok(())
 }
 
-/// Fetch replica identity mode and primary-key columns for one table.
+/// Fetch replica identity mode, primary-key columns and (for `USING INDEX`)
+/// replica-identity index columns for one table.
 pub async fn table_info(client: &Client, schema: &str, name: &str) -> Result<TableCatalogInfo> {
     let row = client
         .query_one(
@@ -127,6 +182,15 @@ pub async fn table_info(client: &Client, schema: &str, name: &str) -> Result<Tab
                        JOIN pg_attribute a
                            ON a.attrelid = i.indrelid AND a.attnum = k.attnum
                        WHERE i.indrelid = c.oid AND i.indisprimary
+                   ), '{}'),
+                   COALESCE((
+                       SELECT array_agg(a.attname ORDER BY k.ord)
+                       FROM pg_index i
+                       JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                           ON true
+                       JOIN pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                       WHERE i.indrelid = c.oid AND i.indisreplident
                    ), '{}')
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -142,7 +206,93 @@ pub async fn table_info(client: &Client, schema: &str, name: &str) -> Result<Tab
         // it surfaces as a single-character string
         relreplident: repl.chars().next().unwrap_or('d'),
         pk_columns: row.get(1),
+        replident_columns: row.get(2),
     })
+}
+
+/// Refuse array-typed primary-key columns before loading or streaming.
+pub async fn check_no_array_pk(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    pk_columns: &[String],
+) -> Result<()> {
+    if pk_columns.is_empty() {
+        return Ok(());
+    }
+    let rows = client
+        .query(
+            "SELECT a.attname, format_type(a.atttypid, -1) \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_type t ON t.oid = a.atttypid \
+             JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+             WHERE n.nspname = $1 AND c.relname = $2 \
+               AND a.attname = ANY($3) \
+               AND a.attnum > 0 AND NOT a.attisdropped \
+               AND bt.typcategory = 'A'",
+            &[&schema, &name, &pk_columns],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect primary-key types of {schema}.{name}"))?;
+    if !rows.is_empty() {
+        let cols: Vec<String> = rows
+            .into_iter()
+            .map(|r| format!("{} ({})", r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect();
+        return Err(SourceError::Config(format!(
+            "table {schema}.{name} uses array primary-key column(s) [{}], which are not \
+             supported as document keys; use a scalar primary key or mark the table append_only",
+            cols.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse replica identities that cannot supply the table's primary key on
+/// updates and deletes.
+///
+/// The initial load always keys documents by the primary key; a `USING INDEX`
+/// identity whose index omits any primary-key column cannot deliver that key
+/// on deletes, and `NOTHING` delivers no key at all.
+pub fn check_table_replica_identity(
+    schema: &str,
+    name: &str,
+    info: &TableCatalogInfo,
+    append_only: bool,
+) -> Result<()> {
+    if append_only {
+        return Ok(());
+    }
+    match info.relreplident {
+        'n' => Err(SourceError::Config(format!(
+            "table {schema}.{name} has REPLICA IDENTITY NOTHING; deletes and updates \
+             cannot be replicated. Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT"
+        ))),
+        'i' if !info.pk_columns.is_empty() => {
+            let missing: Vec<&str> = info
+                .pk_columns
+                .iter()
+                .filter(|pk| !info.replident_columns.iter().any(|c| c == *pk))
+                .map(String::as_str)
+                .collect();
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(SourceError::Config(format!(
+                    "table {schema}.{name} has REPLICA IDENTITY USING INDEX covering [{}], \
+                     which omits primary key column(s) [{}]: snapshots key documents by \
+                     primary key while streamed updates/deletes only carry the identity index. \
+                     Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT \
+                     (or FULL if full before-images are required)",
+                    info.replident_columns.join(", "),
+                    missing.join(", "),
+                )))
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What the current role can and cannot do, so `validate` can report a
@@ -180,7 +330,8 @@ impl Preflight {
         if !self.publication_exists {
             sql.push(format!(
                 "CREATE PUBLICATION {publication} FOR TABLE {} \
-                 WITH (publish_via_partition_root = true);",
+                 WITH (publish = 'insert, update, delete, truncate', \
+                 publish_via_partition_root = true);",
                 tables.join(", ")
             ));
         }
@@ -324,8 +475,368 @@ pub async fn preflight(
     })
 }
 
+/// Properties of an existing publication, collected before comparing them
+/// against what logical replication requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicationState {
+    puballtables: bool,
+    pubinsert: bool,
+    pubupdate: bool,
+    pubdelete: bool,
+    pubtruncate: bool,
+    pubviaroot: bool,
+    /// `None` on PostgreSQL < 18 (where `pg_publication.pubgencols` does not
+    /// exist). On 18+, `'s'` publishes stored generated columns and `'n'` omits
+    /// them.
+    pubgencols: Option<String>,
+    /// Tables present in the publication (`schema.table`).
+    tables: std::collections::BTreeSet<String>,
+    /// Tables in `pg_publication_rel` with an explicit column list (`prattrs`).
+    column_lists: Vec<String>,
+    /// Tables in `pg_publication_tables` with a row filter (`rowfilter`).
+    row_filters: Vec<String>,
+    /// Configured tables that contain at least one stored generated column.
+    tables_with_stored_gencols: Vec<String>,
+    /// Configured tables that are partitioned (`relkind = 'p'`) or partitions
+    /// (`relispartition`).
+    partitioned_tables: Vec<String>,
+    /// True when every configured table is `append_only`, so missing `update`
+    /// or `delete` flags on the publication cannot lose data.
+    all_append_only: bool,
+}
+
+fn validate_publication_state(
+    publication: &str,
+    configured: &std::collections::BTreeSet<String>,
+    state: &PublicationState,
+) -> Result<Vec<String>> {
+    let pub_ident = quote_ident(publication);
+    let mut issues: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let table_list = configured
+        .iter()
+        .map(|t| {
+            let (s, n) = t.split_once('.').unwrap_or(("public", t));
+            format!("{}.{}", quote_ident(s), quote_ident(n))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dedicated_pub = format!("{}_pg2osync", publication);
+    let dedicated_ident = quote_ident(&dedicated_pub);
+
+    let missing_tables: Vec<String> = configured.difference(&state.tables).cloned().collect();
+    let extra_tables: Vec<String> = state.tables.difference(configured).cloned().collect();
+    let shared_with_others = !extra_tables.is_empty() || state.puballtables;
+
+    if !missing_tables.is_empty() {
+        let missing_sql = missing_tables
+            .iter()
+            .map(|t| {
+                let (s, n) = t.split_once('.').unwrap_or(("public", t));
+                format!("{}.{}", quote_ident(s), quote_ident(n))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if state.puballtables {
+            issues.push(format!(
+                "publication {publication} is FOR ALL TABLES but does not cover {:?}; \
+                 create a dedicated publication: CREATE PUBLICATION {dedicated_ident} FOR TABLE {table_list} \
+                 WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true);",
+                missing_tables
+            ));
+        } else {
+            issues.push(format!(
+                "publication {publication} is missing table(s) {:?}; add them with: \
+                 ALTER PUBLICATION {pub_ident} ADD TABLE {missing_sql}; \
+                 (or create a dedicated publication {dedicated_ident} for this pipeline)",
+                missing_tables
+            ));
+        }
+    }
+    if !extra_tables.is_empty() {
+        warnings.push(format!(
+            "publication {publication} also includes table(s) not in this config ({}); \
+             leaving them untouched because other consumers may use them",
+            extra_tables.join(", ")
+        ));
+    }
+
+    let mut missing_ops = Vec::new();
+    if !state.pubinsert {
+        missing_ops.push("insert");
+    }
+    if !state.all_append_only && !state.pubupdate {
+        missing_ops.push("update");
+    }
+    if !state.all_append_only && !state.pubdelete {
+        missing_ops.push("delete");
+    }
+    if !state.pubtruncate {
+        missing_ops.push("truncate");
+    }
+    if !missing_ops.is_empty() {
+        let needed_ops = if state.all_append_only {
+            "insert, truncate"
+        } else {
+            "insert, update, delete, truncate"
+        };
+        issues.push(format!(
+            "publication {publication} does not publish {}; run: \
+             ALTER PUBLICATION {pub_ident} SET (publish = '{needed_ops}');",
+            missing_ops.join(", ")
+        ));
+    }
+
+    if !state.pubviaroot && !state.partitioned_tables.is_empty() {
+        issues.push(format!(
+            "publication {publication} has publish_via_partition_root = false \
+             but table(s) {} are partitioned; run: \
+             ALTER PUBLICATION {pub_ident} SET (publish_via_partition_root = true);",
+            state.partitioned_tables.join(", ")
+        ));
+    }
+
+    if let Some(mode) = state.pubgencols.as_deref()
+        && mode != "s"
+        && !state.tables_with_stored_gencols.is_empty()
+    {
+        issues.push(format!(
+            "publication {publication} has publish_generated_columns = '{}' \
+             but table(s) {} contain stored generated columns; run: \
+             ALTER PUBLICATION {pub_ident} SET (publish_generated_columns = 'stored');",
+            if mode == "n" { "none" } else { mode },
+            state.tables_with_stored_gencols.join(", ")
+        ));
+    }
+
+    let filtered_row_filters: Vec<String> = state
+        .row_filters
+        .iter()
+        .filter(|q| configured.contains(*q))
+        .cloned()
+        .collect();
+    let filtered_col_lists: Vec<String> = state
+        .column_lists
+        .iter()
+        .filter(|q| configured.contains(*q))
+        .cloned()
+        .collect();
+    if !filtered_col_lists.is_empty() {
+        let remedy = if shared_with_others {
+            format!(
+                "create a dedicated publication without column lists: \
+                     CREATE PUBLICATION {dedicated_ident} FOR TABLE {table_list} \
+                     WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true);"
+            )
+        } else {
+            format!("ALTER PUBLICATION {pub_ident} SET TABLE {table_list};")
+        };
+        issues.push(format!(
+            "publication {publication} uses column list(s) on {}; {remedy}",
+            filtered_col_lists.join(", ")
+        ));
+    }
+
+    if !filtered_row_filters.is_empty() {
+        let remedy = if shared_with_others {
+            format!(
+                "create a dedicated publication without row filters: \
+                     CREATE PUBLICATION {dedicated_ident} FOR TABLE {table_list} \
+                     WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true);"
+            )
+        } else {
+            format!("ALTER PUBLICATION {pub_ident} SET TABLE {table_list};")
+        };
+        issues.push(format!(
+            "publication {publication} uses row filter(s) on {}; {remedy}",
+            filtered_row_filters.join(", ")
+        ));
+    }
+
+    if !issues.is_empty() {
+        return Err(SourceError::Config(format!(
+            "{} (drift is never auto-applied)",
+            issues.join("\n")
+        )));
+    }
+    Ok(warnings)
+}
+
+/// Whether `pg_publication` has `pubgencols` (PostgreSQL 18+).
+async fn server_has_pubgencols(client: &Client) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM pg_attribute \
+                 WHERE attrelid = 'pg_catalog.pg_publication'::regclass \
+                   AND attname = 'pubgencols' \
+                   AND NOT attisdropped \
+             )",
+            &[],
+        )
+        .await
+        .catalog_ctx(|| "cannot inspect pg_publication columns".into())?
+        .get(0))
+}
+
+/// Verify an existing publication publishes every configured table with all
+/// operations, `publish_via_partition_root = true`, no column lists, no row
+/// filters, and `publish_generated_columns = 'stored'` on PostgreSQL 18+ when
+/// any configured table has a stored generated column. Issues no DDL.
+pub async fn check_publication(
+    client: &Client,
+    publication: &str,
+    qualified_tables: &[String],
+) -> Result<()> {
+    check_publication_with_mode(client, publication, qualified_tables, false).await
+}
+
+pub async fn check_publication_with_mode(
+    client: &Client,
+    publication: &str,
+    qualified_tables: &[String],
+    all_append_only: bool,
+) -> Result<()> {
+    let has_gencols = server_has_pubgencols(client).await?;
+    let pub_sql = if has_gencols {
+        "SELECT oid, puballtables, pubinsert, pubupdate, pubdelete, pubtruncate, pubviaroot, \
+                pubgencols::text \
+         FROM pg_publication WHERE pubname = $1"
+    } else {
+        "SELECT oid, puballtables, pubinsert, pubupdate, pubdelete, pubtruncate, pubviaroot, \
+                NULL::text \
+         FROM pg_publication WHERE pubname = $1"
+    };
+    let Some(pub_row) = client
+        .query_opt(pub_sql, &[&publication])
+        .await
+        .catalog_ctx(|| format!("cannot read publication {publication}"))?
+    else {
+        return Err(SourceError::Config(format!(
+            "publication {publication} does not exist"
+        )));
+    };
+    let pub_oid: u32 = pub_row.get(0);
+
+    let configured: std::collections::BTreeSet<String> = qualified_tables.iter().cloned().collect();
+    let rows = client
+        .query(
+            "SELECT schemaname, tablename, rowfilter IS NOT NULL \
+             FROM pg_publication_tables \
+             WHERE pubname = $1",
+            &[&publication],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot read the tables of publication {publication}"))?;
+    let mut tables = std::collections::BTreeSet::new();
+    let mut row_filters = Vec::new();
+    for r in rows {
+        let s: String = r.get(0);
+        let t: String = r.get(1);
+        let qualified = format!("{s}.{t}");
+        if r.get::<_, bool>(2) && configured.contains(&qualified) {
+            row_filters.push(qualified.clone());
+        }
+        tables.insert(qualified);
+    }
+
+    // pg_publication_tables.attnames is populated even without an explicit
+    // column list; pg_publication_rel.prattrs is non-NULL only when one was set.
+    let col_list_rows = client
+        .query(
+            "SELECT n.nspname, c.relname \
+             FROM pg_publication_rel pr \
+             JOIN pg_class c ON c.oid = pr.prrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE pr.prpubid = $1 AND pr.prattrs IS NOT NULL \
+             ORDER BY n.nspname, c.relname",
+            &[&pub_oid],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect column lists of publication {publication}"))?;
+    let column_lists: Vec<String> = col_list_rows
+        .into_iter()
+        .map(|r| format!("{}.{}", r.get::<_, String>(0), r.get::<_, String>(1)))
+        .filter(|q| configured.contains(q))
+        .collect();
+
+    let mut tables_with_stored_gencols = Vec::new();
+    if has_gencols {
+        for qualified in &configured {
+            let (s, n) = qualified.split_once('.').unwrap_or(("public", qualified));
+            let has_stored: bool = client
+                .query_one(
+                    "SELECT EXISTS ( \
+                         SELECT 1 FROM pg_attribute a \
+                         JOIN pg_class c ON c.oid = a.attrelid \
+                         JOIN pg_namespace ns ON ns.oid = c.relnamespace \
+                         WHERE ns.nspname = $1 AND c.relname = $2 \
+                           AND a.attnum > 0 AND NOT a.attisdropped \
+                           AND a.attgenerated = 's' \
+                     )",
+                    &[&s, &n],
+                )
+                .await
+                .catalog_ctx(|| format!("cannot inspect generated columns of {qualified}"))?
+                .get(0);
+            if has_stored {
+                tables_with_stored_gencols.push(qualified.clone());
+            }
+        }
+    }
+
+    let mut partitioned_tables = Vec::new();
+    for qualified in &configured {
+        let (s, n) = qualified.split_once('.').unwrap_or(("public", qualified));
+        let is_partitioned: bool = client
+            .query_one(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_class c \
+                     JOIN pg_namespace ns ON ns.oid = c.relnamespace \
+                     WHERE ns.nspname = $1 AND c.relname = $2 \
+                       AND (c.relkind = 'p' OR c.relispartition) \
+                 )",
+                &[&s, &n],
+            )
+            .await
+            .catalog_ctx(|| format!("cannot inspect partitioning of {qualified}"))?
+            .get(0);
+        if is_partitioned {
+            partitioned_tables.push(qualified.clone());
+        }
+    }
+
+    let state = PublicationState {
+        puballtables: pub_row.get(1),
+        pubinsert: pub_row.get(2),
+        pubupdate: pub_row.get(3),
+        pubdelete: pub_row.get(4),
+        pubtruncate: pub_row.get(5),
+        pubviaroot: pub_row.get(6),
+        pubgencols: pub_row.get(7),
+        tables,
+        column_lists,
+        row_filters,
+        tables_with_stored_gencols,
+        partitioned_tables,
+        all_append_only,
+    };
+    let warnings = validate_publication_state(publication, &configured, &state)?;
+    for warning in warnings {
+        tracing::warn!(target: "pg2osync::catalog", "{warning}");
+    }
+    if !state.pubviaroot {
+        tracing::warn!(target: "pg2osync::catalog",
+            "publication {publication} has publish_via_partition_root = false; \
+             enable it before syncing partitioned tables: \
+             ALTER PUBLICATION {} SET (publish_via_partition_root = true);",
+            quote_ident(publication));
+    }
+    Ok(())
+}
+
 /// Create the publication covering exactly the configured tables if missing;
-/// detect drift when it exists.
+/// validate every publication attribute when it exists (without issuing DDL).
 ///
 /// `publish_via_partition_root` makes partitioned tables emit events under the
 /// parent relid so they match config entries.
@@ -333,6 +844,15 @@ pub async fn ensure_publication(
     client: &Client,
     publication: &str,
     qualified_tables: &[String],
+) -> Result<()> {
+    ensure_publication_with_mode(client, publication, qualified_tables, false).await
+}
+
+pub async fn ensure_publication_with_mode(
+    client: &Client,
+    publication: &str,
+    qualified_tables: &[String],
+    all_append_only: bool,
 ) -> Result<()> {
     let existing: Option<String> = client
         .query_opt(
@@ -346,11 +866,16 @@ pub async fn ensure_publication(
     match existing {
         None => {
             let table_list = qualified_tables.join(", ");
+            let options = if server_has_pubgencols(client).await? {
+                "publish = 'insert, update, delete, truncate', \
+                 publish_via_partition_root = true, publish_generated_columns = 'stored'"
+            } else {
+                "publish = 'insert, update, delete, truncate', publish_via_partition_root = true"
+            };
             client
                 .execute(
                     &format!(
-                        "CREATE PUBLICATION {publication} FOR TABLE {table_list} \
-                         WITH (publish_via_partition_root = true)"
+                        "CREATE PUBLICATION {publication} FOR TABLE {table_list} WITH ({options})"
                     ),
                     &[],
                 )
@@ -359,28 +884,8 @@ pub async fn ensure_publication(
             tracing::info!(target: "pg2osync::catalog", "created publication {publication}");
         }
         Some(_) => {
-            let configured: std::collections::BTreeSet<String> =
-                qualified_tables.iter().cloned().collect();
-            let rows = client
-                .query(
-                    "SELECT schemaname, tablename FROM pg_publication_tables \
-                     WHERE pubname = $1",
-                    &[&publication],
-                )
-                .await
-                .catalog_ctx(|| format!("cannot read the tables of publication {publication}"))?;
-            let mut current = std::collections::BTreeSet::new();
-            for r in rows {
-                let s: String = r.get(0);
-                let t: String = r.get(1);
-                current.insert(format!("{s}.{t}"));
-            }
-            if current != configured {
-                return Err(SourceError::Config(format!(
-                    "publication {publication} covers {current:?} but config wants {configured:?}; \
-                     drop and recreate it or align the config (drift is never auto-applied)"
-                )));
-            }
+            check_publication_with_mode(client, publication, qualified_tables, all_append_only)
+                .await?;
             tracing::debug!(target: "pg2osync::catalog", "publication {publication} matches config");
         }
     }
@@ -484,34 +989,92 @@ pub async fn drop_table_from_publication(
 pub struct SlotInfo {
     pub name: String,
     pub active: bool,
-    /// WAL the slot is holding back, in bytes. `None` before the slot's first
-    /// use, when it has no confirmed position yet.
+    /// WAL the slot forbids recycling, measured from `restart_lsn`, in bytes.
+    /// This is what actually holds disk space on the primary.
     pub retained_bytes: Option<i64>,
+    /// WAL between the server head and `confirmed_flush_lsn`, in bytes.
+    pub confirmed_lag_bytes: Option<i64>,
+    pub restart_lsn: Option<String>,
+    pub confirmed_flush_lsn: Option<String>,
+    /// Bytes remaining before the slot risks invalidation; negative once past
+    /// `max_slot_wal_keep_size`, `None` when unlimited (`-1`).
+    pub safe_wal_size: Option<i64>,
     /// The server's own verdict: `reserved`, `extended`, `unreserved` or
     /// `lost`. A lost slot cannot be resumed from at all, which is worth
     /// naming rather than leaving to be inferred from a large number.
     pub wal_status: String,
 }
 
+fn format_bytes(bytes: Option<i64>) -> String {
+    let Some(bytes) = bytes else {
+        return "unknown".into();
+    };
+    let sign = if bytes < 0 { "-" } else { "" };
+    let units = ["B", "kB", "MB", "GB", "TB"];
+    let mut value = (bytes as f64).abs();
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{sign}{value:.0} {}", units[unit])
+}
+
 impl SlotInfo {
     pub fn retained_pretty(&self) -> String {
-        match self.retained_bytes {
-            None => "unknown".into(),
-            Some(bytes) => {
-                let units = ["B", "kB", "MB", "GB", "TB"];
-                let mut value = bytes as f64;
-                let mut unit = 0;
-                while value >= 1024.0 && unit < units.len() - 1 {
-                    value /= 1024.0;
-                    unit += 1;
-                }
-                format!("{value:.0} {}", units[unit])
-            }
+        format_bytes(self.retained_bytes)
+    }
+
+    pub fn confirmed_lag_pretty(&self) -> String {
+        format_bytes(self.confirmed_lag_bytes)
+    }
+
+    pub fn safe_wal_pretty(&self) -> String {
+        match self.safe_wal_size {
+            None => "unlimited".into(),
+            Some(b) => format_bytes(Some(b)),
         }
+    }
+
+    /// Why this slot requires immediate operator attention, if it does.
+    pub fn alarm_reason(&self, max_retained_bytes: Option<i64>) -> Option<String> {
+        if self.wal_status == "lost" {
+            return Some(format!(
+                "slot {} has wal_status=lost and can no longer be resumed",
+                self.name
+            ));
+        }
+        if self.wal_status == "unreserved" {
+            return Some(format!(
+                "slot {} has wal_status=unreserved (safe_wal_size={}); WAL it needs may be removed",
+                self.name,
+                self.safe_wal_pretty()
+            ));
+        }
+        if let Some(safe) = self.safe_wal_size
+            && safe <= 0
+        {
+            return Some(format!(
+                "slot {} has exhausted safe_wal_size ({})",
+                self.name,
+                self.safe_wal_pretty()
+            ));
+        }
+        if let Some(limit) = max_retained_bytes
+            && self.retained_bytes.unwrap_or(0) > limit
+        {
+            return Some(format!(
+                "slot {} is holding {} from restart_lsn, over the {} limit",
+                self.name,
+                self.retained_pretty(),
+                format_bytes(Some(limit))
+            ));
+        }
+        None
     }
 }
 
-/// Every logical slot on the server, largest retention first.
+/// Every logical slot on the server, largest retention (`restart_lsn`) first.
 ///
 /// Reporting only the configured slot is what let ten forgotten ones pile up
 /// here: each was created by a run with a different `slot_name`, and nothing
@@ -520,7 +1083,11 @@ pub async fn all_slots(client: &Client) -> Result<Vec<SlotInfo>> {
     let rows = client
         .query(
             "SELECT slot_name, active, \
+                    pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, \
                     pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint, \
+                    restart_lsn::text, \
+                    confirmed_flush_lsn::text, \
+                    safe_wal_size::bigint, \
                     wal_status \
              FROM pg_replication_slots \
              WHERE slot_type = 'logical' \
@@ -535,12 +1102,16 @@ pub async fn all_slots(client: &Client) -> Result<Vec<SlotInfo>> {
             name: r.get(0),
             active: r.get(1),
             retained_bytes: r.get(2),
-            wal_status: r.get::<_, Option<String>>(3).unwrap_or_default(),
+            confirmed_lag_bytes: r.get(3),
+            restart_lsn: r.get(4),
+            confirmed_flush_lsn: r.get(5),
+            safe_wal_size: r.get(6),
+            wal_status: r.get::<_, Option<String>>(7).unwrap_or_default(),
         })
         .collect())
 }
 
-/// Say something about slots nobody is reading.
+/// Say something about slots nobody is reading or that are approaching loss.
 ///
 /// An inactive slot pins WAL forever at no cost to us and unbounded cost to the
 /// database's disk. Dropping one automatically would be wrong — it may belong
@@ -554,20 +1125,35 @@ pub async fn warn_about_idle_slots(client: &Client, configured: &str) {
             return;
         }
     };
+    for slot in &slots {
+        if let Some(reason) = slot.alarm_reason(None) {
+            tracing::warn!(target: "pg2osync::catalog", "{reason}");
+        }
+    }
     for slot in slots.iter().filter(|s| !s.active) {
         let retained = slot.retained_pretty();
+        let confirmed_lag = slot.confirmed_lag_pretty();
         if slot.name == configured {
             if slot.retained_bytes.unwrap_or(0) >= IDLE_SLOT_WARN_BYTES {
                 tracing::warn!(target: "pg2osync::catalog",
-                    "slot {} was idle and is holding {retained} of WAL; \
-                     that is the state that precedes a full disk", slot.name);
+                    "slot {} was idle and is holding {retained} of WAL (restart_lsn; \
+                     confirmed_lag={confirmed_lag}, safe_wal_size={}, wal_status={}); \
+                     that is the state that precedes a full disk",
+                    slot.name,
+                    slot.safe_wal_pretty(),
+                    slot.wal_status);
             }
             continue;
         }
         tracing::warn!(target: "pg2osync::catalog",
-            "replication slot {} is inactive and holding {retained} of WAL. \
+            "replication slot {} is inactive and holding {retained} of WAL \
+             (restart_lsn; confirmed_lag={confirmed_lag}, safe_wal_size={}, wal_status={}). \
              If it is a former slot_name of this pipeline, drop it: \
-             SELECT pg_drop_replication_slot('{}');", slot.name, slot.name);
+             SELECT pg_drop_replication_slot('{}');",
+            slot.name,
+            slot.safe_wal_pretty(),
+            slot.wal_status,
+            slot.name);
     }
 }
 
@@ -575,37 +1161,504 @@ pub async fn warn_about_idle_slots(client: &Client, configured: &str) {
 /// well before the disk does.
 const IDLE_SLOT_WARN_BYTES: i64 = 1024 * 1024 * 1024;
 
-/// Ensure the logical replication slot exists; returns its confirmed_flush_lsn.
-pub async fn ensure_slot(client: &Client, slot_name: &str) -> Result<Option<String>> {
+/// Parse a PostgreSQL `TIMELINE_HISTORY` file and prove whether `new_timeline`
+/// descends from `old_timeline` with every switch point at or after
+/// `checkpoint`.
+///
+/// Each non-comment line has the form `<parent_tli>\t<switchpoint_lsn>\t...`.
+/// Because PostgreSQL's switchpoint is `EndOfLog` (the exclusive end of the
+/// last record on the parent timeline) and our checkpoint is `end_lsn` or
+/// `wal_end`, every record ending at or before the switchpoint is shared by
+/// both timelines. Returns `Ok(min_switch_lsn)` when lineage is proven, or
+/// `Err(reason)` otherwise.
+pub fn check_timeline_lineage(
+    old_timeline: i32,
+    new_timeline: i32,
+    history_text: &str,
+    checkpoint: Lsn,
+) -> std::result::Result<Lsn, String> {
+    if old_timeline == new_timeline {
+        return Ok(checkpoint);
+    }
+    if new_timeline < old_timeline {
+        return Err(format!(
+            "timeline moved backwards from {old_timeline} to {new_timeline}"
+        ));
+    }
+    let mut parents: Vec<(i32, Lsn)> = Vec::new();
+    for line in history_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let (Some(tl_s), Some(lsn_s)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(tl) = tl_s.parse::<i32>() else {
+            continue;
+        };
+        let Ok(switch_lsn) = lsn_s.parse::<Lsn>() else {
+            return Err(format!(
+                "invalid switchpoint LSN {lsn_s:?} in timeline history"
+            ));
+        };
+        parents.push((tl, switch_lsn));
+    }
+    // Check whether old_timeline is an ancestor in this history file and that
+    // the switch point leaving old_timeline (and every later switch point) is
+    // at or past our checkpoint.
+    let Some(pos) = parents.iter().position(|(tl, _)| *tl == old_timeline) else {
+        return Err(format!(
+            "timeline {old_timeline} is not an ancestor of timeline {new_timeline}"
+        ));
+    };
+    let mut min_switch: Option<Lsn> = None;
+    for (_, switch_lsn) in &parents[pos..] {
+        if *switch_lsn < checkpoint {
+            return Err(format!(
+                "timeline {new_timeline} branched from {old_timeline} at {switch_lsn}, \
+                 before checkpoint {checkpoint}"
+            ));
+        }
+        min_switch = Some(min_switch.map_or(*switch_lsn, |m| m.min(*switch_lsn)));
+    }
+    min_switch.ok_or_else(|| {
+        format!("timeline {new_timeline} history had no switchpoint leaving {old_timeline}")
+    })
+}
+
+/// Fetch live `IDENTIFY_SYSTEM` and, when `prev_timeline` differs from the
+/// live timeline (and the live timeline > 1), `TIMELINE_HISTORY` over a single
+/// gated replication connection without starting replication.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_live_identity_and_history(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+    slot_name: &str,
+    publication: &str,
+    tls: &crate::tls::TlsSettings,
+    application_name: Option<&str>,
+    prev_timeline: Option<i32>,
+) -> Result<(ServerIdentity, Lsn, Option<String>)> {
+    use pgwire_replication::{ReplicationClient, ReplicationConfig};
+    let mut cfg = ReplicationConfig::new(host, user, password, database, slot_name, publication)
+        .with_port(port)
+        .with_tls(crate::tls::replication_config(tls));
+    if let Some(app) = application_name
+        && !app.is_empty()
+    {
+        cfg = cfg.with_application_name(app.to_string());
+    }
+    let mut client = ReplicationClient::connect_gated(cfg)
+        .await
+        .map_err(|e| SourceError::connect("replication connect_gated failed", e))?;
+    let ident = client
+        .identify_system()
+        .await
+        .map_err(|e| SourceError::connect("IDENTIFY_SYSTEM failed", e))?;
+    let need_history =
+        prev_timeline.is_some_and(|p| p != ident.timeline as i32) && ident.timeline > 1;
+    let history = if need_history {
+        let th = client.timeline_history(ident.timeline).await.map_err(|e| {
+            SourceError::connect(format!("TIMELINE_HISTORY {} failed", ident.timeline), e)
+        })?;
+        Some(String::from_utf8_lossy(&th.content).into_owned())
+    } else {
+        None
+    };
+    // Dropping (not shutdown()) closes the gate channel so pgwire-replication
+    // 0.5.0's serve_gate sends Terminate and exits instead of deadlocking.
+    drop(client);
+    Ok((
+        ServerIdentity {
+            system_identifier: ident.system_id,
+            timeline_id: ident.timeline as i32,
+        },
+        Lsn(ident.xlogpos.0),
+        history,
+    ))
+}
+
+/// Server identity used to detect failovers, restorations, and timelines that
+/// invalidate an existing checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    pub system_identifier: String,
+    pub timeline_id: i32,
+}
+
+/// Read the cluster's system identifier and current timeline.
+///
+/// Returns `Ok(None)` when a hardened server denies access (`42501`) rather
+/// than blocking startup; every other failure is propagated.
+pub async fn server_identity(client: &Client) -> Result<Option<ServerIdentity>> {
     match client
-        .query_opt(
-            "SELECT plugin FROM pg_replication_slots WHERE slot_name = $1",
-            &[&slot_name],
+        .query_one(
+            "SELECT (SELECT system_identifier::text FROM pg_control_system()), \
+                    (SELECT timeline_id FROM pg_control_checkpoint())",
+            &[],
         )
         .await
-        .catalog_ctx(|| format!("cannot read replication slot {slot_name}"))?
     {
-        Some(row) => {
-            let plugin: String = row.get(0);
-            if plugin != "pgoutput" {
-                return Err(SourceError::Config(format!(
-                    "slot {slot_name} uses plugin '{plugin}', expected pgoutput"
-                )));
-            }
+        Ok(row) => Ok(Some(ServerIdentity {
+            system_identifier: row.get(0),
+            timeline_id: row.get(1),
+        })),
+        Err(e)
+            if e.as_db_error().is_some_and(|db| {
+                db.code() == &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+            }) =>
+        {
+            tracing::warn!(target: "pg2osync::catalog",
+                "cannot read pg_control_system()/pg_control_checkpoint() (permission denied); \
+                 timeline and system-identifier changes cannot be detected automatically");
             Ok(None)
         }
-        None => {
-            client
-                .execute(
-                    "SELECT pg_create_logical_replication_slot($1, 'pgoutput')",
-                    &[&slot_name],
-                )
-                .await
-                .catalog_ctx(|| format!("creating slot {slot_name} failed"))?;
-            tracing::info!(target: "pg2osync::catalog", "created replication slot {slot_name}");
-            Ok(None)
+        Err(e) => Err(SourceError::catalog(
+            "cannot read PostgreSQL system identifier and timeline",
+            e,
+        )),
+    }
+}
+
+/// Continuity-relevant state of one logical replication slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotState {
+    pub plugin: String,
+    pub database: Option<String>,
+    pub active: bool,
+    pub active_pid: Option<i32>,
+    pub temporary: bool,
+    pub wal_status: String,
+    /// Populated on PostgreSQL 17+ when the slot has been invalidated.
+    pub invalidation_reason: Option<String>,
+    /// Whether the slot was created with `failover = true` (PostgreSQL 17+).
+    pub failover: bool,
+    pub restart_lsn: Option<Lsn>,
+    pub confirmed_flush_lsn: Option<Lsn>,
+    pub current_lsn: Option<Lsn>,
+}
+
+impl SlotState {
+    /// True once PostgreSQL reports the slot unusable (`wal_status = 'lost'`
+    /// or `invalidation_reason` set on PostgreSQL 17+).
+    pub fn is_lost(&self) -> bool {
+        self.wal_status == "lost" || self.invalidation_reason.is_some()
+    }
+}
+
+async fn server_slot_columns(client: &Client) -> Result<(bool, bool)> {
+    let row = client
+        .query_one(
+            "SELECT \
+                 EXISTS ( \
+                     SELECT 1 FROM pg_attribute \
+                     WHERE attrelid = 'pg_catalog.pg_replication_slots'::regclass \
+                       AND attname = 'invalidation_reason' \
+                       AND NOT attisdropped \
+                 ), \
+                 EXISTS ( \
+                     SELECT 1 FROM pg_attribute \
+                     WHERE attrelid = 'pg_catalog.pg_replication_slots'::regclass \
+                       AND attname = 'failover' \
+                       AND NOT attisdropped \
+                 )",
+            &[],
+        )
+        .await
+        .catalog_ctx(|| "cannot inspect pg_replication_slots columns".into())?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Read the continuity fields of `slot_name`, or `None` if it does not exist.
+pub async fn slot_continuity_info(client: &Client, slot_name: &str) -> Result<Option<SlotState>> {
+    let (has_reason, has_failover) = server_slot_columns(client).await?;
+    let reason_col = if has_reason {
+        "invalidation_reason"
+    } else {
+        "NULL::text"
+    };
+    let failover_col = if has_failover { "failover" } else { "false" };
+    let sql = format!(
+        "SELECT plugin, database, active, active_pid, temporary, wal_status, {reason_col}, \
+                {failover_col}, restart_lsn::text, confirmed_flush_lsn::text, \
+                pg_current_wal_lsn()::text \
+         FROM pg_replication_slots WHERE slot_name = $1"
+    );
+    let Some(row) = client
+        .query_opt(&sql, &[&slot_name])
+        .await
+        .catalog_ctx(|| format!("cannot read replication slot {slot_name}"))?
+    else {
+        return Ok(None);
+    };
+    let parse_opt = |idx: usize| -> Result<Option<Lsn>> {
+        match row.get::<_, Option<String>>(idx) {
+            Some(text) => Ok(Some(text.parse::<Lsn>()?)),
+            None => Ok(None),
+        }
+    };
+    Ok(Some(SlotState {
+        plugin: row.get(0),
+        database: row.get(1),
+        active: row.get(2),
+        active_pid: row.get(3),
+        temporary: row.get(4),
+        wal_status: row.get::<_, Option<String>>(5).unwrap_or_default(),
+        invalidation_reason: row.get(6),
+        failover: row.get(7),
+        restart_lsn: parse_opt(8)?,
+        confirmed_flush_lsn: parse_opt(9)?,
+        current_lsn: parse_opt(10)?,
+    }))
+}
+
+fn slot_advisory_key(database: &str, slot_name: &str) -> i64 {
+    // Deterministic FNV-1a 64-bit hash so every instance agrees on the lock id.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in database
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0))
+        .chain(slot_name.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash as i64
+}
+
+fn validate_slot_owner(slot_name: &str, current_db: &str, state: &SlotState) -> Result<()> {
+    if state.plugin != "pgoutput" {
+        return Err(SourceError::Config(format!(
+            "slot {slot_name} uses plugin '{}', expected pgoutput",
+            state.plugin
+        )));
+    }
+    if state.database.as_deref() != Some(current_db) {
+        return Err(SourceError::Config(format!(
+            "slot {slot_name} belongs to database {:?}, not current database {:?}",
+            state.database, current_db
+        )));
+    }
+    Ok(())
+}
+
+fn slot_create_sql(failover: bool) -> &'static str {
+    if failover {
+        "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)"
+    } else {
+        "SELECT pg_create_logical_replication_slot($1, 'pgoutput')"
+    }
+}
+
+fn slot_create_hint(slot_name: &str, failover: bool) -> String {
+    if failover {
+        format!(
+            "SELECT pg_create_logical_replication_slot('{slot_name}', 'pgoutput', false, false, true);"
+        )
+    } else {
+        format!("SELECT pg_create_logical_replication_slot('{slot_name}', 'pgoutput');")
+    }
+}
+
+/// Compute a deterministic fingerprint of a publication's OID + sorted member
+/// tables so recreating a publication or changing membership bumps generation (S2).
+pub async fn publication_membership_fingerprint(
+    client: &Client,
+    publication: &str,
+) -> Result<Option<String>> {
+    let Some(pub_row) = client
+        .query_opt(
+            "SELECT oid::text FROM pg_publication WHERE pubname = $1",
+            &[&publication],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot read publication {publication}"))?
+    else {
+        return Ok(None);
+    };
+    let pub_oid: String = pub_row.get(0);
+    let rows = client
+        .query(
+            "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 \
+             ORDER BY schemaname, tablename",
+            &[&publication],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot list tables in publication {publication}"))?;
+    let mut members = Vec::with_capacity(rows.len() + 1);
+    members.push(format!("oid={pub_oid}"));
+    for r in rows {
+        let schema: String = r.get(0);
+        let table: String = r.get(1);
+        members.push(format!("{schema}.{table}"));
+    }
+    Ok(Some(pg2osync_core::stream_state::publication_fingerprint(
+        &members,
+    )))
+}
+
+/// Ensure the logical replication slot exists and is usable.
+///
+/// Validates plugin and owning database, refuses to drop an active slot, and
+/// serializes slot creation/replacement across instances with a PostgreSQL
+/// advisory lock, re-reading slot state under the lock before acting.
+///
+/// Returns `Ok(true)` when the slot was created fresh or replaced, and
+/// `Ok(false)` when an existing healthy slot was left untouched (zero DDL).
+pub async fn ensure_slot_with_policy(
+    client: &Client,
+    slot_name: &str,
+    auto_recover: bool,
+) -> Result<bool> {
+    ensure_slot_with_policy_and_failover(client, slot_name, auto_recover, None).await
+}
+
+/// Same as [`ensure_slot_with_policy`], applying an explicit `failover` setting
+/// on PostgreSQL 17+ when creating or recreating the slot.
+pub async fn ensure_slot_with_policy_and_failover(
+    client: &Client,
+    slot_name: &str,
+    auto_recover: bool,
+    configured_failover: Option<bool>,
+) -> Result<bool> {
+    let current_db: String = client
+        .query_one("SELECT current_database()", &[])
+        .await
+        .catalog_ctx(|| "cannot read current_database()".into())?
+        .get(0);
+    if let Some(state) = slot_continuity_info(client, slot_name).await? {
+        validate_slot_owner(slot_name, &current_db, &state)?;
+        if !state.is_lost() {
+            return Ok(false);
         }
     }
+
+    let lock_key = slot_advisory_key(&current_db, slot_name);
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&lock_key])
+        .await
+        .catalog_ctx(|| format!("acquiring advisory lock for slot {slot_name} failed"))?;
+
+    let result = ensure_slot_locked(
+        client,
+        slot_name,
+        &current_db,
+        auto_recover,
+        configured_failover,
+    )
+    .await;
+    if let Err(e) = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&lock_key])
+        .await
+    {
+        tracing::warn!(target: "pg2osync::catalog",
+            "could not release advisory lock for slot {slot_name}: {e}");
+    }
+    result
+}
+
+async fn ensure_slot_locked(
+    client: &Client,
+    slot_name: &str,
+    current_db: &str,
+    auto_recover: bool,
+    configured_failover: Option<bool>,
+) -> Result<bool> {
+    let Some(state) = slot_continuity_info(client, slot_name).await? else {
+        let failover = configured_failover.unwrap_or(false);
+        client
+            .execute(slot_create_sql(failover), &[&slot_name])
+            .await
+            .catalog_ctx(|| format!("creating slot {slot_name} (failover={failover}) failed"))?;
+        tracing::info!(target: "pg2osync::catalog",
+            "created replication slot {slot_name} (failover={failover})");
+        return Ok(true);
+    };
+    validate_slot_owner(slot_name, current_db, &state)?;
+    if !state.is_lost() {
+        tracing::info!(target: "pg2osync::catalog",
+            "replication slot {slot_name} is now healthy under advisory lock; keeping it");
+        return Ok(false);
+    }
+    if state.active {
+        return Err(SourceError::SlotLost(format!(
+            "replication slot {slot_name} is invalidated (wal_status={}) but currently active \
+             (active_pid={:?}); refusing to drop a slot in use",
+            state.wal_status, state.active_pid
+        )));
+    }
+    let reason = state
+        .invalidation_reason
+        .as_deref()
+        .unwrap_or(&state.wal_status);
+    let create_hint = slot_create_hint(slot_name, state.failover);
+    let remedy = format!("SELECT pg_drop_replication_slot('{slot_name}'); {create_hint}");
+    if !auto_recover {
+        return Err(SourceError::SlotLost(format!(
+            "replication slot {slot_name} was invalidated \
+             (wal_status={}, reason={reason}, failover={}) and automatic recovery is disabled \
+             (auto_recover_lost_slot = false). Run: {remedy}",
+            state.wal_status, state.failover
+        )));
+    }
+    tracing::warn!(target: "pg2osync::catalog",
+        "replication slot {slot_name} was invalidated (wal_status={}, reason={reason}, failover={}); \
+         recreating it — a full load and stale-document sweep will follow",
+        state.wal_status,
+        state.failover);
+    if let Err(e) = client
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot_name])
+        .await
+    {
+        let err = SourceError::catalog(
+            format!(
+                "dropping invalidated slot {slot_name} failed; run as a privileged role: {remedy}"
+            ),
+            e,
+        );
+        if err.is_timeout() {
+            return Err(err);
+        }
+        return Err(SourceError::SlotLost(format!("{err}")));
+    }
+    let create_failover = configured_failover.unwrap_or(state.failover);
+    if let Err(e) = client
+        .execute(slot_create_sql(create_failover), &[&slot_name])
+        .await
+    {
+        let err = SourceError::catalog(
+            format!(
+                "recreating slot {slot_name} (failover={create_failover}) failed; run as a privileged role: \
+                 {create_hint}"
+            ),
+            e,
+        );
+        if err.is_timeout() {
+            return Err(err);
+        }
+        return Err(SourceError::SlotLost(format!("{err}")));
+    }
+    tracing::info!(target: "pg2osync::catalog",
+        "recreated replication slot {slot_name} (failover={create_failover})");
+    Ok(true)
+}
+
+/// Ensure the logical replication slot exists and is usable with automatic
+/// recovery enabled.
+pub async fn ensure_slot_checked(client: &Client, slot_name: &str) -> Result<bool> {
+    ensure_slot_with_policy(client, slot_name, true).await
+}
+
+/// Ensure the logical replication slot exists; returns its confirmed_flush_lsn.
+pub async fn ensure_slot(client: &Client, slot_name: &str) -> Result<Option<String>> {
+    ensure_slot_checked(client, slot_name).await?;
+    Ok(None)
 }
 
 pub async fn drop_slot(client: &Client, slot_name: &str) -> Result<()> {
@@ -641,27 +1694,30 @@ pub async fn drop_publication(client: &Client, publication: &str) -> Result<()> 
     Ok(())
 }
 
-/// How much room a slot has before the server starts discarding WAL it still
-/// needs.
+/// One slot's WAL pressure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotPressure {
     /// `reserved`, `extended`, `unreserved` or `lost`. Anything past
     /// `extended` means the slot is living on borrowed WAL.
     pub wal_status: String,
+    /// Populated on PostgreSQL 17+ when the slot has been invalidated.
+    pub invalidation_reason: Option<String>,
     /// Bytes that may still be written before this slot risks invalidation.
     /// `None` when `max_slot_wal_keep_size = -1`, where there is no limit to
     /// approach — and no protection either.
     pub safe_wal_size: Option<i64>,
-    /// WAL the slot is holding back, which is the number to watch when there is
-    /// no limit to measure against.
+    /// WAL the slot is holding back from `restart_lsn`, which is what actually
+    /// pins disk space.
     pub retained_bytes: Option<i64>,
+    /// WAL between the server head and `confirmed_flush_lsn`.
+    pub confirmed_lag_bytes: Option<i64>,
 }
 
 impl SlotPressure {
     /// The slot has been invalidated: it can no longer be used to stream, and
     /// nothing recovers it.
     pub fn lost(&self) -> bool {
-        self.wal_status == "lost"
+        self.wal_status == "lost" || self.invalidation_reason.is_some()
     }
 
     /// The slot is past the WAL the server promised to keep, so every further
@@ -680,19 +1736,30 @@ impl SlotPressure {
 /// shared-memory read under one LWLock, not a catalog scan, so it can be polled
 /// as often as a load needs to.
 pub async fn slot_pressure(client: &Client, slot_name: &str) -> Result<Option<SlotPressure>> {
+    let (has_reason, _) = server_slot_columns(client).await?;
+    let reason_col = if has_reason {
+        "invalidation_reason"
+    } else {
+        "NULL::text"
+    };
+    let sql = format!(
+        "SELECT wal_status, {reason_col}, safe_wal_size::bigint, \
+                pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, \
+                pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
+         FROM pg_replication_slots WHERE slot_name = $1"
+    );
     let row = client
-        .query_opt(
-            "SELECT wal_status, safe_wal_size::bigint,                     pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint              FROM pg_replication_slots WHERE slot_name = $1",
-            &[&slot_name],
-        )
+        .query_opt(&sql, &[&slot_name])
         .await
         .catalog_ctx(|| "cannot read replication slot pressure".into())?;
     Ok(row.map(|r| SlotPressure {
         // restart_lsn, not confirmed_flush_lsn: the former is what actually
         // pins WAL, and the two can be far apart during a load
         wal_status: r.get::<_, Option<String>>(0).unwrap_or_default(),
-        safe_wal_size: r.get(1),
-        retained_bytes: r.get(2),
+        invalidation_reason: r.get(1),
+        safe_wal_size: r.get(2),
+        retained_bytes: r.get(3),
+        confirmed_lag_bytes: r.get(4),
     }))
 }
 
@@ -703,13 +1770,20 @@ pub async fn slot_pressure(client: &Client, slot_name: &str) -> Result<Option<Sl
 /// about the name in the config. Reporting it is the difference between an
 /// alert that fires and an outage nobody saw coming.
 pub async fn all_slot_pressure(client: &Client) -> Result<Vec<(String, bool, SlotPressure)>> {
+    let (has_reason, _) = server_slot_columns(client).await?;
+    let reason_col = if has_reason {
+        "invalidation_reason"
+    } else {
+        "NULL::text"
+    };
+    let sql = format!(
+        "SELECT slot_name, active, wal_status, {reason_col}, safe_wal_size::bigint, \
+                pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, \
+                pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint \
+         FROM pg_replication_slots WHERE slot_type = 'logical' ORDER BY slot_name"
+    );
     let rows = client
-        .query(
-            "SELECT slot_name, active, wal_status, safe_wal_size::bigint, \
-                    pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint \
-             FROM pg_replication_slots WHERE slot_type = 'logical' ORDER BY slot_name",
-            &[],
-        )
+        .query(&sql, &[])
         .await
         .catalog_ctx(|| "cannot read replication slots".into())?;
     Ok(rows
@@ -720,12 +1794,32 @@ pub async fn all_slot_pressure(client: &Client) -> Result<Vec<(String, bool, Slo
                 r.get::<_, bool>(1),
                 SlotPressure {
                     wal_status: r.get::<_, Option<String>>(2).unwrap_or_default(),
-                    safe_wal_size: r.get(3),
-                    retained_bytes: r.get(4),
+                    invalidation_reason: r.get(3),
+                    safe_wal_size: r.get(4),
+                    retained_bytes: r.get(5),
+                    confirmed_lag_bytes: r.get(6),
                 },
             )
         })
         .collect())
+}
+
+/// Walsender backends currently blocked in `WaitForStandbyConfirmation`,
+/// which occurs when a physical slot listed in `synchronized_standby_slots`
+/// is missing, inactive, or left over from a former primary after promotion.
+pub async fn standby_wait_walsenders(client: &Client) -> Result<Vec<(i32, String)>> {
+    let rows = client
+        .query(
+            "SELECT pid, COALESCE(application_name, '') \
+             FROM pg_stat_activity \
+             WHERE backend_type = 'walsender' \
+               AND wait_event = 'WaitForStandbyConfirmation' \
+             ORDER BY pid",
+            &[],
+        )
+        .await
+        .catalog_ctx(|| "cannot inspect pg_stat_activity for standby wait".into())?;
+    Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// Current confirmed_flush_lsn of a slot, if it exists.
@@ -831,16 +1925,248 @@ mod tests {
     }
 
     #[test]
-    fn retention_is_reported_in_units_an_operator_reads() {
-        let slot = |bytes| SlotInfo {
+    fn retention_is_reported_in_units_an_operator_reads_and_alarms_on_restart_and_status() {
+        let mk = |retained, confirmed, safe, status: &str| SlotInfo {
             name: "s".into(),
             active: false,
-            retained_bytes: bytes,
-            wal_status: "reserved".into(),
+            retained_bytes: retained,
+            confirmed_lag_bytes: confirmed,
+            restart_lsn: Some("0/10".into()),
+            confirmed_flush_lsn: Some("0/20".into()),
+            safe_wal_size: safe,
+            wal_status: status.into(),
         };
-        assert_eq!(slot(Some(512)).retained_pretty(), "512 B");
-        assert_eq!(slot(Some(3 * 1024 * 1024 * 1024)).retained_pretty(), "3 GB");
-        // a slot created but never read has no confirmed position yet
-        assert_eq!(slot(None).retained_pretty(), "unknown");
+        assert_eq!(
+            mk(Some(512), None, Some(1024), "reserved").retained_pretty(),
+            "512 B"
+        );
+        assert_eq!(
+            mk(
+                Some(3 * 1024 * 1024 * 1024),
+                Some(1024),
+                Some(-2048),
+                "reserved"
+            )
+            .retained_pretty(),
+            "3 GB"
+        );
+        assert_eq!(
+            mk(None, None, None, "reserved").retained_pretty(),
+            "unknown"
+        );
+        assert_eq!(
+            mk(None, None, None, "reserved").safe_wal_pretty(),
+            "unlimited"
+        );
+        assert_eq!(
+            mk(None, None, Some(-2048), "unreserved").safe_wal_pretty(),
+            "-2 kB"
+        );
+
+        // Alarm checks restart_lsn (retained_bytes), not confirmed_lag_bytes.
+        let healthy = mk(Some(100), Some(10_000), Some(5_000), "reserved");
+        assert!(healthy.alarm_reason(Some(500)).is_none());
+        let over = mk(Some(1000), Some(100), Some(5_000), "reserved");
+        assert!(
+            over.alarm_reason(Some(500))
+                .expect("over restart limit")
+                .contains("restart_lsn")
+        );
+        assert!(
+            mk(Some(0), Some(0), Some(0), "reserved")
+                .alarm_reason(None)
+                .is_some()
+        );
+        assert!(
+            mk(Some(0), Some(0), None, "unreserved")
+                .alarm_reason(None)
+                .is_some()
+        );
+        assert!(
+            mk(Some(0), Some(0), None, "lost")
+                .alarm_reason(None)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn publication_validation_reports_every_missing_flag_and_filter() {
+        let configured: std::collections::BTreeSet<String> =
+            ["public.users".to_string()].into_iter().collect();
+        let bad = PublicationState {
+            puballtables: false,
+            pubinsert: true,
+            pubupdate: false,
+            pubdelete: false,
+            pubtruncate: false,
+            pubviaroot: false,
+            pubgencols: Some("n".into()),
+            tables: configured.clone(),
+            column_lists: vec!["public.users".into()],
+            row_filters: vec!["public.users".into()],
+            tables_with_stored_gencols: vec!["public.users".into()],
+            partitioned_tables: vec!["public.users".into()],
+            all_append_only: false,
+        };
+        let msg = validate_publication_state("pg2osync_pub", &configured, &bad)
+            .expect_err("bad publication must be refused")
+            .to_string();
+        assert!(
+            msg.contains("publish = 'insert, update, delete, truncate'"),
+            "{msg}"
+        );
+        assert!(msg.contains("publish_via_partition_root = true"), "{msg}");
+        assert!(
+            msg.contains("publish_generated_columns = 'stored'"),
+            "{msg}"
+        );
+        assert!(msg.contains("column list(s)"), "{msg}");
+        assert!(msg.contains("row filter(s)"), "{msg}");
+        assert!(msg.contains("SET TABLE \"public\".\"users\""), "{msg}");
+
+        // Shared publication with extra tables warns instead of refusing and
+        // never recommends SET TABLE (which would drop other consumers' tables).
+        let mut shared_tables = configured.clone();
+        shared_tables.insert("public.other".to_string());
+        let shared_bad_filter = PublicationState {
+            puballtables: false,
+            pubinsert: true,
+            pubupdate: true,
+            pubdelete: true,
+            pubtruncate: true,
+            pubviaroot: true,
+            pubgencols: None,
+            tables: shared_tables.clone(),
+            column_lists: vec![],
+            row_filters: vec!["public.users".into()],
+            tables_with_stored_gencols: vec![],
+            partitioned_tables: vec![],
+            all_append_only: false,
+        };
+        let shared_msg = validate_publication_state("shared_pub", &configured, &shared_bad_filter)
+            .expect_err("row filter must still be refused")
+            .to_string();
+        assert!(
+            !shared_msg.contains("SET TABLE"),
+            "must not suggest SET TABLE on a shared publication: {shared_msg}"
+        );
+        assert!(
+            shared_msg.contains("CREATE PUBLICATION"),
+            "must suggest a dedicated publication: {shared_msg}"
+        );
+
+        let shared_ok = PublicationState {
+            row_filters: vec![],
+            ..shared_bad_filter
+        };
+        let warnings = validate_publication_state("shared_pub", &configured, &shared_ok)
+            .expect("extra tables in shared publication must warn, not refuse");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("public.other"));
+
+        // Append-only tables allow missing update/delete.
+        let append_only_ok = PublicationState {
+            puballtables: false,
+            pubinsert: true,
+            pubupdate: false,
+            pubdelete: false,
+            pubtruncate: true,
+            pubviaroot: false,
+            pubgencols: Some("n".into()),
+            tables: configured.clone(),
+            column_lists: vec![],
+            row_filters: vec![],
+            tables_with_stored_gencols: vec![],
+            partitioned_tables: vec![],
+            all_append_only: true,
+        };
+        assert!(validate_publication_state("pg2osync_pub", &configured, &append_only_ok).is_ok());
+
+        let ok = PublicationState {
+            puballtables: false,
+            pubinsert: true,
+            pubupdate: true,
+            pubdelete: true,
+            pubtruncate: true,
+            pubviaroot: false,
+            pubgencols: Some("n".into()),
+            tables: configured.clone(),
+            column_lists: vec![],
+            row_filters: vec![],
+            tables_with_stored_gencols: vec![],
+            partitioned_tables: vec![],
+            all_append_only: false,
+        };
+        assert!(
+            validate_publication_state("pg2osync_pub", &configured, &ok).is_ok(),
+            "non-partitioned tables must stay accepted when publish_via_partition_root = false"
+        );
+    }
+
+    #[test]
+    fn slot_owner_rejects_other_database_and_advisory_key_is_stable() {
+        let wrong_db = SlotState {
+            plugin: "pgoutput".into(),
+            database: Some("otherdb".into()),
+            active: false,
+            active_pid: None,
+            temporary: false,
+            wal_status: "lost".into(),
+            invalidation_reason: Some("wal_removed".into()),
+            failover: false,
+            restart_lsn: None,
+            confirmed_flush_lsn: None,
+            current_lsn: None,
+        };
+        let msg = validate_slot_owner("s", "mydb", &wrong_db)
+            .expect_err("slot from another database must be refused")
+            .to_string();
+        assert!(msg.contains("otherdb") && msg.contains("mydb"), "{msg}");
+        assert_eq!(slot_advisory_key("db", "s"), slot_advisory_key("db", "s"));
+        assert_ne!(slot_advisory_key("db1", "s"), slot_advisory_key("db2", "s"));
+    }
+
+    #[test]
+    fn timeline_lineage_requires_successor_after_checkpoint() {
+        let hist = "1\t0/5000000\tno recovery target specified\n";
+        assert_eq!(
+            check_timeline_lineage(1, 2, hist, Lsn(0x4000000)),
+            Ok(Lsn(0x5000000))
+        );
+        // Equality is safe: switchpoint is EndOfLog, so every record ending at
+        // 0/5000000 is shared by timeline 1 and timeline 2.
+        assert_eq!(
+            check_timeline_lineage(1, 2, hist, Lsn(0x5000000)),
+            Ok(Lsn(0x5000000))
+        );
+        assert!(check_timeline_lineage(1, 2, hist, Lsn(0x6000000)).is_err());
+        assert!(check_timeline_lineage(3, 2, hist, Lsn(0x1000000)).is_err());
+        assert!(check_timeline_lineage(2, 3, hist, Lsn(0x1000000)).is_err());
+    }
+
+    #[test]
+    fn unrelated_table_filter_and_column_list_are_ignored() {
+        let configured = std::collections::BTreeSet::from(["public.users".to_string()]);
+        let state = PublicationState {
+            puballtables: false,
+            pubinsert: true,
+            pubupdate: true,
+            pubdelete: true,
+            pubtruncate: true,
+            pubviaroot: false,
+            pubgencols: None,
+            tables: std::collections::BTreeSet::from([
+                "public.users".to_string(),
+                "public.other".to_string(),
+            ]),
+            column_lists: vec!["public.other".to_string()],
+            row_filters: vec!["public.other".to_string()],
+            tables_with_stored_gencols: vec![],
+            partitioned_tables: vec![],
+            all_append_only: false,
+        };
+        let warnings = validate_publication_state("shared_pub", &configured, &state)
+            .expect("filters and column lists on unsynced tables must not block startup");
+        assert!(warnings.iter().any(|w| w.contains("public.other")));
     }
 }

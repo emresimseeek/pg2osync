@@ -476,16 +476,65 @@ pub struct Pending {
     through: HashMap<((String, String), String), Vec<Value>>,
     seen: HashSet<(String, String, String)>,
     seen_by_child: HashSet<((String, String), String, String)>,
+    parent_bytes: HashMap<(String, String), usize>,
+    named_bytes: HashMap<(String, String), usize>,
+    through_bytes: HashMap<((String, String), String), usize>,
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(estimate_value_bytes).sum::<usize>() + 16,
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, val)| k.len() + estimate_value_bytes(val))
+                .sum::<usize>()
+                + 16
+        }
+    }
+}
+
+fn estimate_row_bytes(change: &RowChange) -> usize {
+    use crate::event::RowKind;
+    let payload = match &change.kind {
+        RowKind::Insert { pk, doc } => estimate_value_bytes(pk) + estimate_value_bytes(doc),
+        RowKind::Update {
+            pk,
+            previous_pk,
+            doc,
+            unchanged_toast_columns,
+            before,
+        } => {
+            estimate_value_bytes(pk)
+                + previous_pk.as_ref().map_or(0, estimate_value_bytes)
+                + estimate_value_bytes(doc)
+                + unchanged_toast_columns
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                + before.as_ref().map_or(0, estimate_value_bytes)
+        }
+        RowKind::Delete { pk, before } => {
+            estimate_value_bytes(pk) + before.as_ref().map_or(0, estimate_value_bytes)
+        }
+    };
+    change.schema.len() + change.table.len() + payload + 32
 }
 
 impl Pending {
     pub fn hold_parent(&mut self, table: (String, String), change: RowChange) {
+        let size = estimate_row_bytes(&change);
+        *self.parent_bytes.entry(table.clone()).or_default() += size;
         self.parents.entry(table).or_default().push(change);
     }
 
     pub fn name_parent(&mut self, table: (String, String), key: Value) {
         let id = (table.0.clone(), table.1.clone(), key_lookup(&key));
         if self.seen.insert(id) {
+            let size = estimate_value_bytes(&key);
+            *self.named_bytes.entry(table.clone()).or_default() += size;
             self.named.entry(table).or_default().push(key);
         }
     }
@@ -499,10 +548,10 @@ impl Pending {
     pub fn name_by_child(&mut self, table: (String, String), field: &str, child_key: Value) {
         let id = (table.clone(), field.to_string(), key_lookup(&child_key));
         if self.seen_by_child.insert(id) {
-            self.through
-                .entry((table, field.to_string()))
-                .or_default()
-                .push(child_key);
+            let size = estimate_value_bytes(&child_key);
+            let group = (table, field.to_string());
+            *self.through_bytes.entry(group.clone()).or_default() += size;
+            self.through.entry(group).or_default().push(child_key);
         }
     }
 
@@ -512,6 +561,7 @@ impl Pending {
     /// what turns them into named parents — after which the group is read
     /// exactly as a group of changed junction rows would have been.
     pub fn take_by_child(&mut self) -> Vec<ChildKeys> {
+        self.through_bytes.clear();
         self.through.drain().collect()
     }
 
@@ -527,6 +577,13 @@ impl Pending {
             + self.through.values().map(Vec::len).sum::<usize>()
     }
 
+    /// Approximate payload bytes currently held in `Pending`.
+    pub fn byte_len(&self) -> usize {
+        self.parent_bytes.values().copied().sum::<usize>()
+            + self.named_bytes.values().copied().sum::<usize>()
+            + self.through_bytes.values().copied().sum::<usize>()
+    }
+
     /// Every parent table this group touches, from either direction.
     pub fn tables(&self) -> Vec<(String, String)> {
         self.parents
@@ -540,10 +597,26 @@ impl Pending {
 
     /// Take one table's held rows and named keys, resolving them together.
     pub fn take(&mut self, table: &(String, String)) -> (Vec<RowChange>, Vec<Value>) {
+        self.parent_bytes.remove(table);
+        self.named_bytes.remove(table);
         (
             self.parents.remove(table).unwrap_or_default(),
             self.named.remove(table).unwrap_or_default(),
         )
+    }
+
+    /// Drop everything held for one parent table, including its deduplication
+    /// sets, so a `TRUNCATE` clears earlier writes from the same transaction
+    /// without hiding later writes to the same keys.
+    pub fn discard_table(&mut self, table: &(String, String)) {
+        self.parents.remove(table);
+        self.parent_bytes.remove(table);
+        self.named.remove(table);
+        self.named_bytes.remove(table);
+        self.through.retain(|(t, _), _| t != table);
+        self.through_bytes.retain(|(t, _), _| t != table);
+        self.seen.retain(|(s, t, _)| s != &table.0 || t != &table.1);
+        self.seen_by_child.retain(|(t, _, _)| t != table);
     }
 
     pub fn clear_seen(&mut self) {
@@ -925,5 +998,40 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(named, vec![json!(2)]);
         assert!(pending.is_empty(), "nothing left once it is taken");
+    }
+
+    #[test]
+    fn pending_tracks_payload_bytes_and_clears_on_take_and_discard() {
+        let mut pending = Pending::default();
+        assert_eq!(pending.byte_len(), 0);
+        let big = RowChange {
+            schema: "public".into(),
+            table: "customers".into(),
+            kind: RowKind::Insert {
+                pk: json!(1),
+                doc: json!({"id": 1, "body": "x".repeat(1024 * 1024)}),
+            },
+            version: None,
+        };
+        pending.hold_parent(table(), big.clone());
+        assert!(pending.byte_len() >= 1024 * 1024, "{}", pending.byte_len());
+        pending.name_by_child(table(), "orders", json!("child-key-12345"));
+        let with_child = pending.byte_len();
+        assert!(with_child > 1024 * 1024);
+
+        let _ = pending.take(&table());
+        assert!(
+            pending.byte_len() < 1024,
+            "parent bytes removed: {}",
+            pending.byte_len()
+        );
+        let _ = pending.take_by_child();
+        assert_eq!(pending.byte_len(), 0);
+
+        pending.hold_parent(table(), big);
+        pending.name_parent(table(), json!("parent-key"));
+        pending.name_by_child(table(), "orders", json!("child-key"));
+        pending.discard_table(&table());
+        assert_eq!(pending.byte_len(), 0);
     }
 }

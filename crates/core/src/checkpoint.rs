@@ -34,6 +34,9 @@ pub struct Checkpoint {
     pub ordering: Position,
     /// Source-specific textual position (`"0/1B4F2A8"`, `"binlog.000004:1234"`).
     pub position: String,
+    /// Stream generation that wrote this checkpoint (omitted at generation 0
+    /// so checkpoint documents stay byte-identical to 2.0.1).
+    pub generation: Option<u64>,
 }
 
 /// Proof that a pipeline is running a stream, kept beside its checkpoint.

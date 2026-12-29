@@ -9,19 +9,108 @@ use tokio_postgres::Client;
 
 pub use pg2osync_tls::{ConfiguredTls, SslMode, TlsSettings};
 
-/// Connect and spawn the connection task, with or without TLS.
+/// Session timeouts and identity applied to ordinary SQL connections.
+///
+/// The replication stream never uses this: it stays open indefinitely and must
+/// not carry `statement_timeout`, `lock_timeout` or
+/// `idle_in_transaction_session_timeout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlSessionOptions {
+    pub application_name: String,
+    pub lock_timeout_ms: u64,
+    pub statement_timeout_ms: u64,
+    pub idle_in_transaction_session_timeout_ms: u64,
+}
+
+impl Default for SqlSessionOptions {
+    fn default() -> Self {
+        Self {
+            application_name: "pg2osync".into(),
+            lock_timeout_ms: 5_000,
+            statement_timeout_ms: 30_000,
+            idle_in_transaction_session_timeout_ms: 60_000,
+        }
+    }
+}
+
+impl SqlSessionOptions {
+    /// Disable `statement_timeout` so a long `COPY` range is never cut short,
+    /// while keeping `lock_timeout`, `idle_in_transaction_session_timeout` and
+    /// `application_name`.
+    pub fn for_copy(mut self) -> Self {
+        self.statement_timeout_ms = 0;
+        self
+    }
+
+    /// Use a longer `statement_timeout` for maintenance queries such as
+    /// boundary sampling, counts, and reconciliation sweeps.
+    pub fn for_maintenance(mut self, timeout_ms: u64) -> Self {
+        self.statement_timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_application_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !name.is_empty() {
+            self.application_name = name;
+        }
+        self
+    }
+
+    /// Startup `options` string sent to PostgreSQL, overriding server defaults
+    /// explicitly (including `0` to disable `statement_timeout` on `COPY`).
+    pub fn pg_options(&self) -> String {
+        format!(
+            "-c lock_timeout={} -c statement_timeout={} -c idle_in_transaction_session_timeout={}",
+            self.lock_timeout_ms,
+            self.statement_timeout_ms,
+            self.idle_in_transaction_session_timeout_ms
+        )
+    }
+}
+
+fn apply_session_options(config: &mut tokio_postgres::Config, session: &SqlSessionOptions) {
+    if config.get_application_name().is_none() {
+        config.application_name(&session.application_name);
+    }
+    let ours = session.pg_options();
+    match config.get_options() {
+        Some(existing) if !existing.is_empty() => {
+            let combined = format!("{existing} {ours}");
+            config.options(&combined);
+        }
+        _ => {
+            config.options(&ours);
+        }
+    }
+}
+
+/// Connect and spawn the connection task using default SQL session options.
 pub async fn connect(tls: &TlsSettings, url: &str) -> Result<Client> {
+    connect_with_options(tls, url, &SqlSessionOptions::default()).await
+}
+
+/// Connect and spawn the connection task with explicit SQL timeouts and
+/// `application_name`.
+pub async fn connect_with_options(
+    tls: &TlsSettings,
+    url: &str,
+    session: &SqlSessionOptions,
+) -> Result<Client> {
+    let mut config: tokio_postgres::Config = url
+        .parse()
+        .map_err(|e| SourceError::Config(format!("invalid connection url: {e}")))?;
+    apply_session_options(&mut config, session);
+
     if tls.mode == SslMode::Disable {
-        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        let (client, connection) = config
+            .connect(tokio_postgres::NoTls)
             .await
             .map_err(|e| connect_failure("connection failed".into(), e))?;
         spawn_connection_task(connection);
         return Ok(client);
     }
 
-    let mut config: tokio_postgres::Config = url
-        .parse()
-        .map_err(|e| SourceError::Config(format!("invalid connection url: {e}")))?;
     // tokio-postgres only distinguishes "must be encrypted" from "try";
     // certificate and hostname checking is the connector's job.
     config.ssl_mode(if tls.mode.requires_tls() {
@@ -181,6 +270,31 @@ mod tests {
         assert!(
             client_certificate_hint(&none, "password authentication failed").is_none(),
             "an unrelated failure must not mention certificates"
+        );
+    }
+
+    #[test]
+    fn session_options_set_timeouts_and_disable_statement_timeout_for_copy() {
+        let opts = SqlSessionOptions::default().with_application_name("pg2osync:orders");
+        assert_eq!(opts.application_name, "pg2osync:orders");
+        assert_eq!(
+            opts.pg_options(),
+            "-c lock_timeout=5000 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000"
+        );
+        assert_eq!(
+            opts.clone().for_copy().pg_options(),
+            "-c lock_timeout=5000 -c statement_timeout=0 -c idle_in_transaction_session_timeout=60000"
+        );
+
+        let mut cfg: tokio_postgres::Config = "postgres://u:p@h/db?options=-c%20search_path=app"
+            .parse()
+            .unwrap();
+        apply_session_options(&mut cfg, &opts);
+        assert_eq!(cfg.get_application_name(), Some("pg2osync:orders"));
+        assert!(
+            cfg.get_options()
+                .unwrap()
+                .starts_with("-c search_path=app -c lock_timeout=5000")
         );
     }
 }

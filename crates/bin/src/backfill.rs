@@ -24,7 +24,9 @@ use anyhow::{Context as _, Result, bail};
 use pg2osync_core::aggregate::AggregateSpec;
 use pg2osync_core::checkpoint::StreamId;
 use pg2osync_core::event::{ChangeEvent, RowKind, TransactionBoundary};
-use pg2osync_core::load::{LoadCursor, LoadProgress, LoadScope, load_progress_key};
+use pg2osync_core::load::{
+    LoadCursor, LoadManifest, LoadProgress, LoadScope, load_manifest_key, load_progress_key_gen,
+};
 use pg2osync_source::Lsn;
 use pg2osync_source::children::ChildSpec;
 use std::collections::HashMap;
@@ -49,9 +51,11 @@ const ROWS_PER_BOUNDARY: u64 = 5_000;
 const SAMPLE_ROWS_PER_BOUNDARY: f64 = 20.0;
 
 /// How long to wait before looking at the slot again while it is under
-/// pressure. The stream is draining WAL the whole time, so this resolves on its
-/// own; the wait only has to be short enough not to waste the room it frees.
+/// pressure.
 const SLOT_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+/// Upper bound on pausing the initial load for slot WAL pressure so a stuck
+/// slot never waits silently forever (S4).
+const SLOT_ROOM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub async fn columns_of(
     client: &tokio_postgres::Client,
@@ -285,9 +289,57 @@ async fn key_bounds(
     }
     let fractions: Vec<f64> = (1..=boundaries).map(|i| i as f64 / chunks as f64).collect();
 
-    // Sample a fraction of pages rather than reading the table: SYSTEM is the
-    // cheap sampling method, and its page-level bias only makes the ranges less
-    // even, which they already are.
+    // Try pg_stats.histogram_bounds first: pure catalog read, zero table scan.
+    // pg_stats.histogram_bounds has type anyarray, which must cast via ::text
+    // before becoming text[].
+    let (schema, tbl_name) = split_qualified(qualified_table);
+    let hist_row = match client
+        .query_opt(
+            "SELECT histogram_bounds::text::text[] \
+             FROM pg_stats \
+             WHERE schemaname = $1 AND tablename = $2 AND attname = $3 \
+               AND histogram_bounds IS NOT NULL",
+            &[&schema, &tbl_name, &key.name],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(target: "pg2osync::backfill",
+                "{qualified_table}: cannot read pg_stats histogram_bounds ({e}); falling back to TABLESAMPLE");
+            None
+        }
+    };
+    if let Some(row) = hist_row
+        && let Some(hist) = row.get::<_, Option<Vec<String>>>(0)
+        && hist.len() >= 3
+    {
+        let interior = &hist[1..hist.len() - 1];
+        let mut bounds: Vec<String> = if interior.len() as i64 <= boundaries {
+            interior
+                .iter()
+                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                .collect()
+        } else {
+            fractions
+                .iter()
+                .map(|f| {
+                    let idx = ((*f * interior.len() as f64).floor() as usize)
+                        .min(interior.len().saturating_sub(1));
+                    format!("'{}'", interior[idx].replace('\'', "''"))
+                })
+                .collect()
+        };
+        bounds.dedup();
+        if !bounds.is_empty() {
+            tracing::debug!(target: "pg2osync::backfill",
+                "{qualified_table}: ~{estimate:.0} rows, reading in {} range(s) from pg_stats histogram",
+                bounds.len() + 1);
+            return Ok(bounds);
+        }
+    }
+
+    // Fall back to sampling a fraction of pages when statistics lack a histogram.
     let percent =
         ((boundaries as f64 * SAMPLE_ROWS_PER_BOUNDARY / estimate) * 100.0).clamp(0.5, 100.0);
     let sql = format!(
@@ -336,9 +388,11 @@ fn aggregate_column(agg: &AggregateSpec) -> ColMeta {
     }
 }
 
-/// Stream every configured table into the engine channel.
+/// Update each table's `loading -> loaded` state in the unified
+/// the unified [`pg2osync_core::stream_state::StreamState`] document so a
+/// crash while loading table B never reloads finished table A.
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub async fn run_with_state(
     cfg: &AppConfig,
     source_url: &str,
     tls: &pg2osync_source::tls::TlsSettings,
@@ -350,15 +404,28 @@ pub async fn run(
     stream: &StreamId,
     load_done: tokio::sync::watch::Receiver<u64>,
     scope: &LoadScope,
+    stream_state: Option<&tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
 ) -> Result<()> {
     run_guarded(
-        cfg, source_url, tls, admin, children, aggregates, tx, sink, stream, load_done, scope, None,
+        cfg,
+        source_url,
+        tls,
+        admin,
+        children,
+        aggregates,
+        tx,
+        sink,
+        stream,
+        load_done,
+        scope,
+        stream_state,
+        None,
     )
     .await
 }
 
-/// Like [`run`], arming a per-wave `PageGuard` with each wave's key range so a
-/// concurrent resnapshot stops immediately before `index.gc_deletes` expires.
+/// Like [`run_with_state`], arming a per-wave `PageGuard` with each wave's key
+/// range so a concurrent resnapshot stops immediately before `index.gc_deletes` expires.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_guarded(
     cfg: &AppConfig,
@@ -372,6 +439,7 @@ pub(crate) async fn run_guarded(
     stream: &StreamId,
     mut load_done: tokio::sync::watch::Receiver<u64>,
     scope: &LoadScope,
+    stream_state: Option<&tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
     page_guard: Option<&crate::resnapshot::PageGuard>,
 ) -> Result<()> {
     // A dedicated connection, but no transaction spanning the load: each range
@@ -381,10 +449,16 @@ pub(crate) async fn run_guarded(
     // One connection per reader, and they outlive the table loop: opening them
     // per wave would pay a handshake for every few hundred milliseconds of work.
     // At the default width this is the single connection it always was.
+    let copy_session = cfg.source.sql_session_options().for_copy();
+    let maint_session = cfg.source.maintenance_session_options();
+    let maint_conn = pg2osync_source::tls::connect_with_options(tls, source_url, &maint_session)
+        .await
+        .context("cannot open maintenance connection for initial load")?;
+    let bounds_client = &maint_conn;
     let mut readers = Vec::new();
     for _ in 0..cfg.source.load_workers.max(1) {
         readers.push(
-            pg2osync_source::tls::connect(tls, source_url)
+            pg2osync_source::tls::connect_with_options(tls, source_url, &copy_session)
                 .await
                 .context("backfill connection failed")?,
         );
@@ -397,6 +471,42 @@ pub(crate) async fn run_guarded(
     // same channel: a mark only has to be increasing, and a single sequence
     // keeps the wait condition a comparison.
     let marks = &scope.marks;
+    let is_initial_load = scope.resumable && scope.only.is_none();
+    let write_manifest = is_initial_load && stream_state.is_none();
+    let covered_tables: Vec<String> = cfg
+        .sync
+        .values()
+        .filter(|t| scope.covers(&t.table))
+        .map(|t| t.table.clone())
+        .collect();
+    let manifest_key = load_manifest_key(stream);
+    let mut manifest_tables = if write_manifest {
+        let mut prior = Vec::new();
+        if let Some(raw) = sink.read_state(&manifest_key).await?
+            && let Some(existing) = LoadManifest::from_doc(&raw)
+            && existing.generation == scope.generation
+        {
+            prior = existing.tables;
+        }
+        for t in &covered_tables {
+            if !prior.contains(t) {
+                prior.push(t.clone());
+            }
+        }
+        let manifest = LoadManifest {
+            tables: prior.clone(),
+            finished: false,
+            generation: scope.generation,
+        };
+        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
+        prior
+    } else {
+        covered_tables.clone()
+    };
+    let version_base = match &stream_state {
+        Some(st_mu) => st_mu.lock().await.version_base()?,
+        None => pg2osync_core::stream_state::VersionBase::ZERO,
+    };
     let mut progress_keys: Vec<String> = Vec::new();
 
     for tbl in cfg.sync.values() {
@@ -460,7 +570,7 @@ pub(crate) async fn run_guarded(
             .collect::<Vec<_>>();
         let pk_column = (pk_column.len() == 1).then(|| pk_column[0].clone());
 
-        let progress_key = load_progress_key(stream, &tbl.table);
+        let progress_key = load_progress_key_gen(stream, &tbl.table, scope.generation);
         let stored = if scope.resumable {
             progress_keys.push(progress_key.clone());
             sink.read_state(&progress_key)
@@ -471,17 +581,12 @@ pub(crate) async fn run_guarded(
             None
         };
         let mut progress = match stored {
-            Some(p) if p.finished => {
-                tracing::info!(target: "pg2osync::backfill",
-                    "{} was fully loaded by an earlier run; skipping", tbl.table);
-                continue;
-            }
             Some(p) => p,
             None => {
                 let progress = LoadProgress {
                     cursor: LoadCursor::Ranges {
                         boundaries: key_bounds(
-                            admin,
+                            bounds_client,
                             &tbl.table,
                             &cols,
                             cfg.source.load_chunk_rows.max(1),
@@ -527,6 +632,7 @@ pub(crate) async fn run_guarded(
             filter: scope.filter.as_deref(),
             table_filter: scope.table_filter(&tbl.table),
             second_level: admin,
+            version_base,
         };
         // Ranges are read in waves, one per reader, with a barrier at the end of
         // each. A free-running pool would be faster by the width of the skew
@@ -583,8 +689,23 @@ pub(crate) async fn run_guarded(
                 sink.write_state(&progress_key, &progress.to_doc()).await?;
             }
         }
-        progress.finished = true;
-        if scope.resumable {
+        if let Some(st_mu) = &stream_state {
+            let mut st = st_mu.lock().await;
+            let mut next = st.clone();
+            let idx = tbl.index_name(
+                cfg.sync
+                    .iter()
+                    .find(|(_, v)| v.table == tbl.table)
+                    .map(|(k, _)| k.as_str())
+                    .unwrap_or(&tbl.table),
+            );
+            next.set_table_loaded(&tbl.table, &idx, scope.generation);
+            let doc = next.to_doc();
+            sink.write_state(&pg2osync_core::stream_state::stream_state_key(stream), &doc)
+                .await?;
+            *st = next;
+        } else if is_initial_load {
+            progress.finished = true;
             sink.write_state(&progress_key, &progress.to_doc()).await?;
         }
         let secs = started.elapsed().as_secs_f64();
@@ -593,8 +714,24 @@ pub(crate) async fn run_guarded(
             count, tbl.table, secs, count as f64 / secs.max(f64::EPSILON), ranges.len(),
             pg2osync_core::load::rate_cap_note(cfg.engine.load_max_rows_per_sec));
     }
-    // Nothing left to resume, so nothing should claim otherwise on the next
-    // start. Left behind, a finished document is merely a wasted read.
+    // Mark the whole load finished before clearing per-table documents so a
+    // failed clear never reads as a half-finished 2.0.1 load on the next start.
+    if write_manifest {
+        for t in &covered_tables {
+            if !manifest_tables.contains(t) {
+                manifest_tables.push(t.clone());
+            }
+        }
+        // Keep the finished manifest permanently so tables added or renamed
+        // later are detected and loaded without reloading existing tables.
+        let manifest = LoadManifest {
+            tables: manifest_tables,
+            finished: true,
+            generation: scope.generation,
+        };
+        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
+    }
+    // Nothing left to resume in this generation, so clear per-table progress.
     for key in progress_keys {
         if let Err(e) = sink.clear_state(&key).await {
             tracing::warn!(target: "pg2osync::backfill",
@@ -627,6 +764,7 @@ struct RangePlan<'a> {
     /// range's own reader: that connection is mid-`COPY` until the range ends,
     /// and a query behind it would wait on a stream nobody is draining.
     second_level: &'a tokio_postgres::Client,
+    version_base: pg2osync_core::stream_state::VersionBase,
 }
 
 impl RangePlan<'_> {
@@ -657,7 +795,10 @@ async fn read_range(
     // in — which is what allows the copy to run beside the stream instead of
     // before it. It is a version only: the range's rows still never advance the
     // checkpoint.
-    let chunk_lsn = current_lsn(reader).await?;
+    let chunk_lsn = match current_lsn(reader).await? {
+        Some(lsn) => Some(plan.version_base.encode(lsn)?),
+        None => None,
+    };
     let sql = copy_statement(
         plan.qualified,
         plan.data_cols,
@@ -693,6 +834,7 @@ async fn read_range(
     // table when it is read in one piece.
     let nests = plan.nests();
     let mut held: Vec<pg2osync_core::event::RowChange> = Vec::new();
+    let mut key_types = pg2osync_source::children::ColumnTypeCache::new();
     let mut stream = std::pin::pin!(copy_stream);
     while let Some(chunk) = stream.next().await {
         let chunk: bytes::Bytes = chunk.context("copy stream failed")?;
@@ -727,14 +869,14 @@ async fn read_range(
                 bail!("engine closed during backfill");
             }
             if count.is_multiple_of(ROWS_PER_BOUNDARY) {
-                send_nested(plan, &mut held, tx).await?;
+                send_nested(plan, &mut held, tx, &mut key_types).await?;
                 send_boundary(tx).await?;
             }
         }
         // one compaction per network chunk, not one per row
         pending.drain(..consumed);
     }
-    send_nested(plan, &mut held, tx).await?;
+    send_nested(plan, &mut held, tx, &mut key_types).await?;
     for collection in &collections {
         if let Some(message) = collection.duplicates.message(collection.spec) {
             tracing::warn!(target: "pg2osync::backfill", "{message}");
@@ -752,6 +894,7 @@ async fn send_nested(
     plan: &RangePlan<'_>,
     held: &mut Vec<pg2osync_core::event::RowChange>,
     tx: &Sender<ChangeEvent>,
+    key_types: &mut pg2osync_source::children::ColumnTypeCache,
 ) -> Result<()> {
     if held.is_empty() {
         return Ok(());
@@ -762,8 +905,13 @@ async fn send_nested(
             .filter_map(|r| r.doc_mut())
             .filter_map(|doc| doc.get_mut(&spec.field))
             .collect();
-        pg2osync_source::children::attach_second_level(spec, plan.second_level, &mut collections)
-            .await?;
+        pg2osync_source::children::attach_second_level(
+            spec,
+            plan.second_level,
+            &mut collections,
+            key_types,
+        )
+        .await?;
     }
     for change in held.drain(..) {
         if tx.send(ChangeEvent::Row(change)).await.is_err() {
@@ -831,9 +979,25 @@ async fn wait_for_slot_room(client: &tokio_postgres::Client, slot_name: &str) ->
             }
             return Ok(());
         }
-        if waited.is_zero() {
+        if waited >= SLOT_ROOM_DEADLINE {
+            bail!(
+                "slot {slot_name:?} stayed at wal_status = {} for {:.0}s (retained: {}); \
+                 stopping load rather than waiting unboundedly",
+                pressure.wal_status,
+                waited.as_secs_f64(),
+                pressure
+                    .retained_bytes
+                    .map(|b| format!("{b} bytes"))
+                    .unwrap_or_else(|| "unknown".into())
+            );
+        }
+        if waited.is_zero() || (waited.as_secs().is_multiple_of(30) && waited.subsec_millis() == 0)
+        {
             tracing::warn!(target: "pg2osync::backfill",
-                "pausing the load: slot {slot_name} is at wal_status = {} with {} retained; the stream gets the throughput until it recovers",
+                "pausing the load ({:.0}s/{:.0}s): slot {slot_name} is at wal_status = {} with {} retained; \
+                 the stream gets the throughput until it recovers",
+                waited.as_secs_f64(),
+                SLOT_ROOM_DEADLINE.as_secs_f64(),
                 pressure.wal_status,
                 pressure
                     .retained_bytes

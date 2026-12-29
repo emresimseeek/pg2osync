@@ -29,6 +29,7 @@
 
 - [Migrating from Logstash](guides/migrating-from-logstash.md)
 - [Setting up a managed PostgreSQL](guides/managed-postgres.md)
+- [PostgreSQL that you run yourself](guides/self-hosted-postgres.md)
 - [Add a source table without a restart](guides/add-a-source-table-without-a-restart.md)
 - [Choosing a rebuild](guides/choosing-a-rebuild.md)
 - [Rotating a pseudonym key](guides/rotating-a-pseudonym-key.md)

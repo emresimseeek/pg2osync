@@ -73,6 +73,130 @@ fn strings(src: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Durable record of every table an initial load must finish before a
+/// checkpoint may stand on its own.
+///
+/// Written before the stream starts alongside the load, and marked finished
+/// only after the last table completes. Without it, a crash during the first
+/// table's boundary sample or between two tables leaves a checkpoint with no
+/// unfinished per-table progress document, and the next start skips the load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadManifest {
+    pub tables: Vec<String>,
+    pub finished: bool,
+    /// Monotonically incremented on each continuity-loss recovery so stale
+    /// per-table progress documents from an earlier generation can never skip
+    /// a table even if clearing them failed.
+    pub generation: u64,
+}
+
+impl LoadManifest {
+    pub fn to_doc(&self) -> Value {
+        json!({
+            "tables": self.tables,
+            "finished": self.finished,
+            "generation": self.generation,
+        })
+    }
+
+    pub fn from_doc(src: &Value) -> Option<Self> {
+        Some(Self {
+            tables: strings(src.get("tables")?)?,
+            finished: src.get("finished")?.as_bool()?,
+            generation: src.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// What initial-load work the durable manifest and per-table progress require.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadPlan {
+    Complete,
+    Full {
+        generation: u64,
+    },
+    /// Manifest finished, but newly added or renamed tables must be loaded.
+    Tables {
+        tables: Vec<String>,
+        generation: u64,
+    },
+}
+
+/// Inspect the durable manifest and per-table progress to decide what to load.
+///
+/// - Targets upgraded from 2.0.1 with a checkpoint, no manifest, and no
+///   per-table progress are treated as complete (never reloaded).
+/// - Once a finished manifest exists, any configured table missing from it is
+///   returned in `LoadPlan::Tables` so only the new table loads while the rest
+///   keep streaming.
+pub async fn plan_load(
+    sink: &dyn crate::sink::Sink,
+    stream: &crate::checkpoint::StreamId,
+    tables: &[String],
+    has_checkpoint: bool,
+) -> Result<LoadPlan, crate::error::CoreError> {
+    if let Some(raw) = sink.read_state(&load_manifest_key(stream)).await? {
+        let Some(manifest) = LoadManifest::from_doc(&raw) else {
+            return Ok(LoadPlan::Full { generation: 0 });
+        };
+        if !manifest.finished {
+            return Ok(LoadPlan::Full {
+                generation: manifest.generation,
+            });
+        }
+        for table in tables {
+            if !manifest.tables.contains(table) {
+                continue;
+            }
+            let stored = sink
+                .read_state(&load_progress_key_gen(stream, table, manifest.generation))
+                .await?
+                .as_ref()
+                .and_then(LoadProgress::from_doc);
+            if stored.is_some_and(|p| !p.finished) {
+                return Ok(LoadPlan::Full {
+                    generation: manifest.generation,
+                });
+            }
+        }
+        let missing: Vec<String> = tables
+            .iter()
+            .filter(|t| !manifest.tables.contains(t))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Ok(LoadPlan::Tables {
+                tables: missing,
+                generation: manifest.generation,
+            });
+        }
+        return Ok(LoadPlan::Complete);
+    }
+
+    let mut any_finished = false;
+    let mut any_missing = false;
+    for table in tables {
+        let stored = sink
+            .read_state(&load_progress_key(stream, table))
+            .await?
+            .as_ref()
+            .and_then(LoadProgress::from_doc);
+        match stored {
+            Some(p) if !p.finished => return Ok(LoadPlan::Full { generation: 0 }),
+            Some(_) => any_finished = true,
+            None => any_missing = true,
+        }
+    }
+    if any_finished && any_missing {
+        return Ok(LoadPlan::Full { generation: 0 });
+    }
+    if has_checkpoint {
+        Ok(LoadPlan::Complete)
+    } else {
+        Ok(LoadPlan::Full { generation: 0 })
+    }
+}
+
 /// True when a previous load left a table unfinished, so this run has to carry
 /// it on rather than trust the checkpoint and skip it.
 ///
@@ -95,6 +219,27 @@ pub async fn unfinished(
         }
     }
     Ok(false)
+}
+
+/// True when the durable manifest or per-table progress records show an
+/// initial load has not completed yet.
+///
+/// Handles three cases across upgrades:
+/// - A manifest with `finished = false` (or an unreadable manifest) always
+///   means the load must run.
+/// - A target fully loaded by 2.0.1 has neither a manifest nor per-table
+///   progress documents, so it is not reloaded.
+/// - A 2.0.1 target interrupted mid-load has no manifest, so an unfinished
+///   table or a mix of finished and missing tables triggers a resume.
+pub async fn unfinished_with_manifest(
+    sink: &dyn crate::sink::Sink,
+    stream: &crate::checkpoint::StreamId,
+    tables: &[String],
+) -> Result<bool, crate::error::CoreError> {
+    Ok(!matches!(
+        plan_load(sink, stream, tables, true).await?,
+        LoadPlan::Complete
+    ))
 }
 
 /// Which load marks have been handed out on one channel.
@@ -128,6 +273,11 @@ impl MarkSequence {
 pub struct LoadScope {
     /// Only this qualified table, or every configured one.
     pub only: Option<String>,
+    /// When set, load only this subset of tables (e.g. tables newly added to
+    /// the configuration after an earlier finished manifest).
+    pub only_tables: Option<Vec<String>>,
+    /// Recovery generation encoded into per-table progress keys.
+    pub generation: u64,
     /// An extra SQL predicate ANDed into every chunk's read, from
     /// `resnapshot --where`. Verbatim SQL: the operator typed it for this one
     /// run and it is theirs to get right.
@@ -204,11 +354,25 @@ impl LoadScope {
         self.table_filters.get(qualified_table)
     }
 
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    pub fn with_only_tables(mut self, tables: Vec<String>) -> Self {
+        self.only_tables = Some(tables);
+        self
+    }
+
     /// Whether this run should read `qualified_table` at all.
     pub fn covers(&self, qualified_table: &str) -> bool {
-        self.only
-            .as_deref()
-            .is_none_or(|only| only == qualified_table)
+        if let Some(only) = self.only.as_deref() {
+            return only == qualified_table;
+        }
+        if let Some(subset) = &self.only_tables {
+            return subset.iter().any(|t| t == qualified_table);
+        }
+        true
     }
 }
 
@@ -217,23 +381,49 @@ impl LoadScope {
 /// Two pipelines may share a target, so the stream is part of the name for the
 /// same reason it is part of the checkpoint's.
 pub fn load_progress_key(stream: &crate::checkpoint::StreamId, qualified_table: &str) -> String {
-    let tame = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
     format!(
         "load-{}-{}-{}",
-        tame(&stream.source),
-        tame(&stream.stream),
-        tame(qualified_table)
+        tame_id(&stream.source),
+        tame_id(&stream.stream),
+        tame_id(qualified_table)
     )
+}
+
+/// Progress key scoped to a recovery generation (`0` keeps the legacy key).
+pub fn load_progress_key_gen(
+    stream: &crate::checkpoint::StreamId,
+    qualified_table: &str,
+    generation: u64,
+) -> String {
+    if generation == 0 {
+        load_progress_key(stream, qualified_table)
+    } else {
+        format!(
+            "{}-g{generation}",
+            load_progress_key(stream, qualified_table)
+        )
+    }
+}
+
+/// Where a stream's whole-load manifest is stored, as a document id.
+pub fn load_manifest_key(stream: &crate::checkpoint::StreamId) -> String {
+    format!(
+        "load-manifest-{}-{}",
+        tame_id(&stream.source),
+        tame_id(&stream.stream)
+    )
+}
+
+fn tame_id(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// How a load's summary line names the operator's ceiling on its rate.
@@ -326,5 +516,301 @@ mod tests {
             "we\"ird.tbl",
         );
         assert_eq!(key, "load-postgres-s-we_ird_tbl");
+    }
+
+    struct MemorySink(std::sync::Mutex<std::collections::HashMap<String, Value>>);
+
+    impl MemorySink {
+        fn with(entries: impl IntoIterator<Item = (String, Value)>) -> Self {
+            Self(std::sync::Mutex::new(entries.into_iter().collect()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sink::Sink for MemorySink {
+        async fn ensure_ready(
+            &self,
+            _tables: &[crate::sink::IndexSpec],
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn get_documents(
+            &self,
+            _index: &str,
+            _ids: &[(String, Option<String>)],
+        ) -> Result<Vec<Option<Value>>, crate::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write(
+            &self,
+            _batch: Vec<crate::sink::LsnOp>,
+        ) -> Result<crate::sink::SinkAck, crate::error::CoreError> {
+            Ok(crate::sink::SinkAck::written(None))
+        }
+        async fn truncate_index(
+            &self,
+            _index: &str,
+            _version: Option<u64>,
+            _only: Option<(&str, &str)>,
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn refresh(&self, _indices: &[String]) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn read_state(&self, key: &str) -> Result<Option<Value>, crate::error::CoreError> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        async fn write_checkpoint(
+            &self,
+            _checkpoint: &crate::checkpoint::Checkpoint,
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn read_checkpoint(
+            &self,
+            _stream: &StreamId,
+        ) -> Result<Option<crate::checkpoint::Checkpoint>, crate::error::CoreError> {
+            Ok(None)
+        }
+        async fn write_lease(
+            &self,
+            _lease: &crate::checkpoint::Lease,
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn read_lease(
+            &self,
+            _stream: &StreamId,
+        ) -> Result<Option<crate::checkpoint::Lease>, crate::error::CoreError> {
+            Ok(None)
+        }
+        async fn clear_lease(&self, _stream: &StreamId) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        fn can_quarantine(&self) -> bool {
+            false
+        }
+        async fn quarantine(
+            &self,
+            _rejected: &[crate::sink::Rejection],
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn list_rejects(
+            &self,
+            _limit: usize,
+        ) -> Result<(Vec<crate::sink::StoredReject>, u64), crate::error::CoreError> {
+            Ok((Vec::new(), 0))
+        }
+        async fn clear_reject(&self, _id: &str) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &StreamId,
+        ) -> Result<
+            (
+                Option<crate::checkpoint::Lease>,
+                Option<crate::sink::LeaseToken>,
+            ),
+            crate::error::CoreError,
+        > {
+            crate::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &crate::checkpoint::Lease,
+            e: Option<&crate::sink::LeaseToken>,
+        ) -> Result<Option<crate::sink::LeaseToken>, crate::error::CoreError> {
+            crate::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &StreamId,
+            r: &str,
+        ) -> Result<bool, crate::error::CoreError> {
+            crate::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
+        async fn health(&self) -> Result<crate::sink::Health, crate::error::CoreError> {
+            Ok(crate::sink::Health::Up)
+        }
+        fn set_write_guard(&self, _guard: crate::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _claimer: crate::sink::IndexClaimer) {}
+        async fn write_state(
+            &self,
+            _key: &str,
+            _doc: &serde_json::Value,
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _key: &str) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+        async fn list_state(
+            &self,
+        ) -> Result<Vec<(String, serde_json::Value)>, crate::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _index: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, crate::error::CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(
+            &self,
+            _index: &str,
+            _version_base: u64,
+        ) -> Result<(), crate::error::CoreError> {
+            Ok(())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("MemorySink futures never yield Pending"),
+        }
+    }
+
+    #[test]
+    fn manifest_catches_crash_before_first_table_and_between_tables() {
+        block_on(async {
+            let stream = StreamId {
+                source: "postgres".into(),
+                stream: "s".into(),
+                publication: "p".into(),
+            };
+            let tables = vec!["public.a".to_string(), "public.b".to_string()];
+
+            // Fully loaded by 2.0.1: no manifest and no per-table progress docs.
+            let clean = MemorySink::with([]);
+            assert!(
+                !unfinished_with_manifest(&clean, &stream, &tables)
+                    .await
+                    .unwrap()
+            );
+
+            // Crash during key_bounds of the first table: manifest exists, no table doc.
+            let during_first = MemorySink::with([(
+                load_manifest_key(&stream),
+                LoadManifest {
+                    tables: tables.clone(),
+                    finished: false,
+                    generation: 0,
+                }
+                .to_doc(),
+            )]);
+            assert!(
+                unfinished_with_manifest(&during_first, &stream, &tables)
+                    .await
+                    .unwrap()
+            );
+
+            // Crash between tables after upgrading from 2.0.1 (no manifest yet).
+            let between_201 = MemorySink::with([(
+                load_progress_key(&stream, "public.a"),
+                LoadProgress {
+                    cursor: LoadCursor::Ranges {
+                        boundaries: vec![],
+                        done: 1,
+                    },
+                    finished: true,
+                }
+                .to_doc(),
+            )]);
+            assert!(
+                unfinished_with_manifest(&between_201, &stream, &tables)
+                    .await
+                    .unwrap()
+            );
+
+            // Finished manifest suppresses false reload even if a per-table doc failed to clear.
+            let stale_cleared = MemorySink::with([
+                (
+                    load_manifest_key(&stream),
+                    LoadManifest {
+                        tables: tables.clone(),
+                        finished: true,
+                        generation: 0,
+                    }
+                    .to_doc(),
+                ),
+                (
+                    load_progress_key(&stream, "public.a"),
+                    LoadProgress {
+                        cursor: LoadCursor::Ranges {
+                            boundaries: vec![],
+                            done: 1,
+                        },
+                        finished: true,
+                    }
+                    .to_doc(),
+                ),
+            ]);
+            assert!(
+                !unfinished_with_manifest(&stale_cleared, &stream, &tables)
+                    .await
+                    .unwrap()
+            );
+
+            // Adding a new table after a finished manifest loads only the new table.
+            let added = vec![
+                "public.a".to_string(),
+                "public.b".to_string(),
+                "public.c".to_string(),
+            ];
+            assert_eq!(
+                plan_load(&stale_cleared, &stream, &added, true)
+                    .await
+                    .unwrap(),
+                LoadPlan::Tables {
+                    tables: vec!["public.c".to_string()],
+                    generation: 0,
+                }
+            );
+
+            // Bumped generation ignores an old generation's finished=true progress doc.
+            let gen1 = load_progress_key_gen(&stream, "public.a", 1);
+            assert_ne!(gen1, load_progress_key(&stream, "public.a"));
+            let new_gen_manifest = MemorySink::with([
+                (
+                    load_manifest_key(&stream),
+                    LoadManifest {
+                        tables: tables.clone(),
+                        finished: false,
+                        generation: 1,
+                    }
+                    .to_doc(),
+                ),
+                (
+                    load_progress_key(&stream, "public.a"),
+                    LoadProgress {
+                        cursor: LoadCursor::Ranges {
+                            boundaries: vec![],
+                            done: 1,
+                        },
+                        finished: true,
+                    }
+                    .to_doc(),
+                ),
+            ]);
+            assert_eq!(
+                plan_load(&new_gen_manifest, &stream, &tables, false)
+                    .await
+                    .unwrap(),
+                LoadPlan::Full { generation: 1 }
+            );
+        });
     }
 }

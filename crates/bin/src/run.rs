@@ -25,6 +25,17 @@ use crate::backfill::split_qualified;
 use crate::config::{AppConfig, ResolvedSecrets};
 use crate::supervisor::SourceRuntime;
 
+static ALLOW_RECOVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Permit one automatic recovery past the 24-hour cap for this process run.
+pub fn set_allow_recovery(allow: bool) {
+    ALLOW_RECOVERY.store(allow, Ordering::Release);
+}
+
+fn allow_recovery() -> bool {
+    ALLOW_RECOVERY.load(Ordering::Acquire)
+}
+
 /// How far the CLI takes the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -180,6 +191,7 @@ pub async fn run_pipeline(
         .values()
         .map(|t| pg2osync_core::load::load_progress_key(&stream_id, &t.table))
         .collect();
+    state_keys.push(pg2osync_core::stream_state::stream_state_key(&stream_id));
     state_keys.sort();
     state_keys.dedup();
     let (probe, lease_mode) = match rt.mode {
@@ -303,6 +315,22 @@ pub fn check_rejection_policy(cfg: &AppConfig, sink: &dyn Sink) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Single wiring point for PostgreSQL writing sinks: attaches the per-process
+/// `IndexClaimer` so `run`, `resnapshot`, and `reindex` all claim concrete
+/// index names and mirror `_meta.pg2osync.version_base` before writing.
+pub(crate) fn attach_writing_sink(
+    sink: &Arc<dyn Sink>,
+    stream_id: StreamId,
+    shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
+) -> Arc<dyn Sink> {
+    sink.set_index_claimer(crate::recovery::build_index_claimer(
+        sink,
+        stream_id,
+        shared_state,
+    ));
+    sink.clone()
 }
 
 pub fn build_sink(cfg: &AppConfig, target_password: Option<String>) -> Result<Arc<dyn Sink>> {
@@ -757,10 +785,18 @@ async fn key_columns_for(
         let key = if tbl.append_only {
             Vec::new()
         } else {
-            pg2osync_source::catalog::table_info(admin, schema, table)
+            let info = pg2osync_source::catalog::table_info(admin, schema, table)
                 .await
-                .with_context(|| format!("cannot read the key of {}", tbl.table))?
-                .pk_columns
+                .with_context(|| format!("cannot read the key of {}", tbl.table))?;
+            pg2osync_source::catalog::check_no_array_pk(admin, schema, table, &info.pk_columns)
+                .await?;
+            pg2osync_source::catalog::check_table_replica_identity(
+                schema,
+                table,
+                &info,
+                tbl.append_only,
+            )?;
+            info.pk_columns
         };
         out.insert((schema.to_string(), table.to_string()), key);
     }
@@ -782,16 +818,50 @@ fn start_slot_watch(cfg: &AppConfig, admin_url: String, metrics: SharedMetrics) 
         return Ok(());
     }
     let tls = cfg.tls_settings(&admin_url)?;
+    let session = cfg.source.sql_session_options();
+    let configured_slot = cfg.source.slot_name.clone();
     tokio::spawn(async move {
         // `pg_replication_slots` is a shared-memory read, so this is cheap; the
         // interval is about not being noisy in a log when the source is down,
         // not about the query's cost.
         const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
         let mut complained = false;
+        let mut warned_standby_wait = false;
+        let mut warned_lost = false;
+        let mut found_configured = false;
         loop {
-            match slot_snapshot(&tls, &admin_url).await {
-                Ok(slots) => {
+            match slot_snapshot(&tls, &admin_url, &session).await {
+                Ok((slots, waiting)) => {
                     complained = false;
+                    found_configured = false;
+                    if let Some(ours) = slots.iter().find(|s| s.name == configured_slot) {
+                        found_configured = true;
+                        if ours.is_lost() {
+                            metrics.set_slot_lost(true);
+                            if !warned_lost {
+                                warned_lost = true;
+                                tracing::error!(target: "pg2osync::metrics",
+                                    "replication slot {} is invalidated (wal_status={}, reason={})",
+                                    ours.name,
+                                    ours.wal_status,
+                                    ours.invalidation_reason.as_deref().unwrap_or("none"));
+                            }
+                        } else {
+                            warned_lost = false;
+                        }
+                    }
+                    if !waiting.is_empty() {
+                        if !warned_standby_wait {
+                            warned_standby_wait = true;
+                            tracing::warn!(target: "pg2osync::metrics",
+                                "walsender(s) blocked in WaitForStandbyConfirmation ({waiting:?}); \
+                                 a physical slot in synchronized_standby_slots is missing or inactive \
+                                 (on a promoted standby, run: ALTER SYSTEM RESET synchronized_standby_slots; \
+                                 SELECT pg_reload_conf();)");
+                        }
+                    } else {
+                        warned_standby_wait = false;
+                    }
                     metrics.set_slots(slots);
                 }
                 Err(e) => {
@@ -802,30 +872,48 @@ fn start_slot_watch(cfg: &AppConfig, admin_url: String, metrics: SharedMetrics) 
                     }
                 }
             }
-            tokio::time::sleep(EVERY).await;
+            let wait = if found_configured {
+                EVERY
+            } else {
+                std::time::Duration::from_secs(1)
+            };
+            tokio::time::sleep(wait).await;
         }
     });
     Ok(())
 }
 
-async fn slot_snapshot(
-    tls: &pg2osync_source::tls::TlsSettings,
-    admin_url: &str,
-) -> Result<Vec<pg2osync_engine::metrics::SlotState>> {
-    let client = pg2osync_source::tls::connect(tls, admin_url).await?;
-    let slots = pg2osync_source::catalog::all_slot_pressure(&client).await?;
-    Ok(slots
+async fn slot_states(
+    client: &tokio_postgres::Client,
+) -> Result<(Vec<pg2osync_engine::metrics::SlotState>, Vec<(i32, String)>)> {
+    let slots = pg2osync_source::catalog::all_slot_pressure(client).await?;
+    let waiting = pg2osync_source::catalog::standby_wait_walsenders(client)
+        .await
+        .unwrap_or_default();
+    let states = slots
         .into_iter()
         .map(
             |(name, active, pressure)| pg2osync_engine::metrics::SlotState {
                 name,
                 active,
                 retained_bytes: pressure.retained_bytes.map(|b| b.max(0) as u64),
-                safe_wal_size: pressure.safe_wal_size.map(|b| b.max(0) as u64),
+                confirmed_lag_bytes: pressure.confirmed_lag_bytes.map(|b| b.max(0) as u64),
+                safe_wal_size: pressure.safe_wal_size,
                 wal_status: pressure.wal_status,
+                invalidation_reason: pressure.invalidation_reason,
             },
         )
-        .collect())
+        .collect();
+    Ok((states, waiting))
+}
+
+async fn slot_snapshot(
+    tls: &pg2osync_source::tls::TlsSettings,
+    admin_url: &str,
+    session: &pg2osync_source::tls::SqlSessionOptions,
+) -> Result<(Vec<pg2osync_engine::metrics::SlotState>, Vec<(i32, String)>)> {
+    let client = pg2osync_source::tls::connect_with_options(tls, admin_url, session).await?;
+    slot_states(&client).await
 }
 
 /// Resolve a bearer token from the environment.
@@ -881,6 +969,7 @@ pub fn pipeline_ctx(
         load_done_tx,
         metrics,
         project_position: position_projection(cfg),
+        generation: None,
     }))
 }
 
@@ -1142,6 +1231,9 @@ enum AttemptEnd {
     /// The stream stopped on its own. Streaming for `streamed_for` first is
     /// what separates a healthy connection that dropped from a crash loop.
     Ended { streamed_for: std::time::Duration },
+    /// The replication slot was invalidated while auto-recovery is enabled;
+    /// immediately start a fresh attempt to recreate it, reload, and sweep.
+    SlotLost { error: anyhow::Error },
 }
 
 /// Run attempts until one shuts down cleanly or the policy gives up.
@@ -1202,7 +1294,12 @@ where
             return Ok(());
         }
         metrics.set_source_connected(true);
-        metrics.set_state(SourceState::Streaming);
+        // Stay out of Streaming until the attempt checks continuity, finishes
+        // any initial load, and completes any stale-document sweep so /readyz
+        // never turns 200 prematurely.
+        if metrics.state() == SourceState::Streaming {
+            metrics.set_state(SourceState::Starting);
+        }
         let outcome = match &lease {
             Some(handle) => {
                 let handle = handle.clone();
@@ -1247,15 +1344,20 @@ where
             }
         }
 
-        let (error, streamed_for) = match outcome {
-            Ok(AttemptEnd::Shutdown) => return Ok(()),
+        let (error, streamed_for, immediate_slot_recovery) = match outcome {
+            Ok(AttemptEnd::Shutdown) => {
+                metrics.set_state(SourceState::Stopped);
+                return Ok(());
+            }
+            Ok(AttemptEnd::SlotLost { error }) => (error, std::time::Duration::ZERO, true),
             // the source returning without an error, while nobody asked it to
             // stop, still means the stream is gone
             Ok(AttemptEnd::Ended { streamed_for }) => (
                 anyhow::anyhow!("the source closed the stream"),
                 streamed_for,
+                false,
             ),
-            Err(e) => (e, std::time::Duration::ZERO),
+            Err(e) => (e, std::time::Duration::ZERO, false),
         };
 
         if policy.attempt_recovered(streamed_for) {
@@ -1264,7 +1366,7 @@ where
         // The source's own verdict comes first: counting attempts cannot tell
         // a dropped connection from a configuration nothing can satisfy, and
         // the second one fails the same way on every attempt.
-        if !worth_retrying(&error) {
+        if !immediate_slot_recovery && !worth_retrying(&error) {
             return Err(error);
         }
         if !policy.should_retry(failures) {
@@ -1274,14 +1376,35 @@ where
             )));
         }
 
-        let delay = policy.delay_for(failures);
+        let delay = if immediate_slot_recovery && failures == 0 {
+            std::time::Duration::ZERO
+        } else {
+            policy.delay_for(failures)
+        };
         failures += 1;
         metrics.reconnects_total.fetch_add(1, Ordering::Relaxed);
         metrics.set_state(SourceState::Reconnecting);
-        tracing::warn!(target: "pg2osync::run",
-            "source stream failed ({error:#}); reconnecting in {:.1}s (attempt {failures})",
-            delay.as_secs_f64());
-        tokio::time::sleep(delay).await;
+        if immediate_slot_recovery {
+            tracing::warn!(target: "pg2osync::run",
+                "replication slot lost ({error:#}); recovering in {:.1}s (attempt {failures})",
+                delay.as_secs_f64());
+        } else {
+            tracing::warn!(target: "pg2osync::run",
+                "source stream failed ({error:#}); reconnecting in {:.1}s (attempt {failures})",
+                delay.as_secs_f64());
+        }
+        if !delay.is_zero() {
+            let mut shutdown = shutdown.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        metrics.set_state(SourceState::Stopped);
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1313,7 +1436,7 @@ fn worth_retrying(error: &anyhow::Error) -> bool {
 /// anything.
 fn worth_retrying_setup(error: &anyhow::Error) -> bool {
     if let Some(e) = error.downcast_ref::<pg2osync_source::SourceError>() {
-        return e.is_unreachable();
+        return e.is_unreachable() || e.is_timeout();
     }
     if let Some(e) = error.downcast_ref::<pg2osync_source_mysql::MySqlError>() {
         return e.is_unreachable();
@@ -1415,6 +1538,24 @@ fn usable_checkpoint(stored: Option<Checkpoint>, expected: &StreamId) -> Option<
 /// away without starting lease acquisition or touching target metadata; start
 /// and acquire the lease only afterwards; run mutating source/target setup
 /// only once the lease is held.
+/// Verify the instance currently holds its lease before any source-mutating
+/// SQL/DDL statement (`CREATE/DROP PUBLICATION`, `CREATE/DROP SLOT`, `ALTER`).
+fn ensure_lease_held(lease: Option<&crate::lease::LeaseHandle>, action: &str) -> Result<()> {
+    let Some(handle) = lease else {
+        return Ok(());
+    };
+    match handle.status() {
+        crate::lease::LeaseStatus::Held => Ok(()),
+        other => anyhow::bail!(
+            "refusing to {action}: lease is {other:?}{}",
+            handle
+                .taken_over_reason()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        ),
+    }
+}
+
 async fn preflight_then_lease_then_prepare<P, PFut, T, W, WFut>(
     policy: ReconnectPolicy,
     metrics: &SharedMetrics,
@@ -1427,7 +1568,7 @@ async fn preflight_then_lease_then_prepare<P, PFut, T, W, WFut>(
 where
     P: FnMut() -> PFut,
     PFut: std::future::Future<Output = Result<T>>,
-    W: FnMut(&T, Arc<dyn Sink>) -> WFut,
+    W: FnMut(&T, Arc<dyn Sink>, Option<crate::lease::LeaseHandle>) -> WFut,
     WFut: std::future::Future<Output = Result<()>>,
 {
     let Some(ready) = setup_with_retry(policy, metrics, shutdown, preflight).await? else {
@@ -1454,8 +1595,36 @@ where
         }
         None => (sink, None),
     };
+    let lease_handle = holder.as_ref().map(crate::lease::Holder::handle);
     let mut prepare = prepare;
-    match setup_with_retry(policy, metrics, shutdown, || prepare(&ready, sink.clone())).await {
+    match setup_with_retry(policy, metrics, shutdown, || {
+        let lease_handle = lease_handle.clone();
+        let sink = sink.clone();
+        let metrics = metrics.clone();
+        let shutdown = shutdown.clone();
+        let ready = &ready;
+        let fut = if lease_handle
+            .as_ref()
+            .is_some_and(|h| h.status() != crate::lease::LeaseStatus::Held)
+        {
+            None
+        } else {
+            Some(prepare(ready, sink, lease_handle.clone()))
+        };
+        async move {
+            if let Some(handle) = &lease_handle
+                && !wait_for_lease(handle, &metrics, &shutdown).await?
+            {
+                return Ok(());
+            }
+            match fut {
+                Some(f) => f.await,
+                None => Err(anyhow::anyhow!("lease not held; retrying preparation")),
+            }
+        }
+    })
+    .await
+    {
         Ok(Some(())) => Ok(Some((ready, sink, holder))),
         Ok(None) => {
             if let Some(holder) = holder {
@@ -1524,9 +1693,13 @@ async fn run_postgres(
         sink,
         deferred_lease,
         || async {
-            let admin = pg2osync_source::tls::connect(&tls, &admin_url)
-                .await
-                .context("cannot connect to source PostgreSQL")?;
+            let admin = pg2osync_source::tls::connect_with_options(
+                &tls,
+                &admin_url,
+                &cfg.source.sql_session_options(),
+            )
+            .await
+            .context("cannot connect to source PostgreSQL")?;
 
             let mut children = child_specs_for(&cfg)?;
             resolve_child_order(&mut children, &admin).await?;
@@ -1575,6 +1748,8 @@ async fn run_postgres(
                 &tls,
             )?;
             if !polling {
+                // Read-only preflight: never create/drop a publication or slot
+                // or write stream state before this instance holds the lease.
                 pg2osync_source::catalog::check_wal_level(&admin).await?;
                 warn_on_child_replica_identity(&cfg, &admin).await?;
                 check_derived_identity_requirements(&cfg, &admin).await?;
@@ -1582,19 +1757,146 @@ async fn run_postgres(
             check_target_reachable(sink_for_preflight.as_ref()).await?;
             Ok((children, src_cfg, live))
         },
-        |(_, src_cfg, _), sink| {
+        |(_, src_cfg, _), sink, lease_handle| {
             let tls = tls.clone();
             let admin_url = admin_url.clone();
             let source = WalSource::new(src_cfg.clone());
             let index_specs = index_specs.clone();
+            let cfg = cfg.clone();
+            let src_cfg = src_cfg.clone();
+            let metrics = metrics.clone();
             async move {
                 if !polling {
-                    let admin = pg2osync_source::tls::connect(&tls, &admin_url)
-                        .await
-                        .context("cannot connect to source PostgreSQL")?;
-                    source.bootstrap(&admin).await?;
+                    let admin = pg2osync_source::tls::connect_with_options(
+                        &tls,
+                        &admin_url,
+                        &cfg.source.sql_session_options(),
+                    )
+                    .await
+                    .context("cannot connect to source PostgreSQL")?;
+                    ensure_lease_held(lease_handle.as_ref(), "bootstrap publication")?;
+                    // Never create or replace the replication slot before the
+                    // durable generation decision is stored in stream-state-*.
+                    source.bootstrap_publication(&admin).await?;
+                    sink.ensure_ready(&index_specs).await?;
+                    if mode == Mode::Bootstrap {
+                        let stream_id = cfg.stream_id();
+                        let configured = configured_table_indices(&cfg);
+                        let stored =
+                            usable_checkpoint(sink.read_checkpoint(&stream_id).await?, &stream_id);
+                        let checkpoint_lsn = stored
+                            .as_ref()
+                            .and_then(|c| Lsn::from_position(&c.ordering));
+                        let (prev_state, _) = pg2osync_core::stream_state::load_state(
+                            sink.as_ref(),
+                            &stream_id,
+                            &configured,
+                            checkpoint_lsn.is_some(),
+                        )
+                        .await?;
+                        let prev_tl = prev_state.identity.as_ref().map(|i| i.timeline_id);
+                        let (ident, _hist) = resolve_identity_lookup(
+                            pg2osync_source::catalog::fetch_live_identity_and_history(
+                                &src_cfg.host,
+                                src_cfg.port,
+                                &src_cfg.user,
+                                &src_cfg.password,
+                                &src_cfg.database,
+                                &src_cfg.slot_name,
+                                &src_cfg.publication,
+                                &src_cfg.tls,
+                                src_cfg.application_name.as_deref(),
+                                prev_tl,
+                            )
+                            .await,
+                        )?;
+                        let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
+                            &admin,
+                            &cfg.source.publication,
+                        )
+                        .await?;
+                        let slot_state = pg2osync_source::catalog::slot_continuity_info(
+                            &admin,
+                            &cfg.source.slot_name,
+                        )
+                        .await?;
+                        let current_wal_lsn = match slot_state.as_ref().and_then(|s| s.current_lsn)
+                        {
+                            Some(curr) => Some(curr),
+                            None => admin
+                                .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                                .await
+                                .ok()
+                                .and_then(|r| r.get::<_, String>(0).parse::<Lsn>().ok()),
+                        };
+                        let non_empty_indices = non_empty_new_indices(
+                            sink.as_ref(),
+                            &stream_id,
+                            &prev_state,
+                            &configured,
+                        )
+                        .await?;
+                        let obs = pg2osync_core::stream_state::Observation {
+                            checkpoint_lsn: checkpoint_lsn.map(|l| l.0),
+                            checkpoint_generation: stored.as_ref().and_then(|c| c.generation),
+                            current_wal_lsn: current_wal_lsn.map(|l| l.0),
+                            highest_handed_lsn: None,
+                            identity: Some(pg2osync_core::stream_state::SourceIdentity {
+                                system_identifier: ident.system_identifier,
+                                timeline_id: ident.timeline_id,
+                            }),
+                            publication_fingerprint: pub_fp,
+                            slot: slot_obs(slot_state.as_ref()),
+                            slot_name: Some(cfg.source.slot_name.clone()),
+                            configured_tables: configured,
+                            resolved_indices: None,
+                            non_empty_indices,
+                            target_orders_by_version: sink.orders_by_version(),
+                            rebuild_command: rebuild_command_for(&cfg),
+                            now_epoch: now_epoch_secs(),
+                        };
+                        let dec_cfg = pg2osync_core::stream_state::DecisionConfig {
+                            auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
+                            allow_recovery: allow_recovery(),
+                        };
+                        let pg_src = PgSlotSource {
+                            admin: &admin,
+                            slot_name: &cfg.source.slot_name,
+                            slot_failover: cfg.source.slot_failover,
+                            lease: lease_handle.clone(),
+                            load_ctx: None,
+                        };
+                        match crate::recovery::prepare_attempt(
+                            sink.as_ref(),
+                            &pg_src,
+                            &stream_id,
+                            &obs,
+                            &dec_cfg,
+                        )
+                        .await?
+                        {
+                            crate::recovery::PlanOutcome::Blocked {
+                                reason,
+                                command,
+                                is_cap,
+                            } => {
+                                let msg = format!("{reason}; {command}");
+                                metrics.set_recovery_incomplete(true);
+                                if obs.slot.lost {
+                                    metrics.set_slot_lost(true);
+                                }
+                                return Err(if is_cap {
+                                    pg2osync_source::SourceError::SlotLost(msg).into()
+                                } else {
+                                    pg2osync_source::SourceError::Config(msg).into()
+                                });
+                            }
+                            crate::recovery::PlanOutcome::Ready { .. } => {}
+                        }
+                    }
+                } else {
+                    sink.ensure_ready(&index_specs).await?;
                 }
-                sink.ensure_ready(&index_specs).await?;
                 Ok(())
             }
         },
@@ -1628,6 +1930,13 @@ async fn run_postgres(
     // Reloads are watched from here rather than from `main`, because this is
     // where the settings channel and the sink they reach into exist, and only
     // a pipeline that is actually running has anything to reload.
+    let shared_state = Arc::new(tokio::sync::Mutex::new(
+        pg2osync_core::stream_state::StreamState::new(),
+    ));
+    // Claim every target index (resolve alias, mirror _meta.pg2osync.version_base,
+    // persist concrete name with refresh=true) before the first write of this
+    // process on every path: initial load, polling, hot-add, recovery, templates.
+    let sink = attach_writing_sink(&sink, stream_id.clone(), shared_state.clone());
     let (settings_tx, settings_rx) = cfg.engine.settings_channel();
     let (ack_tx, ack_rx) = watch::channel(None);
     crate::reload::spawn(
@@ -1646,6 +1955,8 @@ async fn run_postgres(
                     sink: sink.clone(),
                     stream_id: stream_id.clone(),
                     acked: ack_rx.clone(),
+                    shared_state: shared_state.clone(),
+                    lease: lease_handle.clone(),
                 },
                 polling,
             ),
@@ -1728,6 +2039,8 @@ async fn run_postgres(
                 shutdown_rx.clone(),
                 polling,
                 settings_rx.clone(),
+                shared_state.clone(),
+                lease_handle.clone(),
             ))
         },
     )
@@ -1738,27 +2051,200 @@ async fn run_postgres(
     stream_result
 }
 
-/// Which position a reconnect may resume streaming from.
-///
-/// Poll mode has no source position to resume from, so a leftover WAL
-/// checkpoint would skip rows changed while the process was down: it always
-/// reloads. A checkpoint behind the slot's replay position is unusable for the
-/// same reason — streaming resumes at the slot position, so the gap between
-/// them would be lost.
-fn resume_position(polling: bool, checkpoint: Option<Lsn>, slot: Option<Lsn>) -> Option<Lsn> {
-    if polling {
-        return None;
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn resolve_identity_lookup(
+    res: std::result::Result<
+        (
+            pg2osync_source::catalog::ServerIdentity,
+            Lsn,
+            Option<String>,
+        ),
+        pg2osync_source::SourceError,
+    >,
+) -> Result<(pg2osync_source::catalog::ServerIdentity, Option<String>)> {
+    // A failed IDENTIFY_SYSTEM/TIMELINE_HISTORY lookup is never proof of
+    // divergence: propagate the retryable source error without touching the
+    // slot or persisting recovery_blocked.
+    match res {
+        Ok((ident, _lsn, hist)) => Ok((ident, hist)),
+        Err(e) => Err(e.into()),
     }
-    let checkpoint = checkpoint?;
-    if let Some(slot) = slot
-        && checkpoint < slot
-    {
-        tracing::warn!(target: "pg2osync::run",
-            "checkpoint {checkpoint} predates slot position {slot}; running a full \
-             initial load to avoid a gap");
-        return None;
+}
+
+fn slot_obs(
+    slot: Option<&pg2osync_source::catalog::SlotState>,
+) -> pg2osync_core::stream_state::SlotObservation {
+    match slot {
+        Some(s) => pg2osync_core::stream_state::SlotObservation {
+            exists: true,
+            lost: s.is_lost(),
+            reason: s
+                .invalidation_reason
+                .clone()
+                .or_else(|| s.is_lost().then(|| s.wal_status.clone())),
+            confirmed_flush_lsn: s.confirmed_flush_lsn.map(|l| l.0),
+            restart_lsn: s.restart_lsn.map(|l| l.0),
+            current_lsn: s.current_lsn.map(|l| l.0),
+        },
+        None => pg2osync_core::stream_state::SlotObservation::default(),
     }
-    Some(checkpoint)
+}
+
+pub(crate) fn configured_table_indices(cfg: &AppConfig) -> Vec<(String, String)> {
+    cfg.sync
+        .iter()
+        .map(|(k, t)| {
+            let idx = t
+                .index_target(k, &pk_columns_for(t))
+                .map(|target| target.pattern())
+                .unwrap_or_else(|_| t.index_name(k));
+            (t.table.clone(), idx)
+        })
+        .collect()
+}
+
+fn rebuild_command_for(cfg: &AppConfig) -> String {
+    match cfg.target.flavor.as_str() {
+        "qdrant" => {
+            "rebuild into a new collection and repoint readers (or drop the collection and restart)"
+                .into()
+        }
+        "meilisearch" => "clear/rebuild the Meilisearch index and restart".into(),
+        _ => "pg2osync reindex --table <table>".into(),
+    }
+}
+
+async fn non_empty_new_indices(
+    sink: &dyn Sink,
+    stream_id: &StreamId,
+    prev_state: &pg2osync_core::stream_state::StreamState,
+    configured: &[(String, String)],
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (tbl, idx) in configured {
+        if prev_state.tables.contains_key(tbl) || out.contains(idx) {
+            continue;
+        }
+        // An unfinished load progress document for the current generation means
+        // this table is resuming an interrupted load, not being re-added.
+        let prog_key =
+            pg2osync_core::load::load_progress_key_gen(stream_id, tbl, prev_state.generation);
+        if let Some(raw) = sink.read_state(&prog_key).await?
+            && pg2osync_core::load::LoadProgress::from_doc(&raw).is_some_and(|p| !p.finished)
+        {
+            continue;
+        }
+        if idx.contains('*') {
+            if !sink.list_indices(idx).await?.is_empty() {
+                out.push(idx.clone());
+            }
+        } else if sink.count_documents(idx).await?.is_some_and(|n| n > 0) {
+            out.push(idx.clone());
+        }
+    }
+    Ok(out)
+}
+
+struct PgLoadContext<'a> {
+    cfg: &'a AppConfig,
+    admin_url: &'a str,
+    tls: &'a pg2osync_source::tls::TlsSettings,
+    children: &'a HashMap<(String, String), Vec<pg2osync_source::children::ChildSpec>>,
+    aggregates: &'a HashMap<(String, String), Vec<pg2osync_core::aggregate::AggregateSpec>>,
+    copy_tx: mpsc::Sender<ChangeEvent>,
+    stream_id: &'a StreamId,
+    load_done_rx: watch::Receiver<u64>,
+    marks: pg2osync_core::load::MarkSequence,
+    shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
+}
+
+struct PgSlotSource<'a> {
+    admin: &'a tokio_postgres::Client,
+    slot_name: &'a str,
+    slot_failover: Option<bool>,
+    lease: Option<crate::lease::LeaseHandle>,
+    load_ctx: Option<PgLoadContext<'a>>,
+}
+
+#[async_trait::async_trait]
+impl crate::recovery::RecoverySource for PgSlotSource<'_> {
+    async fn ensure_slot(
+        &self,
+        auto_recover: bool,
+    ) -> Result<pg2osync_core::stream_state::SlotObservation> {
+        ensure_lease_held(self.lease.as_ref(), "create or replace replication slot")?;
+        pg2osync_source::catalog::ensure_slot_with_policy_and_failover(
+            self.admin,
+            self.slot_name,
+            auto_recover,
+            self.slot_failover,
+        )
+        .await?;
+        let s = pg2osync_source::catalog::slot_continuity_info(self.admin, self.slot_name).await?;
+        Ok(slot_obs(s.as_ref()))
+    }
+    async fn read_slot(&self) -> Result<pg2osync_core::stream_state::SlotObservation> {
+        let s = pg2osync_source::catalog::slot_continuity_info(self.admin, self.slot_name).await?;
+        Ok(slot_obs(s.as_ref()))
+    }
+    async fn refresh_for_sweep(&self, indices: &[String], sink: &dyn Sink) -> Result<()> {
+        let mut expanded = Vec::new();
+        for idx in indices {
+            if idx.contains('*') {
+                expanded.extend(sink.list_indices(idx).await?);
+            } else {
+                expanded.push(idx.clone());
+            }
+        }
+        if !expanded.is_empty() {
+            sink.refresh(&expanded).await?;
+        }
+        Ok(())
+    }
+    async fn load_table(
+        &self,
+        table: &str,
+        generation: u64,
+        _version_base: pg2osync_core::stream_state::VersionBase,
+        sink: &dyn Sink,
+    ) -> Result<()> {
+        let ctx = self
+            .load_ctx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bootstrap does not load tables"))?;
+        let scope = pg2osync_core::load::LoadScope::initial_load()
+            .with_marks(ctx.marks.clone())
+            .with_generation(generation)
+            .with_only_tables(vec![table.to_string()])
+            .with_table_filters(table_filters(ctx.cfg)?);
+        let saved = sink.begin_bulk_load(&fixed_index_names(ctx.cfg)?).await?;
+        let res = crate::backfill::run_with_state(
+            ctx.cfg,
+            ctx.admin_url,
+            ctx.tls,
+            self.admin,
+            ctx.children,
+            ctx.aggregates,
+            ctx.copy_tx.clone(),
+            sink,
+            ctx.stream_id,
+            ctx.load_done_rx.clone(),
+            &scope,
+            Some(ctx.shared_state.as_ref()),
+        )
+        .await;
+        if let Err(e) = sink.end_bulk_load(&saved).await {
+            tracing::error!(target: "pg2osync::run",
+                "could not restore index settings after load of {table}: {e}");
+        }
+        res
+    }
 }
 
 /// Run an initial load with the target's per-load settings relaxed.
@@ -1804,7 +2290,10 @@ async fn attempt_postgres(
     shutdown_rx: watch::Receiver<bool>,
     polling: bool,
     settings: watch::Receiver<pg2osync_engine::EngineSettings>,
+    shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
+    lease: Option<crate::lease::LeaseHandle>,
 ) -> Result<AttemptEnd> {
+    ensure_lease_held(lease.as_ref(), "start PostgreSQL attempt")?;
     use pg2osync_source::runner::WalSource;
 
     // Everything an attempt needs is owned by the attempt. A future that
@@ -1823,43 +2312,261 @@ async fn attempt_postgres(
     // initial load and child re-fetch. Opening it here rather than once at
     // startup means a connection lost during an outage is replaced by the
     // reconnect instead of staying dead for the life of the process.
-    let admin = pg2osync_source::tls::connect(tls, admin_url)
-        .await
-        .context("cannot connect to source PostgreSQL")?;
+    let admin = pg2osync_source::tls::connect_with_options(
+        tls,
+        admin_url,
+        &cfg.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")?;
     let admin = &admin;
 
-    let stored = if polling {
-        None
-    } else {
-        usable_checkpoint(sink.read_checkpoint(&stream_id).await?, &stream_id)
-    };
-    let slot_lsn = if polling {
-        None
-    } else {
-        pg2osync_source::catalog::confirmed_flush_lsn(admin, &cfg.source.slot_name).await?
-    };
-    let resume_from = resume_position(
-        polling,
-        stored.and_then(|c| Lsn::from_position(&c.ordering)),
-        slot_lsn,
-    );
-    // A checkpoint is not proof that the load finished: it says where streaming
-    // got to, and with a load recording its own progress the two are separate
-    // facts. Trusting the checkpoint alone is what silently skips a load.
-    // Collected rather than mapped inline: a closure borrowing the config
-    // across this await leaves the whole attempt future un-provably Send, and
-    // the attempt is what the supervisor spawns.
-    let synced_tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
-    let load_pending =
-        pg2osync_core::load::unfinished(sink.as_ref(), &stream_id, &synced_tables).await?;
-    match (&resume_from, load_pending) {
-        (Some(lsn), false) => {
-            tracing::info!(target: "pg2osync::run", "resuming from checkpoint {lsn}")
+    // Poll mode matches 2.0.1: no durable watermark, read initial `(watermark, pk)`
+    // before loading, run a full `to_jsonb` load to completion, then poll sequentially.
+    // Still load stream state so `claim_index` preserves existing metadata and
+    // records concrete index ownership before the first write.
+    if polling {
+        let configured = configured_table_indices(cfg);
+        let (poll_state, created) =
+            pg2osync_core::stream_state::load_state(sink.as_ref(), &stream_id, &configured, false)
+                .await?;
+        if created {
+            sink.write_state(
+                &pg2osync_core::stream_state::stream_state_key(&stream_id),
+                &poll_state.to_doc(),
+            )
+            .await?;
         }
-        (Some(lsn), true) => tracing::info!(target: "pg2osync::run",
-            "resuming from checkpoint {lsn}, with an initial load still to finish"),
-        (None, _) => tracing::info!(target: "pg2osync::run", "no usable checkpoint; initial load"),
+        *shared_state.lock().await = poll_state;
+        let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
+        let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
+        let (load_done_tx, mut load_done_rx) = watch::channel(0u64);
+        let marks = pg2osync_core::load::MarkSequence::default();
+        live.load
+            .open(copy_tx.clone(), load_done_rx.clone(), marks.clone());
+        let ctx = pipeline_ctx(
+            cfg,
+            sink,
+            metrics.clone(),
+            ack_tx,
+            load_done_tx,
+            settings,
+            live.rules.subscribe(),
+        )?;
+        let engine = spawn_engine(
+            events_rx,
+            copy_rx,
+            ctx,
+            stream_id,
+            render.clone(),
+            render,
+            durable,
+            shutdown_rx.clone(),
+        );
+        let started = std::time::Instant::now();
+        let poll_runner =
+            async {
+                let init_poll = pg2osync_source::poll::PollSource::new(poll_config(
+                    cfg,
+                    source_url,
+                    tls.clone(),
+                    HashMap::new(),
+                )?);
+                let initial_cursors = init_poll.read_initial_cursors().await?;
+                metrics.set_state(SourceState::Loading);
+                init_poll.load_tables_jsonb(&copy_tx, &shutdown_rx).await?;
+                let mark = marks.next();
+                copy_tx
+                    .send(ChangeEvent::LoadMark(mark))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("engine stopped before poll initial load mark"))?;
+                load_done_rx.wait_for(|w| *w >= mark).await.map_err(|_| {
+                    anyhow::anyhow!("engine stopped before poll initial load flushed")
+                })?;
+                copy_tx.send(ChangeEvent::LoadFinished).await.map_err(|_| {
+                    anyhow::anyhow!("engine stopped before poll initial load finished")
+                })?;
+                metrics.set_state(SourceState::Streaming);
+                let mut poll = pg2osync_source::poll::PollSource::new(poll_config(
+                    cfg,
+                    source_url,
+                    tls.clone(),
+                    initial_cursors,
+                )?);
+                poll.stream(events_tx, shutdown_rx.clone()).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+        let result = poll_runner.await;
+        live.load.close();
+        drop(copy_tx);
+        if let Ok(Err(e)) = engine.await {
+            tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
+            return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
+        result?;
+        return Ok(if *shutdown_rx.borrow() {
+            AttemptEnd::Shutdown
+        } else {
+            AttemptEnd::Ended {
+                streamed_for: started.elapsed(),
+            }
+        });
     }
+
+    let configured = configured_table_indices(cfg);
+    let stored = usable_checkpoint(sink.read_checkpoint(&stream_id).await?, &stream_id);
+    let (pre_state, _) = pg2osync_core::stream_state::load_state(
+        sink.as_ref(),
+        &stream_id,
+        &configured,
+        stored.is_some(),
+    )
+    .await?;
+    if pre_state.has_operator_incomplete() {
+        metrics.set_recovery_incomplete(true);
+    }
+    let prev_tl = pre_state.identity.as_ref().map(|m| m.timeline_id);
+    let (server_identity, _live_timeline_history) = resolve_identity_lookup(
+        pg2osync_source::catalog::fetch_live_identity_and_history(
+            &src_cfg.host,
+            src_cfg.port,
+            &src_cfg.user,
+            &src_cfg.password,
+            &src_cfg.database,
+            &src_cfg.slot_name,
+            &src_cfg.publication,
+            &src_cfg.tls,
+            src_cfg.application_name.as_deref(),
+            prev_tl,
+        )
+        .await,
+    )?;
+    // S2: re-check publication fingerprint on every reconnect.
+    let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
+        admin,
+        &cfg.source.publication,
+    )
+    .await?;
+    let slot_state =
+        pg2osync_source::catalog::slot_continuity_info(admin, &cfg.source.slot_name).await?;
+    let current_wal_lsn = match slot_state.as_ref().and_then(|s| s.current_lsn) {
+        Some(curr) => Some(curr),
+        None => {
+            let row = admin
+                .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                .await
+                .context("cannot read pg_current_wal_lsn()")?;
+            Some(
+                row.get::<_, String>(0)
+                    .parse::<Lsn>()
+                    .context("cannot parse pg_current_wal_lsn()")?,
+            )
+        }
+    };
+    let checkpoint_lsn = stored
+        .as_ref()
+        .and_then(|c| Lsn::from_position(&c.ordering));
+    let non_empty_indices =
+        non_empty_new_indices(sink.as_ref(), &stream_id, &pre_state, &configured).await?;
+    let obs = pg2osync_core::stream_state::Observation {
+        checkpoint_lsn: checkpoint_lsn.map(|l| l.0),
+        checkpoint_generation: stored.as_ref().and_then(|c| c.generation),
+        current_wal_lsn: current_wal_lsn.map(|l| l.0),
+        highest_handed_lsn: None,
+        identity: Some(pg2osync_core::stream_state::SourceIdentity {
+            system_identifier: server_identity.system_identifier,
+            timeline_id: server_identity.timeline_id,
+        }),
+        publication_fingerprint: pub_fp,
+        slot: slot_obs(slot_state.as_ref()),
+        slot_name: Some(cfg.source.slot_name.clone()),
+        configured_tables: configured.clone(),
+        resolved_indices: None,
+        non_empty_indices,
+        target_orders_by_version: sink.orders_by_version(),
+        rebuild_command: rebuild_command_for(cfg),
+        now_epoch: now_epoch_secs(),
+    };
+    let dec_cfg = pg2osync_core::stream_state::DecisionConfig {
+        auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
+        allow_recovery: allow_recovery(),
+    };
+    let pg_src = PgSlotSource {
+        admin,
+        slot_name: &cfg.source.slot_name,
+        slot_failover: cfg.source.slot_failover,
+        lease: lease.clone(),
+        load_ctx: None,
+    };
+    let (state, load_tables, sweep_due) =
+        match crate::recovery::prepare_attempt(sink.as_ref(), &pg_src, &stream_id, &obs, &dec_cfg)
+            .await?
+        {
+            crate::recovery::PlanOutcome::Blocked {
+                reason,
+                command,
+                is_cap,
+            } => {
+                let msg = format!("{reason}; {command}");
+                metrics.set_recovery_incomplete(true);
+                if obs.slot.lost {
+                    metrics.set_slot_lost(true);
+                }
+                tracing::error!(target: "pg2osync::run", "{msg}");
+                return Err(if is_cap {
+                    pg2osync_source::SourceError::SlotLost(msg).into()
+                } else {
+                    pg2osync_source::SourceError::Config(msg).into()
+                });
+            }
+            crate::recovery::PlanOutcome::Ready {
+                state,
+                tables_to_load,
+                sweep_due,
+            } => (state, tables_to_load, sweep_due),
+        };
+    if obs.slot.lost {
+        metrics.set_slot_lost(true);
+    }
+    if state.has_operator_incomplete() {
+        metrics.set_recovery_incomplete(true);
+    }
+    // Publish slot metrics right after prepare_attempt ensures the slot exists,
+    // so the very first scrape after entering streaming already has them.
+    match slot_states(admin).await {
+        Ok((slots, _)) => metrics.set_slots(slots),
+        Err(e) => tracing::warn!(
+            target: "pg2osync::metrics",
+            "cannot read initial slot pressure: {e}"
+        ),
+    }
+    let version_base = state.version_base()?;
+    if let Some(curr) = current_wal_lsn {
+        // Decision #5: encode ceiling using version_base so metadata loss
+        // surfaces as a hard 409 error instead of a silent skip.
+        if let Ok(ceiling) = version_base.encode(curr.0) {
+            sink.note_source_lsn(ceiling);
+        }
+    }
+    let prev_gen = shared_state.lock().await.generation;
+    let load_gen = state.generation;
+    reset_durable_if_new_generation(prev_gen, load_gen, current_wal_lsn, &ack_tx, &durable);
+    if load_tables.is_empty() && !sweep_due {
+        tracing::info!(target: "pg2osync::run",
+            "resuming generation {load_gen} (base={}) at checkpoint {:?}",
+            version_base.as_u64(),
+            checkpoint_lsn);
+    } else {
+        tracing::info!(target: "pg2osync::run",
+            "generation {load_gen} (base={}, {}): load={:?} sweep_due={sweep_due}",
+            version_base.as_u64(),
+            state.generation_reason.as_deref().unwrap_or("resume"),
+            load_tables);
+    }
+    *shared_state.lock().await = state;
+
+    let mut src_cfg = src_cfg.clone();
+    src_cfg.version_base = version_base;
 
     let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
     let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
@@ -1867,13 +2574,10 @@ async fn attempt_postgres(
     let load_sink = sink.clone();
     let load_stream_id = stream_id.clone();
     let load_metrics = metrics.clone();
-    // Open for the attempt's life, not the load's: a table added by a reload
-    // is read down this channel, and closing it when the initial load ended
-    // would leave nothing to read it with until the next reconnect.
     let marks = pg2osync_core::load::MarkSequence::default();
     live.load
         .open(copy_tx.clone(), load_done_rx.clone(), marks.clone());
-    let ctx = pipeline_ctx(
+    let mut ctx = pipeline_ctx(
         cfg,
         sink,
         metrics,
@@ -1882,6 +2586,9 @@ async fn attempt_postgres(
         settings,
         live.rules.subscribe(),
     )?;
+    if let Some(c) = Arc::get_mut(&mut ctx) {
+        c.generation = Some(load_gen);
+    }
     let engine = spawn_engine(
         events_rx,
         copy_rx,
@@ -1893,80 +2600,87 @@ async fn attempt_postgres(
         shutdown_rx.clone(),
     );
 
-    // The load runs *beside* the stream, not before it. Loading first means
-    // nothing acknowledges a position for the load's whole duration, so the
-    // slot's retained WAL grows monotonically until PostgreSQL invalidates it —
-    // and an invalidated slot forces the full reload the load was trying to
-    // finish. What makes the overlap safe is that every document carries the
-    // position it became visible at, so a copied row that was already stale
-    // loses to the streamed change regardless of which arrives first.
+    let load_state = shared_state.clone();
+    let load_configured = configured.clone();
     let load = async {
         let copy_tx = copy_tx.clone();
-        if resume_from.is_none() || load_pending {
-            // The stream is already running beside this; what the state says
-            // is that a whole table has still to arrive, which is the
-            // difference between "behind" and "caught up".
+        if !load_tables.is_empty() || sweep_due {
             load_metrics.set_state(SourceState::Loading);
-            let copied = with_bulk_load_settings(&load_sink, cfg, async {
-                crate::backfill::run(
-                    cfg,
-                    admin_url,
-                    tls,
-                    admin,
-                    children,
-                    &src_cfg.aggregates,
-                    copy_tx.clone(),
-                    load_sink.as_ref(),
-                    &load_stream_id,
-                    load_done_rx,
-                    &pg2osync_core::load::LoadScope::initial_load()
-                        .with_marks(marks.clone())
-                        .with_table_filters(table_filters(cfg)?),
-                )
-                .await
-            })
-            .await;
-            load_metrics.set_state(SourceState::Streaming);
-            copied?;
         }
-        // Said rather than implied by the channel closing, which no longer
-        // happens here: it is what closes the window the engine holds open
-        // while a copied row may still be in flight behind the stream.
+        let exec_src = PgSlotSource {
+            admin,
+            slot_name: &cfg.source.slot_name,
+            slot_failover: cfg.source.slot_failover,
+            lease: lease.clone(),
+            load_ctx: Some(PgLoadContext {
+                cfg,
+                admin_url,
+                tls,
+                children,
+                aggregates: &src_cfg.aggregates,
+                copy_tx: copy_tx.clone(),
+                stream_id: &load_stream_id,
+                load_done_rx,
+                marks: marks.clone(),
+                shared_state: load_state.clone(),
+            }),
+        };
+        let summary = crate::recovery::run_pending_loads_and_sweep(
+            load_sink.as_ref(),
+            &exec_src,
+            &load_stream_id,
+            &load_configured,
+            &load_state,
+            &load_tables,
+            sweep_due,
+        )
+        .await?;
+        if summary.scanned > 0 || summary.deleted > 0 || summary.conflicts > 0 {
+            tracing::info!(target: "pg2osync::run",
+                "border sweep scanned={} deleted={} conflicts={}",
+                summary.scanned, summary.deleted, summary.conflicts);
+        }
+        for (tbl, reason) in &summary.incomplete {
+            tracing::error!(target: "pg2osync::run",
+                "table {tbl} sweep blocked: {reason}");
+        }
         copy_tx
             .send(ChangeEvent::LoadFinished)
             .await
-            .map_err(|_| anyhow::anyhow!("the engine stopped before the load finished"))
+            .map_err(|_| anyhow::anyhow!("the engine stopped before the load finished"))?;
+        load_metrics.set_slot_lost(false);
+        let operator_incomplete = load_state.lock().await.has_operator_incomplete();
+        load_metrics.set_recovery_incomplete(operator_incomplete);
+        load_metrics.set_state(SourceState::Streaming);
+        Ok::<(), anyhow::Error>(())
     };
 
     let started = std::time::Instant::now();
     let stream = async {
-        if polling {
-            let mut poll =
-                pg2osync_source::poll::PollSource::new(poll_config(cfg, source_url, tls.clone())?);
-            poll.stream(events_tx, shutdown_rx.clone()).await?;
-        } else {
-            let mut source = WalSource::new(src_cfg.clone());
-            source
-                .stream(events_tx, shutdown_rx.clone(), Some(admin))
-                .await?;
-        }
+        let mut source = WalSource::new(src_cfg.clone());
+        source
+            .stream(events_tx, shutdown_rx.clone(), Some(admin))
+            .await?;
         Ok(())
     };
-    // Either failing abandons the other: a stream error is a reconnect, and the
-    // load picks up from its recorded progress on the next attempt.
     let result = futures::future::try_join(load, stream).await.map(|_| ());
-    // The attempt owns the load channel, so this is where it closes — and
-    // closing both senders is what lets the engine drain and exit.
-    // An engine halt closes the change channel, which the source then
-    // reports as its own failure; the engine's reason is the one that
-    // matters, and the one an operator has to be able to read.
     live.load.close();
     drop(copy_tx);
     if let Ok(Err(e)) = engine.await {
         tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
         return Err(anyhow::Error::from(e).context("engine stopped"));
     }
-    result?;
+    if let Err(e) = result {
+        if e.downcast_ref::<pg2osync_source::SourceError>()
+            .is_some_and(pg2osync_source::SourceError::is_slot_lost)
+        {
+            load_metrics.set_slot_lost(true);
+            if cfg.source.auto_recover_lost_slot {
+                return Ok(AttemptEnd::SlotLost { error: e });
+            }
+        }
+        return Err(e);
+    }
 
     Ok(if *shutdown_rx.borrow() {
         AttemptEnd::Shutdown
@@ -2076,6 +2790,9 @@ fn wal_config(
         aggregates: aggregates.clone(),
         child_parents,
         parent_pk_columns,
+        application_name: Some(cfg.source.sql_session_options().application_name),
+        auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
+        version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     })
 }
 
@@ -2083,6 +2800,7 @@ fn poll_config(
     cfg: &AppConfig,
     source_url: &str,
     tls: pg2osync_source::tls::TlsSettings,
+    initial_cursors: HashMap<String, (String, Vec<String>)>,
 ) -> Result<pg2osync_source::poll::PollSourceConfig> {
     Ok(pg2osync_source::poll::PollSourceConfig {
         url: source_url.to_string(),
@@ -2101,7 +2819,10 @@ fn poll_config(
             .collect(),
         interval_secs: cfg.source.poll_interval_secs,
         page_size: cfg.source.poll_page_size,
+        overlap_secs: cfg.source.poll_overlap_secs,
+        session: cfg.source.sql_session_options(),
         tls,
+        initial_cursors,
     })
 }
 
@@ -2411,7 +3132,7 @@ async fn run_mysql(
             check_target_reachable(sink_for_preflight.as_ref()).await?;
             Ok(tables)
         },
-        |_, sink| {
+        |_, sink, _| {
             let index_specs = index_specs.clone();
             async move {
                 sink.ensure_ready(&index_specs).await?;
@@ -2721,6 +3442,7 @@ fn first_mysql_checkpoint(
             base,
             gtid_baseline,
         ),
+        generation: None,
     }
 }
 
@@ -2735,6 +3457,25 @@ fn first_mysql_checkpoint(
 fn forget_previous_generation(ack_tx: &watch::Sender<Option<Position>>, durable: &DurablePosition) {
     ack_tx.send_replace(None);
     durable.clear();
+}
+
+/// Clear `ack` and `durable` whenever PostgreSQL raises its generation or
+/// reconnects to a server behind the previous durable LSN, so WAL feedback
+/// never acknowledges positions that were not written on the new timeline.
+fn reset_durable_if_new_generation(
+    prev_gen: u64,
+    next_gen: u64,
+    current_wal_lsn: Option<Lsn>,
+    ack_tx: &watch::Sender<Option<Position>>,
+    durable: &DurablePosition,
+) {
+    let wal_below_durable = durable
+        .get()
+        .and_then(|p| Lsn::from_position(&p))
+        .is_some_and(|d| current_wal_lsn.is_some_and(|curr| curr < d));
+    if next_gen > prev_gen || wal_below_durable {
+        forget_previous_generation(ack_tx, durable);
+    }
 }
 
 /// Settle the version base for resuming `stored` onto the source's current
@@ -3037,9 +3778,9 @@ async fn attempt_mysql(
                 Ok(())
             })
             .await;
-            load_metrics.set_state(SourceState::Streaming);
             copied?;
         }
+        load_metrics.set_state(SourceState::Streaming);
         // Said rather than implied by the channel closing: see the PostgreSQL
         // attempt.
         copy_tx
@@ -3068,7 +3809,17 @@ async fn attempt_mysql(
         tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
         return Err(anyhow::Error::from(e).context("engine stopped"));
     }
-    result?;
+    if let Err(e) = result {
+        if e.downcast_ref::<pg2osync_source::SourceError>()
+            .is_some_and(pg2osync_source::SourceError::is_slot_lost)
+        {
+            load_metrics.set_slot_lost(true);
+            if cfg.source.auto_recover_lost_slot {
+                return Ok(AttemptEnd::SlotLost { error: e });
+            }
+        }
+        return Err(e);
+    }
 
     Ok(if *shutdown_rx.borrow() {
         AttemptEnd::Shutdown
@@ -3273,6 +4024,8 @@ struct PostgresSections {
     sink: Arc<dyn Sink>,
     stream_id: StreamId,
     acked: watch::Receiver<Option<Position>>,
+    shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
+    lease: Option<crate::lease::LeaseHandle>,
 }
 
 /// `None` under a polling source: its query names the tables it reads when the
@@ -3315,10 +4068,15 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
         .get(key)
         .ok_or_else(|| anyhow::anyhow!("the section is not in the file being applied"))?;
     let (schema, table) = split_qualified(&tbl.table);
-    let admin = pg2osync_source::tls::connect(&deps.tls, &deps.admin_url)
-        .await
-        .context("cannot connect to source PostgreSQL")?;
+    let admin = pg2osync_source::tls::connect_with_options(
+        &deps.tls,
+        &deps.admin_url,
+        &file.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")?;
 
+    ensure_lease_held(deps.lease.as_ref(), "add table to publication")?;
     pg2osync_source::catalog::add_table_to_publication(
         &admin,
         &file.source.publication,
@@ -3375,7 +4133,42 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
     // No bulk-load settings: the other tables of these indices are live, and
     // suspending refresh on them would make every search against them stale
     // for as long as this takes.
-    crate::backfill::run(
+    let (current_gen, current_base) = {
+        let guard = deps.shared_state.lock().await;
+        (guard.generation, guard.version_base()?)
+    };
+    let load_start_lsn = read_current_lsn(&deps.tls, &deps.admin_url)
+        .await
+        .unwrap_or(position);
+    let load_border =
+        pg2osync_core::stream_state::VersionBase::new(current_base.encode(load_start_lsn.0)?)?;
+    let index_name = tbl
+        .index_target(key, &pk_columns_for(tbl))
+        .map(|t| t.pattern())
+        .unwrap_or_else(|_| tbl.index_name(key));
+    // Persist the hot-add sweep entry and updated publication fingerprint BEFORE
+    // the load starts so a crash mid-load or before sweeping resumes sweeping
+    // below `load_border` and a normal restart does not read drift.
+    let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
+        &admin,
+        &file.source.publication,
+    )
+    .await?;
+    crate::recovery::record_sweep_due(
+        deps.sink.as_ref(),
+        &deps.stream_id,
+        &tbl.table,
+        pg2osync_core::stream_state::SweepDue {
+            border: load_border.as_u64(),
+            reason: format!("re-added table {}", tbl.table),
+            blocked: None,
+            single_table: true,
+        },
+        pub_fp.as_deref(),
+        &deps.shared_state,
+    )
+    .await?;
+    crate::backfill::run_with_state(
         &one,
         &deps.source_url,
         &deps.tls,
@@ -3388,9 +4181,43 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
         load.done,
         &pg2osync_core::load::LoadScope::added_table(&tbl.table)
             .with_marks(load.marks.clone())
+            .with_generation(current_gen)
             .with_table_filters(table_filters(&one)?),
+        Some(deps.shared_state.as_ref()),
     )
     .await?;
+    // Update the shared StreamState through the exact same mutex as attempt_postgres,
+    // saving the new publication fingerprint in the same write as the table.
+    crate::recovery::record_table_loaded(
+        deps.sink.as_ref(),
+        &deps.stream_id,
+        &tbl.table,
+        &index_name,
+        current_gen,
+        pub_fp.as_deref(),
+        &deps.shared_state,
+    )
+    .await?;
+    let sweep_src = PgSlotSource {
+        admin: &admin,
+        slot_name: &file.source.slot_name,
+        slot_failover: file.source.slot_failover,
+        lease: deps.lease.clone(),
+        load_ctx: None,
+    };
+    let configured = configured_table_indices(file);
+    let sum = crate::recovery::run_sweeps_due(
+        deps.sink.as_ref(),
+        &sweep_src,
+        &deps.stream_id,
+        &configured,
+        &deps.shared_state,
+    )
+    .await?;
+    for (tbl_name, reason) in &sum.incomplete {
+        tracing::error!(target: "pg2osync::reload",
+            "added table {tbl_name} sweep blocked: {reason}");
+    }
     tracing::info!(target: "pg2osync::reload", "[sync.{key}] {} is synced", tbl.table);
     Ok(())
 }
@@ -3405,12 +4232,28 @@ async fn remove_table_postgres(
     let (schema, name) = split_qualified(table);
     deps.live.tables.remove(schema, name);
     deps.live.adopt(file)?;
+    if let Err(e) = crate::recovery::record_table_removed(
+        deps.sink.as_ref(),
+        &deps.stream_id,
+        table,
+        &deps.shared_state,
+    )
+    .await
+    {
+        tracing::warn!(target: "pg2osync::reload",
+            "could not drop {table} from stream-state: {e}");
+    }
     tracing::info!(target: "pg2osync::reload",
         "{table} is no longer synced; index {index:?} is left exactly as it is — nothing here \
          deletes documents");
-    let admin = pg2osync_source::tls::connect(&deps.tls, &deps.admin_url)
-        .await
-        .context("cannot connect to source PostgreSQL")?;
+    let admin = pg2osync_source::tls::connect_with_options(
+        &deps.tls,
+        &deps.admin_url,
+        &file.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")?;
+    ensure_lease_held(deps.lease.as_ref(), "drop table from publication")?;
     if let Err(e) = pg2osync_source::catalog::drop_table_from_publication(
         &admin,
         &file.source.publication,
@@ -3933,22 +4776,26 @@ mod tests {
     }
 
     #[test]
-    fn poll_mode_always_reloads_and_a_checkpoint_behind_the_slot_is_unusable() {
-        // no source position to resume from, so a leftover WAL checkpoint would
-        // skip whatever changed while the process was down
-        assert_eq!(resume_position(true, Some(Lsn(90)), None), None);
-        assert_eq!(resume_position(false, None, Some(Lsn(10))), None);
-        assert_eq!(
-            resume_position(false, Some(Lsn(90)), Some(Lsn(10))),
-            Some(Lsn(90))
+    fn failed_identity_lookup_stays_retryable_and_parses_ceiling_conflict() {
+        use pg2osync_source::SourceError;
+
+        // A failed IDENTIFY_SYSTEM/TIMELINE_HISTORY lookup must remain retryable.
+        let err = resolve_identity_lookup(Err(SourceError::connect(
+            "IDENTIFY_SYSTEM failed",
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+        )))
+        .expect_err("lookup failure must be propagated");
+        assert!(
+            worth_retrying(&err),
+            "lookup failure must be retryable: {err}"
         );
-        assert_eq!(
-            resume_position(false, Some(Lsn(90)), Some(Lsn(90))),
-            Some(Lsn(90))
-        );
-        // the gap between the checkpoint and the slot's replay position would
-        // be lost, so the load runs again instead
-        assert_eq!(resume_position(false, Some(Lsn(10)), Some(Lsn(90))), None);
+        let src_err = err
+            .downcast_ref::<SourceError>()
+            .expect("must stay a SourceError");
+        assert!(!matches!(
+            src_err,
+            SourceError::Config(_) | SourceError::SlotLost(_)
+        ));
     }
 
     #[test]
@@ -4212,8 +5059,13 @@ table = "public.users"
         assert_eq!(pk_columns_for(&cfg.sync["users"]), ["id"]);
         assert!(append_only(&cfg).contains("public", "events"));
         assert!(!append_only(&cfg).contains("public", "users"));
-        let poll = poll_config(&cfg, "postgres://u:p@localhost/db", Default::default())
-            .expect("a poll config");
+        let poll = poll_config(
+            &cfg,
+            "postgres://u:p@localhost/db",
+            Default::default(),
+            HashMap::new(),
+        )
+        .expect("a poll config");
         let events = poll
             .tables
             .iter()
@@ -4573,6 +5425,7 @@ parent = "{element}"
             },
             ordering: Lsn(42).to_position(),
             position: "0/2A".into(),
+            generation: None,
         };
         assert!(usable_checkpoint(Some(stored.clone()), &expected).is_none());
         let mut same = stored;
@@ -4730,6 +5583,71 @@ parent = "{element}"
                 .expect("a drain is not a failure");
         assert!(ready.is_none(), "the source stopped instead of starting");
         stopping.await.expect("the signal task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_shutdown_mid_backoff_returns_immediately() {
+        let metrics = metrics();
+        let (tx, shutdown) = watch::channel(false);
+        let policy = ReconnectPolicy {
+            max_attempts: 100,
+            base_backoff_ms: 30_000,
+        };
+        let stopping = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.send(true).expect("receiver in reconnect loop");
+        });
+        let started = tokio::time::Instant::now();
+        stream_with_reconnect(policy, metrics.clone(), &shutdown, None, || {
+            Box::pin(async { Err(anyhow::anyhow!("transient stream error")) })
+        })
+        .await
+        .expect("shutdown ends reconnect loop cleanly");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "reconnect backoff did not exit on shutdown: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(metrics.state(), SourceState::Stopped);
+        stopping.await.expect("signal task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_slot_lost_recovers_immediately_and_halts_when_unrecoverable() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let policy = ReconnectPolicy {
+            max_attempts: 5,
+            base_backoff_ms: 30_000,
+        };
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let started = tokio::time::Instant::now();
+        let err = stream_with_reconnect(policy, metrics.clone(), &shutdown, None, move || {
+            let n = calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Ok(AttemptEnd::SlotLost {
+                        error: anyhow::Error::from(pg2osync_source::SourceError::SlotLost(
+                            "slot lost".into(),
+                        )),
+                    })
+                } else {
+                    Err(anyhow::Error::from(pg2osync_source::SourceError::SlotLost(
+                        "insufficient privilege to drop slot".into(),
+                    )))
+                }
+            })
+        })
+        .await
+        .expect_err("unrecoverable SlotLost must stop instead of retrying forever");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "first SlotLost recovery waited for backoff: {:?}",
+            started.elapsed()
+        );
+        assert!(format!("{err:#}").contains("insufficient privilege"));
     }
 
     #[tokio::test]
@@ -4915,7 +5833,7 @@ parent = "{element}"
                         "table requires ALTER TABLE tenanted REPLICA IDENTITY FULL"
                     ))
                 },
-                |_, _| {
+                |_, _, _| {
                     prepared_flag.store(true, Ordering::SeqCst);
                     async { panic!("mutating setup must not run when preflight fails") }
                 },
@@ -4937,6 +5855,124 @@ parent = "{element}"
         assert!(
             !prepared.load(Ordering::SeqCst),
             "mutating setup must not have started"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_instance_does_not_mutate_source_before_holding_lease() {
+        let metrics = metrics();
+        let (_tx, shutdown) = watch::channel(false);
+        let stream = pg2osync_core::checkpoint::StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "slot".into(),
+            publication: "pub".into(),
+        };
+        let sink = Arc::new(crate::lease::tests_support::MockLeaseSink::new());
+        let holder1 = crate::lease::hold(
+            sink.clone(),
+            stream.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        // Advance paused clock so holder1 completes its immediate acquire.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(holder1.handle().status(), crate::lease::LeaseStatus::Held);
+        let deferred = crate::lease::DeferredLease::new(
+            sink.clone(),
+            stream,
+            std::time::Duration::from_secs(5),
+            Some(metrics.clone()),
+            crate::lease::StreamStateProbe::default(),
+            crate::lease::WaitMode::WaitForever,
+        );
+        let preflight_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prepare_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pf = preflight_calls.clone();
+        let pr = prepare_calls.clone();
+        let metrics2 = metrics.clone();
+        let shutdown2 = shutdown.clone();
+        let sink2 = sink.clone();
+        let mut task = tokio::spawn(async move {
+            preflight_then_lease_then_prepare(
+                ReconnectPolicy {
+                    max_attempts: 3,
+                    base_backoff_ms: 10,
+                },
+                &metrics2,
+                &shutdown2,
+                sink2,
+                Some(deferred),
+                || {
+                    pf.fetch_add(1, Ordering::SeqCst);
+                    async { Ok::<(), anyhow::Error>(()) }
+                },
+                |_, _, lease_handle| {
+                    pr.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        ensure_lease_held(lease_handle.as_ref(), "bootstrap publication")?;
+                        ensure_lease_held(
+                            lease_handle.as_ref(),
+                            "create or replace replication slot",
+                        )
+                    }
+                },
+            )
+            .await
+        });
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        }
+        assert_eq!(preflight_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            0,
+            "waiting instance must not create or drop slots/publications before acquiring lease"
+        );
+        assert!(
+            !task.is_finished(),
+            "waiting instance must remain blocked while first holder owns lease"
+        );
+
+        holder1.release().await;
+        for _ in 0..20 {
+            if task.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        }
+        let ready = (&mut task)
+            .await
+            .expect("task joins cleanly")
+            .expect("second instance acquires lease and prepares");
+        let (_, _, holder2) = ready.expect("expected active holder");
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
+        if let Some(h) = holder2 {
+            h.release().await;
+        }
+    }
+
+    #[test]
+    fn postgres_generation_raise_resets_durable_and_clamps_feedback() {
+        let (ack_tx, ack_rx) = watch::channel(Some(Lsn(1000).to_position()));
+        let durable = DurablePosition::default();
+        durable.store(Lsn(1000).to_position());
+
+        // Raising generation on a lower-LSN server (durable 1000, new server 500)
+        // clears both ack and durable positions so WAL feedback stays <= 500.
+        reset_durable_if_new_generation(0, 1, Some(Lsn(500)), &ack_tx, &durable);
+
+        assert!(ack_rx.borrow().is_none());
+        assert!(durable.get().is_none());
+        let sub = durable.subscribe();
+        assert_eq!(
+            pg2osync_source::runner::feedback_lsn(Lsn(600), Some(&sub)),
+            Lsn(0),
+            "feedback must stay at or below start LSN 500 until new writes commit"
         );
     }
 }

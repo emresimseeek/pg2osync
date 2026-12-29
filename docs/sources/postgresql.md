@@ -192,8 +192,12 @@ Limitations:
 - There is no position to resume from, so every start re-runs the initial load.
   WAL checkpoints left by a previous `mode = "wal"` run are ignored on purpose:
   using one would skip rows that changed while the process was down.
-- `poll_page_size` (default 5000) bounds how many rows one cycle reads per
-  table; a large backlog drains over several cycles.
+- `poll_page_size` (default 5000) bounds how many rows one page reads per
+  table; pagination uses a typed `(poll_column, primary_key)` tuple cursor so
+  rows sharing a timestamp across a page boundary are never skipped.
+- `poll_overlap_secs` (default 5) rewinds temporal (`timestamp`/`timestamptz`)
+  watermarks at the start of each cycle so late-committing transactions are
+  picked up.
 
 ## Nested children
 
@@ -235,8 +239,15 @@ itself rejects an `UPDATE` or `DELETE` on it. Such a table syncs only as
 A replication slot that isn't consumed retains WAL **forever** and will fill
 the database disk. Operational rules:
 
-- Monitor with `pg_replication_slots` (`restart_lsn`, `confirmed_flush_lsn`)
-  or just `pg2osync status`.
+- Monitor with `pg_replication_slots` (`restart_lsn`, `confirmed_flush_lsn`,
+  `safe_wal_size`, `wal_status`) or `pg2osync status --max-retained-mb`.
 - Decommissioning an environment: always run `pg2osync drop-slot`.
-- If a slot was dropped while pg2osync was down, the next start detects the
-  missing slot and re-backfills safely (idempotent writes).
+- If a slot was dropped, invalidated, or moved to another timeline or
+  `system_identifier` while pg2osync was down, the next start detects the
+  loss of continuity, runs a full initial load without emptying the live index,
+  and sweeps stale documents whose rows were deleted meanwhile. Tables that
+  `reconcile` cannot sweep (`append_only`, `fan_out`, shared non-join index,
+  composite key, renamed key, non-PK derived `id`) are flagged in logs and
+  `pg2osync status` for manual `pg2osync reindex`.
+- Running your own PostgreSQL 17 or 18? See
+  [PostgreSQL that you run yourself](../guides/self-hosted-postgres.md).

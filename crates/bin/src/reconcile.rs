@@ -217,9 +217,10 @@ async fn recheck_candidates(
 ) -> Result<(Vec<Candidate>, usize)> {
     let mut still_doomed = Vec::new();
     let mut skipped = 0usize;
+    let mut key_types = pg2osync_source::children::ColumnTypeCache::new();
     for chunk in candidates.chunks(PAGE) {
         let keys: Vec<String> = chunk.iter().map(|c| render_key(&c.key)).collect();
-        let expected = expected_indices(client, table, columns, &keys).await?;
+        let expected = expected_indices(client, table, columns, &keys, &mut key_types).await?;
         for candidate in chunk {
             match classify(&candidate.index, expected.get(&render_key(&candidate.key))) {
                 Verdict::Ok => {
@@ -332,6 +333,7 @@ async fn one_index_bounded(
         .scope
         .as_ref()
         .map(|(field, name)| (field.as_str(), name.as_str()));
+    let mut key_types = pg2osync_source::children::ColumnTypeCache::new();
     loop {
         let page = sink
             .scan_keys_guarded(
@@ -353,7 +355,7 @@ async fn one_index_bounded(
         report.scanned += page.len();
 
         let keys: Vec<String> = page.iter().map(|entry| render_key(&entry.key)).collect();
-        let expected = expected_indices(client, table, columns, &keys).await?;
+        let expected = expected_indices(client, table, columns, &keys, &mut key_types).await?;
         let mut page_candidates = Vec::new();
         for entry in page {
             match classify(&report.index, expected.get(&render_key(&entry.key))) {
@@ -467,18 +469,30 @@ pub(crate) async fn template_columns(
 /// For each of these keys the source still has a row for, the indices the
 /// stream would file its rows in.
 ///
-/// Keys are compared as text: the key column may be an integer, a uuid or
-/// anything else, and the index reports whatever it stored. A cast on the
-/// column costs the index on it, which for a pass that runs occasionally is
-/// the right side of that trade. The template's columns are read as text
-/// too, exactly as the initial load reads them, and decoded by the same
-/// type map, so the name rendered here is the one the stream renders.
+/// Keys are bound as `$1::text[]::<array_type>` so PostgreSQL keeps the key
+/// column uncast and can use its B-tree index for integer, uuid, and text keys.
 async fn expected_indices(
     client: &tokio_postgres::Client,
     table: &Table,
     columns: &[(String, u32)],
     keys: &[String],
+    key_types: &mut pg2osync_source::children::ColumnTypeCache,
 ) -> Result<HashMap<String, BTreeSet<String>>> {
+    let (schema, tbl_name) = crate::backfill::split_qualified(&table.qualified);
+    let array_type = pg2osync_source::children::array_type_of(
+        client,
+        key_types,
+        schema,
+        tbl_name,
+        &table.key_column,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "cannot inspect key type of {}.{}",
+            table.qualified, table.key_column
+        )
+    })?;
     // a soft-deleted row still exists, and must still count as gone
     let mut filter = match &table.soft_delete {
         Some(predicate) => format!(" AND NOT ({predicate})"),
@@ -496,7 +510,7 @@ async fn expected_indices(
         .map(|(name, _)| format!(", {}::text", quote_ident(name)))
         .collect();
     let sql = format!(
-        "SELECT {key}::text{selected} FROM {tbl} WHERE {key}::text = ANY($1){filter}",
+        "SELECT {key}::text{selected} FROM {tbl} WHERE {key} = ANY($1::text[]::{array_type}){filter}",
         tbl = qualify(&table.qualified),
     );
     let rows = client
@@ -1010,6 +1024,43 @@ mod tests {
             ) -> Result<bool, pg2osync_core::CoreError> {
                 pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
             }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
         }
 
         let op = ConditionalDelete {
@@ -1167,6 +1218,43 @@ mod tests {
                 &self,
             ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 
@@ -1340,6 +1428,43 @@ mod tests {
                 &self,
             ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
                 Ok(pg2osync_core::sink::Health::Up)
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<serde_json::Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &serde_json::Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, serde_json::Value)>, pg2osync_core::error::CoreError>
+            {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
             }
         }
 

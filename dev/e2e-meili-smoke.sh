@@ -217,7 +217,7 @@ await_count 4
 check "a row added while down arrived" "$(mi_field 5 name)" "erin"
 check "a row updated while down is current" "$(mi_field 2 name)" "bob-while-down"
 check "a row deleted and inserted again while down is present" "$(mi_field 3 name)" "carol-again"
-if grep -q "resuming from checkpoint" "$LOG"; then
+if grep -qE "resuming generation [0-9]+ .* at checkpoint" "$LOG"; then
   ok "the pipeline resumed from the file checkpoint"
 else
   bad "the pipeline did not resume from the file checkpoint"
