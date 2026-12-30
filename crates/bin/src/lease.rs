@@ -632,6 +632,15 @@ impl Sink for FencedSink {
         self.inner.refresh(indices).await
     }
 
+    async fn routing_shard(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        self.inner.routing_shard(index, id, routing).await
+    }
+
     async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {
         self.inner.check_index_settings(indices).await
     }

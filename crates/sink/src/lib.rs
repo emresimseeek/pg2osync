@@ -420,6 +420,63 @@ pub(crate) fn check_search_body<'a>(
         .ok_or_else(|| CoreError::Sink(format!("{what}: missing hits.hits array: {body}")))
 }
 
+/// Parse a `/_search_shards` response and return the primary shard id, or
+/// `None` when the index does not exist yet (404). Halts on uncertain answers
+/// (`403`, multiple indices behind an alias, `routing_partition_size > 1`, or
+/// empty/unexpected bodies) so a delete is never guessed on the wrong shard.
+pub(crate) fn parse_search_shards(
+    status: u16,
+    index: &str,
+    id: &str,
+    body: &Value,
+) -> Result<Option<String>, CoreError> {
+    if status == 404 {
+        return Ok(None);
+    }
+    let fail = |reason: String| {
+        CoreError::halted(pg2osync_core::error::HaltReason::ShardLookupFailed {
+            index: index.to_string(),
+            id: id.to_string(),
+            reason,
+        })
+    };
+    if !(200..300).contains(&status) {
+        let snippet: String = body.to_string().chars().take(256).collect();
+        return Err(fail(format!("HTTP {status}: {snippet}")));
+    }
+    if let Some(indices) = body.get("indices").and_then(Value::as_object)
+        && indices.len() > 1
+    {
+        return Err(fail(format!(
+            "target name resolves to {} indices",
+            indices.len()
+        )));
+    }
+    let Some(shards) = body.get("shards").and_then(Value::as_array) else {
+        return Err(fail("missing shards array in response".into()));
+    };
+    if shards.is_empty() {
+        return Err(fail("empty shards array in response".into()));
+    }
+    if shards.len() > 1 {
+        return Err(fail(format!(
+            "routing resolved to {} shard groups (routing_partition_size > 1?)",
+            shards.len()
+        )));
+    }
+    let Some(group) = shards[0].as_array() else {
+        return Err(fail("invalid shard group in response".into()));
+    };
+    let Some(shard) = group
+        .first()
+        .and_then(|s| s.get("shard"))
+        .and_then(Value::as_i64)
+    else {
+        return Err(fail("missing primary shard number in response".into()));
+    };
+    Ok(Some(shard.to_string()))
+}
+
 /// Inspect a batched `/_settings` response and return read-only warnings
 /// with the exact `PUT` command to restore indices left degraded by an older
 /// version (`refresh_interval = -1`, or `number_of_replicas = 0` on a
@@ -457,7 +514,7 @@ pub(crate) fn degraded_settings_warnings(body: &Value, data_nodes: u64) -> Vec<S
 }
 
 /// Validate an `_mget` response and return `_source` documents in request order.
-pub(crate) fn check_mget_docs(
+fn check_mget_docs(
     status: u16,
     what: &str,
     body: &Value,
@@ -2309,7 +2366,7 @@ impl OpenSearchSink {
                 }
             }
         }
-        let max_position = batch.last().expect("nonempty checked").position.clone();
+        let max_position = pg2osync_core::sink::max_position(batch);
         Ok((max_position, permanent))
     }
 }
@@ -3131,7 +3188,7 @@ impl Sink for OpenSearchSink {
         let max_position = if halt_on_rejection && !permanent.is_empty() {
             None
         } else {
-            batch.last().expect("nonempty checked").position.clone()
+            pg2osync_core::sink::max_position(&batch)
         };
         let rejected = rejections(&batch, permanent)?;
         Ok(SinkAck {
@@ -3208,6 +3265,25 @@ impl Sink for OpenSearchSink {
             .map_err(http_err)?;
         let (status, body) = read_opensearch_response(resp, "refresh").await?;
         check_refresh_body(status, "refresh", &body)
+    }
+
+    async fn routing_shard(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let route = routing.unwrap_or(id);
+        let resp = self
+            .client
+            .search_shards(opensearch::SearchShardsParts::Index(&[index]))
+            .routing(route)
+            .send()
+            .await
+            .map_err(http_err)?;
+        let (status, body) =
+            read_opensearch_response(resp, &format!("search_shards {index}")).await?;
+        parse_search_shards(status, index, id, &body)
     }
 
     async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {
@@ -8100,6 +8176,45 @@ mod retry_tests {
             sink.quarantine(&[rej]).await,
             Err(CoreError::SinkTransient(_))
         ));
+    }
+
+    #[test]
+    fn parse_search_shards_halts_on_uncertain_answers_and_skips_404() {
+        assert_eq!(
+            parse_search_shards(404, "idx", "A", &json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_search_shards(
+                200,
+                "idx",
+                "A",
+                &json!({"indices": {"idx": {}}, "shards": [[{"shard": 2}]]})
+            )
+            .unwrap(),
+            Some("2".into())
+        );
+        for (status, body) in [
+            (403, json!({"error": "forbidden"})),
+            (
+                200,
+                json!({"indices": {"idx_a": {}, "idx_b": {}}, "shards": [[{"shard": 0}]]}),
+            ),
+            (
+                200,
+                json!({"indices": {"idx": {}}, "shards": [[{"shard": 0}], [{"shard": 1}]]}),
+            ),
+            (200, json!({"indices": {"idx": {}}, "shards": []})),
+            (200, json!({"indices": {"idx": {}}, "shards": [[]]})),
+        ] {
+            let err = parse_search_shards(status, "idx", "A", &body).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Halted(_)),
+                "status={status} body={body} should halt: {err}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("idx") && msg.contains("A"), "bad msg: {msg}");
+        }
     }
 
     #[test]

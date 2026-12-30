@@ -105,6 +105,18 @@ impl SinkAck {
     }
 }
 
+/// Highest source position carried by any operation in `batch`.
+///
+/// Used instead of `batch.last()` because a copy row (which carries no
+/// position) may sit after a committed stream row in the same batch.
+pub fn max_position(batch: &[LsnOp]) -> Option<Position> {
+    batch
+        .iter()
+        .filter_map(|op| op.position.as_ref())
+        .max()
+        .cloned()
+}
+
 /// One document the target refused permanently, with everything needed to
 /// record it and to submit it again later.
 #[derive(Debug, Clone, PartialEq)]
@@ -398,6 +410,17 @@ pub trait Sink: Send + Sync {
     /// engines that refresh on an interval need to be asked. Implementations
     /// where acceptance already implies visibility do nothing here.
     async fn refresh(&self, indices: &[String]) -> Result<(), CoreError>;
+
+    /// Primary shard id that owns `(id, routing)` on `index`, or `None` when
+    /// the index does not exist yet or the target does not expose shards.
+    async fn routing_shard(
+        &self,
+        _index: &str,
+        _id: &str,
+        _routing: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        Ok(None)
+    }
 
     /// Check configured indices for settings left degraded by an older version
     /// (`refresh_interval = -1`, or `number_of_replicas = 0` on a multi-node

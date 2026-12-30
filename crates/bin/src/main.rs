@@ -1636,6 +1636,14 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     async fn refresh(&self, indices: &[String]) -> Result<(), pg2osync_core::CoreError> {
         self.inner.refresh(indices).await
     }
+    async fn routing_shard(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> Result<Option<String>, pg2osync_core::CoreError> {
+        self.inner.routing_shard(index, id, routing).await
+    }
     async fn write_checkpoint(
         &self,
         checkpoint: &pg2osync_core::checkpoint::Checkpoint,
