@@ -84,6 +84,36 @@ await_count() {
     sleep 1
   done
 }
+await_field() {
+  for _ in $(seq 1 60); do
+    refresh
+    [ "$(os_field "$1" "$2" "$3")" = "$4" ] && return 0
+    sleep 0.5
+  done
+}
+await_len() {
+  for _ in $(seq 1 60); do
+    refresh
+    [ "$(os_len "$1" "$2" "$3")" = "$4" ] && return 0
+    sleep 0.5
+  done
+}
+await_status() {
+  for _ in $(seq 1 60); do
+    refresh
+    [ "$(os_status "$1" "$2")" = "$3" ] && return 0
+    sleep 0.5
+  done
+}
+await_jq() {
+  local val
+  for _ in $(seq 1 60); do
+    refresh
+    val=$(curl -s "$OS/$1/_doc/$2" | jqf "$3" 2>/dev/null || true)
+    [ "$val" = "$4" ] && return 0
+    sleep 0.5
+  done
+}
 synced()    { curl -s "http://127.0.0.1:$((PORT_BASE + 32))/synced?refresh=true&timeout=10000" > /dev/null; refresh; }
 
 start_sync() { sync_spawn "$CONFIG"; }
@@ -151,7 +181,7 @@ fi
 
 say "2. initial load"
 start_sync
-sleep 6; refresh
+await_count e2e_mysql_users 3
 check "the load indexed all rows" "$(os_count e2e_mysql_users)" "3"
 check "named columns, not ordinals" "$(os_field e2e_mysql_users 1 name)" "alice"
 check "number turns the decimal into a JSON number" "$(curl -s "$OS/e2e_mysql_users/_doc/3" | jqf "type(d['_source']['credit']).__name__")" "float"
@@ -269,7 +299,7 @@ loads_before=$(grep -c 'rows from sourcedb' "$LOG")
 sync_kill; sleep 1
 my "INSERT INTO shop_users (id,name,email) VALUES (5,'eve-during-downtime','eve@test.io');"
 start_sync
-sleep 6; refresh
+await_field e2e_mysql_users 5 name eve-during-downtime
 check "row written while down is recovered" "$(os_field e2e_mysql_users 5 name)" "eve-during-downtime"
 check "no full reload needed" "$(( $(grep -c 'rows from sourcedb' "$LOG") - loads_before ))" "0"
 
@@ -544,7 +574,7 @@ say "14. re-snapshot one table on demand"
 # The MySQL loader is a separate implementation from PostgreSQL's, so the command
 # is exercised on both rather than assumed to work from one.
 sync_spawn "$RCONFIG"
-sleep 4
+await_status e2e_mysql_resume 500 200
 curl -s -XDELETE "$OS/e2e_mysql_resume/_doc/500" > /dev/null
 # Corrupting by hand uses internal versioning, which bumps the version one past
 # the source's current position, so the binlog has to move on before a
@@ -552,8 +582,7 @@ curl -s -XDELETE "$OS/e2e_mysql_resume/_doc/500" > /dev/null
 curl -s -XPUT "$OS/e2e_mysql_resume/_doc/600" -H 'Content-Type: application/json' \
   -d '{"id":600,"v":"CORRUPT"}' > /dev/null
 my "INSERT INTO resume_probe VALUES (500001,'moves-the-binlog-on');"
-sleep 2
-refresh
+await_status e2e_mysql_resume 500001 200
 check "a document was removed from the index" "$(os_status e2e_mysql_resume 500)" "404"
 
 $BIN resnapshot -c "$RCONFIG" --table sourcedb.resume_probe >> "$LOG" 2>&1
@@ -572,8 +601,7 @@ curl -s -XDELETE "$OS/e2e_mysql_resume/_doc/701" > /dev/null
 # the hand deletion leaves a tombstone one version past the source, so the source
 # moves on before the re-snapshot can replace it
 my "INSERT INTO resume_probe VALUES (500003,'moves-the-binlog-on-again');"
-sleep 2
-refresh
+await_status e2e_mysql_resume 500003 200
 $BIN resnapshot -c "$RCONFIG" --table sourcedb.resume_probe --where "id = 700" >> "$LOG" 2>&1
 refresh
 check "--where restored the row it names" "$(os_status e2e_mysql_resume 700)" "200"
@@ -677,10 +705,10 @@ check "a parent with no one-to-one child gets null" \
 check "and still has the field" "$(os_has e2e_mysql_kid 2 profile)" "True"
 
 my "INSERT INTO kid_item VALUES (12,1,0x02,1.00,b'10','b','i12','nor that');"
-sleep 3; refresh
+await_len e2e_mysql_kid 1 items 3
 check "child INSERT refreshes the parent" "$(os_len e2e_mysql_kid 1 items)" "3"
 my "DELETE FROM kid_item WHERE id = 12;"
-sleep 3; refresh
+await_len e2e_mysql_kid 1 items 2
 # binlog_row_image = FULL is what carries the foreign key on a delete, so the
 # parent is always locatable — no REPLICA IDENTITY caveat as on PostgreSQL
 check "child DELETE refreshes the parent" "$(os_len e2e_mysql_kid 1 items)" "2"
@@ -688,11 +716,12 @@ check "child DELETE refreshes the parent" "$(os_len e2e_mysql_kid 1 items)" "2"
 # a re-parented child is in the parent it joined and gone from the one it left,
 # which only the before-image names
 my "UPDATE kid_item SET parent_id = 2 WHERE id = 11;"
-sleep 3; refresh
+await_len e2e_mysql_kid 2 items 1
 check "a moved child joins its new parent" "$(os_len e2e_mysql_kid 2 items)" "1"
 check "and leaves the old one" "$(os_len e2e_mysql_kid 1 items)" "1"
 my "UPDATE kid_item SET parent_id = 1 WHERE id = 11;"
-sleep 3; refresh
+await_len e2e_mysql_kid 1 items 2
+await_len e2e_mysql_kid 2 items 0
 check "moved back, both arrays are what they were" \
   "$(os_len e2e_mysql_kid 1 items),$(os_len e2e_mysql_kid 2 items)" "2,0"
 
@@ -700,12 +729,12 @@ check "moved back, both arrays are what they were" \
 # the parent it left, and a parentless row coming and going names nobody. The
 # re-attach after them is what shows the stream never stopped on one.
 my "UPDATE kid_item SET parent_id = NULL WHERE id = 11;"
-sleep 3; refresh
+await_len e2e_mysql_kid 1 items 1
 check "a detached child leaves its parent" "$(os_len e2e_mysql_kid 1 items)" "1"
 my "INSERT INTO kid_item VALUES (19,NULL,0x04,1.00,b'1','a','i19','orphan');"
 my "DELETE FROM kid_item WHERE id = 19;"
 my "UPDATE kid_item SET parent_id = 1 WHERE id = 11;"
-sleep 3; refresh
+await_len e2e_mysql_kid 1 items 2
 check "past parentless rows, a re-attached child is back" "$(os_len e2e_mysql_kid 1 items)" "2"
 
 # the same projected schema builds the load's and the re-fetch's select list, so
@@ -718,7 +747,7 @@ check "the excluded child column stays out on the stream" \
 
 # a one-to-one child that goes away leaves the field present and null
 my "DELETE FROM kid_profile WHERE id = 30;"
-sleep 3; refresh
+await_jq e2e_mysql_kid 1 "d['_source']['profile']" "None"
 check "a deleted one-to-one child becomes null" \
   "$(curl -s "$OS/e2e_mysql_kid/_doc/1" | jqf "d['_source']['profile']")" "None"
 check "the field is still there" "$(os_has e2e_mysql_kid 1 profile)" "True"
@@ -726,7 +755,7 @@ check "the field is still there" "$(os_has e2e_mysql_kid 1 profile)" "True"
 # a second matching row is a warning, not a halt: the lowest-keyed row stands
 dup_lines=$(wc -l < "$LOG")
 my "INSERT INTO kid_profile VALUES (31,1,'kept'),(32,1,'extra');"
-sleep 3; refresh
+await_jq e2e_mysql_kid 1 "(d['_source']['profile'] or {}).get('bio')" "kept"
 check "the lowest-keyed row stands" \
   "$(curl -s "$OS/e2e_mysql_kid/_doc/1" | jqf "(d['_source']['profile'] or {}).get('bio')")" "kept"
 if tail -n +$((dup_lines + 1)) "$LOG" | grep -q "sourcedb.kid_profile"; then
@@ -735,14 +764,14 @@ else
   bad "a second matching row was embedded without a word"
 fi
 my "DELETE FROM kid_profile WHERE id IN (31,32);"
-sleep 3; refresh
+await_jq e2e_mysql_kid 1 "d['_source']['profile']" "None"
 
 # many children of one parent in one statement: deduplicated to one document
 my "INSERT INTO kid_item SELECT 1000+seq, 2, 0x03, 2.00, b'11', 'c', CONCAT('m',seq), 'nope'
       FROM (SELECT 1 seq UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5
             UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9
             UNION SELECT 10) t;"
-sleep 4; refresh
+await_len e2e_mysql_kid 2 items 10
 check "one statement of 10 children lands whole" "$(os_len e2e_mysql_kid 2 items)" "10"
 
 # The assertion the Rust-side aggregation exists for: an embedded child object
@@ -1341,16 +1370,17 @@ else
 fi
 
 my "INSERT INTO book_author VALUES (2,9);"
-sleep 3; refresh
+await_len e2e_mysql_through 2 authors 2
 check "a junction INSERT adds the author to the book" "$(os_len e2e_mysql_through 2 authors)" "2"
 my "DELETE FROM book_author WHERE book_id=2 AND author_id=9;"
-sleep 3; refresh
+await_len e2e_mysql_through 2 authors 1
 check "a junction DELETE takes them away again" "$(os_len e2e_mysql_through 2 authors)" "1"
 
 # a changed CHILD row names no parent at all: the junction is asked which
 # parents it belongs to, and every one of them is rewritten
 my "UPDATE authors SET name='ada lovelace' WHERE id=7;"
-sleep 3; refresh
+await_jq e2e_mysql_through 1 "sorted(a['name'] for a in d['_source']['authors'])[0]" "ada lovelace"
+await_jq e2e_mysql_through 2 "d['_source']['authors'][0]['name']" "ada lovelace"
 check "a renamed author reaches their first book" \
   "$(curl -s "$OS/e2e_mysql_through/_doc/1" | jqf "sorted(a['name'] for a in d['_source']['authors'])[0]")" \
   "ada lovelace"
@@ -1363,7 +1393,7 @@ my "INSERT INTO authors SELECT 100 + seq, CONCAT('writer ', seq) FROM
        UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9
        UNION SELECT 10) t;"
 my "INSERT INTO book_author SELECT 3, id FROM authors WHERE id > 100;"
-sleep 4; refresh
+await_len e2e_mysql_through 3 authors 10
 check "one statement of 10 junction rows lands whole" "$(os_len e2e_mysql_through 3 authors)" "10"
 stop_sync
 
