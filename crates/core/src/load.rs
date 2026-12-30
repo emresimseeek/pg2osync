@@ -149,21 +149,8 @@ pub async fn plan_load(
                 generation: manifest.generation,
             });
         }
-        for table in tables {
-            if !manifest.tables.contains(table) {
-                continue;
-            }
-            let stored = sink
-                .read_state(&load_progress_key_gen(stream, table, manifest.generation))
-                .await?
-                .as_ref()
-                .and_then(LoadProgress::from_doc);
-            if stored.is_some_and(|p| !p.finished) {
-                return Ok(LoadPlan::Full {
-                    generation: manifest.generation,
-                });
-            }
-        }
+        // A finished manifest wins over any leftover per-table progress doc
+        // whose cleanup failed; only tables absent from it need loading.
         let missing: Vec<String> = tables
             .iter()
             .filter(|t| !manifest.tables.contains(t))
@@ -783,6 +770,37 @@ mod tests {
                 !unfinished_with_manifest(&stale_cleared, &stream, &tables)
                     .await
                     .unwrap()
+            );
+
+            // Finished manifest wins even if clearing a finished=false per-table
+            // progress doc failed.
+            let stale_unfinished = MemorySink::with([
+                (
+                    load_manifest_key(&stream),
+                    LoadManifest {
+                        tables: tables.clone(),
+                        finished: true,
+                        generation: 0,
+                    }
+                    .to_doc(),
+                ),
+                (
+                    load_progress_key(&stream, "public.a"),
+                    LoadProgress {
+                        cursor: LoadCursor::Ranges {
+                            boundaries: vec![],
+                            done: 0,
+                        },
+                        finished: false,
+                    }
+                    .to_doc(),
+                ),
+            ]);
+            assert_eq!(
+                plan_load(&stale_unfinished, &stream, &tables, true)
+                    .await
+                    .unwrap(),
+                LoadPlan::Complete
             );
 
             // Adding a new table after a finished manifest loads only the new table.
