@@ -452,23 +452,31 @@ pub async fn run(
         }
     });
 
-    let mut txn_buffer: Vec<LsnOp> = Vec::new();
-    let mut txn_tables: HashMap<(String, String, Option<String>), String> = HashMap::new();
-    let mut txn_bytes: usize = 0;
+    let mut txn_buf = BatchBuf::default();
+    let mut committed_buf = BatchBuf::default();
+    let mut copy_buf = BatchBuf::default();
+    let mut tracker = TxnTracker::default();
+    // Precompute which configured tables need transaction tracking once per
+    // rules generation so untracked tables pay a single bool check per row.
+    let mut last_rules: Option<Arc<RuleSet>> = None;
+    let mut tracked_tables: HashSet<(String, String)> = HashSet::new();
+    let mut any_tracked = false;
+    // Cache the most recently formatted `schema.table` string to avoid per-row
+    // formatting on the hot path.
+    let mut last_table: (String, String, String) = (String::new(), String::new(), String::new());
     // Opened by the first row that goes into the buffer and closed when the
     // batch reaches the sink, so decoding, transforming and writing one set of
     // rows share a timeline.
     let mut batch_span: Option<tracing::Span> = None;
     // an event pulled off the channel while gathering rows, to be handled on
     // the next turn rather than dropped
-    let mut deferred: Option<ChangeEvent> = None;
-    // when the current run of coalesced transactions started, so a busy stream
-    // cannot postpone a flush indefinitely
-    let mut coalescing_since: Option<std::time::Instant> = None;
+    let mut deferred: Option<SourceEv> = None;
+    // when the current run of coalesced committed transactions started, so a
+    // busy stream or a silent open transaction cannot postpone a flush
+    let mut coalescing_since: Option<tokio::time::Instant> = None;
     let mut break_err: Option<CoreError> = None;
-    // A transaction is open from its BEGIN until its COMMIT. While one is, no
-    // other producer's boundary may flush the buffer, or the transaction would
-    // reach the target in two pieces.
+    // A stream transaction is open from its BEGIN until its COMMIT. Copy rows
+    // use `copy_buf` so copy boundaries never close or split a stream txn.
     let mut stream_txn_open = false;
     // A load mark that arrived mid-transaction, released once the transaction
     // it interrupted has been handed over.
@@ -498,6 +506,19 @@ pub async fn run(
         // rules are taken the same way and for the same reason, and held for
         // the turn so one batch is shaped by one version of them.
         let active = ctx.rules.borrow().clone();
+        if last_rules
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, &active))
+        {
+            tracked_tables.clear();
+            for ((schema, table), target) in active.mapping.iter() {
+                if table_needs_txn_tracking(&active, target, schema, table) {
+                    tracked_tables.insert((schema.clone(), table.clone()));
+                }
+            }
+            any_tracked = !tracked_tables.is_empty();
+            last_rules = Some(active.clone());
+        }
         let latest = *ctx.settings.borrow();
         if latest != settings {
             settings = latest;
@@ -505,22 +526,52 @@ pub async fn run(
             cap_warned = false;
             copy.set_rate(settings.load_max_rows_per_sec);
         }
-        let ev = match deferred.take().or_else(|| try_next(&mut events, &mut copy)) {
+        // Check the 10 ms coalescing deadline on every loop turn so continuous
+        // traffic cannot starve already-committed transactions.
+        if !committed_buf.is_empty()
+            && coalescing_since.is_some_and(|since| since.elapsed() >= COALESCE_WINDOW)
+        {
+            coalescing_since = None;
+            if !committed_buf
+                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                .await
+            {
+                break Err(CoreError::Other("batch channel closed".into()));
+            }
+            if committed_buf.is_empty()
+                && !stream_txn_open
+                && let Some(mark) = pending_mark.take()
+                && batch_tx.send(SinkCommand::LoadMark(mark)).await.is_err()
+            {
+                break Err(CoreError::Other("batch channel closed".into()));
+            }
+        }
+        let src_ev = match deferred.take().or_else(|| try_next(&mut events, &mut copy)) {
             Some(ev) => ev,
             None => {
                 let mut got = None;
+                let mut flush_committed_now = false;
                 while got.is_none() {
+                    let deadline = coalescing_since.map(|since| since + COALESCE_WINDOW);
                     tokio::select! {
                         biased;
                         // Stop waiting as soon as the sink task exits (halt,
                         // auth failure, or transient error) so a quiet stream
                         // or a loader blocked on `load_done_rx` unwinds at once.
                         _ = batch_tx.closed() => break,
+                        // Flush already-committed transactions on COALESCE_WINDOW
+                        // even when a newer stream transaction is open and idle.
+                        _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                            if !committed_buf.is_empty() && deadline.is_some() =>
+                        {
+                            flush_committed_now = true;
+                            break;
+                        }
                         // The stream comes first, always. A copy chunk can wait
                         // a moment; the source retains WAL until the stream is
                         // consumed, so the stream cannot.
                         ev = events.recv(), if events_open => match ev {
-                            Some(ev) => got = Some(ev),
+                            Some(ev) => got = Some(SourceEv::Stream(ev)),
                             None => {
                                 events_open = false;
                                 if !copy_open {
@@ -529,7 +580,7 @@ pub async fn run(
                             }
                         },
                         ev = copy.recv(), if copy_open => match ev {
-                            Some(ev) => got = Some(ev),
+                            Some(ev) => got = Some(SourceEv::Copy(ev)),
                             None => {
                                 // the attempt is over, so there is nothing left
                                 // for the window to protect
@@ -544,23 +595,69 @@ pub async fn run(
                         _ = shutdown.changed() => break,
                     }
                 }
+                if flush_committed_now {
+                    coalescing_since = None;
+                    if !committed_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .await
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                    if committed_buf.is_empty()
+                        && !stream_txn_open
+                        && let Some(mark) = pending_mark.take()
+                        && batch_tx.send(SinkCommand::LoadMark(mark)).await.is_err()
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                    continue;
+                }
                 match got {
                     Some(ev) => ev,
-                    None => break Ok(()),
+                    None => {
+                        if !committed_buf
+                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .await
+                        {
+                            break Err(CoreError::Other("batch channel closed".into()));
+                        }
+                        if !copy_buf
+                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .await
+                        {
+                            break Err(CoreError::Other("batch channel closed".into()));
+                        }
+                        break Ok(());
+                    }
                 }
             }
+        };
+        let (is_copy, ev) = match src_ev {
+            SourceEv::Stream(ev) => (false, ev),
+            SourceEv::Copy(ev) => (true, ev),
         };
         tracing::trace!(target: "pg2osync::engine", "engine got event");
         match ev {
             ChangeEvent::Transaction(TransactionBoundary::Begin { position }) => {
-                tracing::debug!(target: "pg2osync::engine",
-                    "BEGIN at {}", display_position(&position));
-                stream_txn_open = true;
+                if !is_copy {
+                    tracing::debug!(target: "pg2osync::engine",
+                        "BEGIN at {}", display_position(&position));
+                    stream_txn_open = true;
+                }
             }
             ChangeEvent::Transaction(TransactionBoundary::Commit {
                 position,
                 commit_ts_micros,
             }) => {
+                if is_copy {
+                    if !copy_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .await
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                    continue;
+                }
                 // end-to-end latency: PG commit wall clock -> now. PG's time
                 // base is 2000-01-01; 946684800 = seconds to Unix epoch.
                 if commit_ts_micros > 0 {
@@ -572,6 +669,14 @@ pub async fn run(
                     if now_ms > committed_unix_ms {
                         ctx.metrics.record_latency(now_ms - committed_unix_ms);
                     }
+                }
+                match tracker.commit(ctx.sink.as_ref()).await {
+                    Ok(committed_waiters) => {
+                        for (tname, op) in committed_waiters {
+                            txn_buf.push_with_table(op, &tname);
+                        }
+                    }
+                    Err(e) => break Err(e),
                 }
                 // backfill boundaries carry no position: their rows have no
                 // source position, so they must NEVER advance ack/checkpoint state
@@ -585,20 +690,26 @@ pub async fn run(
                     }
                     stream_txn_open = false;
                 }
-                if !txn_buffer.is_empty() {
+                if !txn_buf.is_empty() {
+                    if committed_buf.is_empty() {
+                        std::mem::swap(&mut committed_buf, &mut txn_buf);
+                    } else {
+                        committed_buf.append(&mut txn_buf);
+                    }
+                    cap_warned = false;
+                }
+                if !committed_buf.is_empty() {
                     if position.is_some()
-                        && let Some(last) = txn_buffer.last_mut()
+                        && let Some(last) = committed_buf.ops.last_mut()
                     {
                         last.position = position;
                     }
                     // Hold the buffer when another event is already waiting:
                     // a commit is what forces a batch, so a stream of
                     // single-row transactions would otherwise cost one request
-                    // per row. Only whole transactions accumulate — the ops of
-                    // an open one are still in the buffer either way — and the
-                    // batch's highest LSN stays the last commit in it, so an
-                    // ack can never run past a transaction that was not fully
-                    // written.
+                    // per row. Only whole committed transactions accumulate,
+                    // and `coalescing_since` flushes them even if the next
+                    // transaction goes idle.
                     let waiting = match try_next(&mut events, &mut copy) {
                         Some(next) => {
                             deferred = Some(next);
@@ -606,26 +717,17 @@ pub async fn run(
                         }
                         None => false,
                     };
-                    let overdue = coalescing_since.is_some_and(|since: std::time::Instant| {
-                        since.elapsed() >= COALESCE_WINDOW
-                    });
-                    if waiting && !overdue {
-                        coalescing_since.get_or_insert_with(std::time::Instant::now);
+                    let overdue =
+                        coalescing_since.is_some_and(|since| since.elapsed() >= COALESCE_WINDOW);
+                    let full = committed_buf.ops.len() >= settings.batch_size
+                        || committed_buf.bytes >= settings.batch_max_bytes;
+                    if waiting && !overdue && !full {
+                        coalescing_since.get_or_insert_with(tokio::time::Instant::now);
                     } else {
                         coalescing_since = None;
-                        let batch = std::mem::take(&mut txn_buffer);
-                        let tables = std::mem::take(&mut txn_tables);
-                        let span = seal_batch_span(
-                            &mut batch_span,
-                            &batch,
-                            txn_bytes,
-                            ctx.project_position.as_ref(),
-                        );
-                        txn_bytes = 0;
-                        if batch_tx
-                            .send(SinkCommand::Write(batch, tables, span))
+                        if !committed_buf
+                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
                             .await
-                            .is_err()
                         {
                             break Err(CoreError::Other("batch channel closed".into()));
                         }
@@ -637,7 +739,7 @@ pub async fn run(
                 }
                 // An empty buffer here means everything before the held mark is
                 // on its way to the sink, which is the condition it waits for.
-                if txn_buffer.is_empty()
+                if committed_buf.is_empty()
                     && !stream_txn_open
                     && let Some(mark) = pending_mark.take()
                     && batch_tx.send(SinkCommand::LoadMark(mark)).await.is_err()
@@ -658,41 +760,56 @@ pub async fn run(
                 superseded.clear();
                 cleared.clear();
                 if stream_txn_open {
-                    pending_mark = Some(mark);
-                    continue;
-                }
-                if !txn_buffer.is_empty() {
-                    coalescing_since = None;
-                    let batch = std::mem::take(&mut txn_buffer);
-                    let tables = std::mem::take(&mut txn_tables);
-                    let span = seal_batch_span(
-                        &mut batch_span,
-                        &batch,
-                        txn_bytes,
-                        ctx.project_position.as_ref(),
-                    );
-                    txn_bytes = 0;
-                    if batch_tx
-                        .send(SinkCommand::Write(batch, tables, span))
+                    if !copy_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
                         .await
-                        .is_err()
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
                     }
+                    pending_mark = Some(mark);
+                    continue;
+                }
+                if !committed_buf.is_empty() {
+                    coalescing_since = None;
+                    if !committed_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .await
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                }
+                if !txn_buf
+                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .await
+                {
+                    break Err(CoreError::Other("batch channel closed".into()));
+                }
+                if !copy_buf
+                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .await
+                {
+                    break Err(CoreError::Other("batch channel closed".into()));
                 }
                 if batch_tx.send(SinkCommand::LoadMark(mark)).await.is_err() {
                     break Err(CoreError::Other("batch channel closed".into()));
                 }
             }
             ChangeEvent::Row(row) => {
-                // Take every row already waiting in the channel, not just this
-                // one: rows that need a read of the target can then be read in
-                // one request instead of one round-trip each. Nothing is waited
-                // for, so this costs no latency when rows arrive alone.
+                // Take every row already waiting on the same channel, not just
+                // this one: rows stay in their own producer's buffer so a copy
+                // chunk never interleaves into an open stream transaction.
                 let mut rows = vec![row];
                 while rows.len() < settings.batch_size {
-                    match try_next(&mut events, &mut copy) {
-                        Some(ChangeEvent::Row(next)) => rows.push(next),
+                    let next = if is_copy {
+                        copy.try_recv().map(SourceEv::Copy)
+                    } else {
+                        events.try_recv().ok().map(SourceEv::Stream)
+                    };
+                    match next {
+                        Some(SourceEv::Stream(ChangeEvent::Row(next))) if !is_copy => {
+                            rows.push(next)
+                        }
+                        Some(SourceEv::Copy(ChangeEvent::Row(next))) if is_copy => rows.push(next),
                         Some(other) => {
                             deferred = Some(other);
                             break;
@@ -842,7 +959,7 @@ pub async fn run(
                     }
                     // Remembered only while a load is running: with no copy
                     // row to outrank there is nothing for this to protect.
-                    if copy.load_running {
+                    if copy.load_running && !is_copy {
                         for op in &ops {
                             if let DocumentOp::Delete {
                                 index,
@@ -858,52 +975,99 @@ pub async fn run(
                             }
                         }
                     }
-                    let qualified_table = format!("{}.{}", row.schema, row.table);
-                    for op in &ops {
-                        let key = match &op.op {
-                            DocumentOp::Upsert {
-                                index, id, routing, ..
-                            }
-                            | DocumentOp::Delete {
-                                index, id, routing, ..
-                            } => (index.clone(), id.clone(), routing.clone()),
-                            DocumentOp::DeleteChildren {
-                                index, parent_id, ..
-                            } => (index.clone(), parent_id.clone(), None),
-                        };
-                        txn_tables.insert(key, qualified_table.clone());
+                    if last_table.0 != row.schema || last_table.1 != row.table {
+                        last_table.0.clone_from(&row.schema);
+                        last_table.1.clone_from(&row.table);
+                        last_table.2 = format!("{}.{}", row.schema, row.table);
                     }
-                    txn_bytes += ops.iter().map(op_size).sum::<usize>();
-                    txn_buffer.extend(ops);
-                    if txn_bytes > txn_cap_bytes && !cap_warned {
+                    let qualified_table = &last_table.2;
+                    if is_copy {
+                        let dst = if stream_txn_open {
+                            &mut copy_buf
+                        } else {
+                            &mut committed_buf
+                        };
+                        for op in ops {
+                            dst.push_with_table(op, qualified_table);
+                        }
+                        if (dst.ops.len() >= settings.batch_size
+                            || dst.bytes >= settings.batch_max_bytes)
+                            && !dst
+                                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                                .await
+                        {
+                            break_err = Some(CoreError::Other("batch channel closed".into()));
+                            break;
+                        }
+                        continue;
+                    }
+                    let tracked = stream_txn_open
+                        && any_tracked
+                        && (tracked_tables.len() == 1
+                            && tracked_tables
+                                .iter()
+                                .next()
+                                .is_some_and(|(s, t)| s == &row.schema && t == &row.table)
+                            || (tracked_tables.len() > 1
+                                && tracked_tables
+                                    .contains(&(row.schema.clone(), row.table.clone()))));
+                    let emitted = if tracked {
+                        let index_pattern = target.pattern();
+                        match tracker
+                            .apply_row(
+                                ctx.sink.as_ref(),
+                                qualified_table,
+                                &index_pattern,
+                                &row.kind,
+                                ops,
+                                txn_cap_bytes,
+                                settings.txn_buffer_cap_mb,
+                            )
+                            .await
+                        {
+                            Ok(emitted) => emitted,
+                            Err(e) => {
+                                break_err = Some(e);
+                                break;
+                            }
+                        }
+                    } else {
+                        ops
+                    };
+                    for op in emitted {
+                        txn_buf.push_with_table(op, qualified_table);
+                    }
+                    if txn_buf.bytes > txn_cap_bytes && !cap_warned {
                         cap_warned = true;
                         tracing::warn!(target: "pg2osync::engine",
                             "open transaction exceeds txn_buffer_cap_mb ({} MB); it will be \
                              split across sink requests",
                             settings.txn_buffer_cap_mb);
                     }
-                    if txn_buffer.len() >= settings.batch_size
-                        || txn_bytes >= settings.batch_max_bytes
+                    if txn_buf.ops.len() >= settings.batch_size
+                        || txn_buf.bytes >= settings.batch_max_bytes
                     {
+                        // Flush already-committed transactions first so batches
+                        // always stay in commit order.
+                        if !committed_buf.is_empty() {
+                            coalescing_since = None;
+                            if !committed_buf
+                                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                                .await
+                            {
+                                break_err = Some(CoreError::Other("batch channel closed".into()));
+                                break;
+                            }
+                        }
                         // oversized transaction split: safe because every op is
                         // idempotent and the commit LSN lands on the final piece
-                        let piece = std::mem::take(&mut txn_buffer);
-                        let tables = std::mem::take(&mut txn_tables);
-                        let span = seal_batch_span(
-                            &mut batch_span,
-                            &piece,
-                            txn_bytes,
-                            ctx.project_position.as_ref(),
-                        );
-                        if batch_tx
-                            .send(SinkCommand::Write(piece, tables, span))
+                        if !txn_buf
+                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
                             .await
-                            .is_err()
                         {
                             break_err = Some(CoreError::Other("batch channel closed".into()));
                             break;
                         }
-                        txn_bytes = 0;
                     }
                 }
                 if let Some(e) = break_err.take() {
@@ -913,20 +1077,60 @@ pub async fn run(
             // Both are read off the load's channel before they reach here,
             // which is where the window they open and close is kept; all that
             // is left to do is drop what the window was holding.
-            ChangeEvent::LoadStarted => {}
+            ChangeEvent::LoadStarted => {
+                if !committed_buf.is_empty() {
+                    coalescing_since = None;
+                    if !committed_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .await
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                }
+            }
             ChangeEvent::LoadFinished => {
                 superseded.clear();
                 cleared.clear();
+                if !copy_buf
+                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .await
+                {
+                    break Err(CoreError::Other("batch channel closed".into()));
+                }
+                if !committed_buf.is_empty() {
+                    if let Some(next) = try_next(&mut events, &mut copy) {
+                        deferred = Some(next);
+                        coalescing_since.get_or_insert_with(tokio::time::Instant::now);
+                    } else {
+                        coalescing_since = None;
+                        if !committed_buf
+                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .await
+                        {
+                            break Err(CoreError::Other("batch channel closed".into()));
+                        }
+                    }
+                }
             }
             ChangeEvent::SchemaDrift {
                 schema,
                 table,
                 detail,
             } => {
+                // Flush already-committed work without touching an open txn.
+                if !committed_buf.is_empty() {
+                    coalescing_since = None;
+                    if !committed_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .await
+                    {
+                        break Err(CoreError::Other("batch channel closed".into()));
+                    }
+                }
                 // Counted and dropped: the change is never applied, and the
-                // event carries no position, so nothing may be flushed,
-                // acknowledged or buffered here. The source has already warned
-                // in full; this line only says the report reached the counter.
+                // event carries no position, so nothing may be acknowledged
+                // or buffered here. The source has already warned in full;
+                // this line only says the report reached the counter.
                 ctx.metrics.incr_schema_drift(&format!("{schema}.{table}"));
                 tracing::debug!(target: "pg2osync::engine",
                     "counted schema drift on {schema}.{table}: {detail}");
@@ -962,24 +1166,29 @@ pub async fn run(
                     continue;
                 }
                 // rows buffered before the TRUNCATE belong before it
-                if !txn_buffer.is_empty() {
-                    let batch = std::mem::take(&mut txn_buffer);
-                    let tables = std::mem::take(&mut txn_tables);
-                    let span = seal_batch_span(
-                        &mut batch_span,
-                        &batch,
-                        txn_bytes,
-                        ctx.project_position.as_ref(),
-                    );
-                    if batch_tx
-                        .send(SinkCommand::Write(batch, tables, span))
+                if !copy_buf
+                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .await
+                {
+                    break Err(CoreError::Other("batch channel closed".into()));
+                }
+                if !committed_buf.is_empty() {
+                    coalescing_since = None;
+                    if !committed_buf
+                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
                         .await
-                        .is_err()
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
                     }
                 }
-                txn_bytes = 0;
+                if !txn_buf
+                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .await
+                {
+                    break Err(CoreError::Other("batch channel closed".into()));
+                }
+                let qualified_table = format!("{schema}.{table}");
+                tracker.clear_for_truncate(&qualified_table, &index, only.is_some());
                 // A truncate removes every key at once, so one floor per index
                 // says what a per-key entry would: anything copied from before
                 // it is gone. Its tombstones expire like any other delete's.
@@ -1021,17 +1230,772 @@ pub async fn run(
     }
 }
 
+enum SourceEv {
+    Stream(ChangeEvent),
+    Copy(ChangeEvent),
+}
+
+#[derive(Default)]
+struct BatchBuf {
+    ops: Vec<LsnOp>,
+    tables: HashMap<(String, String, Option<String>), String>,
+    bytes: usize,
+}
+
+impl BatchBuf {
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    fn push_with_table(&mut self, op: LsnOp, qualified_table: &str) {
+        let key = match &op.op {
+            DocumentOp::Upsert {
+                index, id, routing, ..
+            }
+            | DocumentOp::Delete {
+                index, id, routing, ..
+            } => (index.clone(), id.clone(), routing.clone()),
+            DocumentOp::DeleteChildren {
+                index, parent_id, ..
+            } => (index.clone(), parent_id.clone(), None),
+        };
+        self.tables.insert(key, qualified_table.to_string());
+        self.bytes = self.bytes.saturating_add(op_size(&op));
+        self.ops.push(op);
+    }
+
+    fn append(&mut self, other: &mut BatchBuf) {
+        self.ops.append(&mut other.ops);
+        self.tables.extend(other.tables.drain());
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
+    async fn flush_to(
+        &mut self,
+        batch_tx: &mpsc::Sender<SinkCommand>,
+        batch_span: &mut Option<tracing::Span>,
+        project_position: Option<&PositionProjection>,
+    ) -> bool {
+        if self.ops.is_empty() {
+            return true;
+        }
+        let ops = std::mem::take(&mut self.ops);
+        let tables = std::mem::take(&mut self.tables);
+        let bytes = std::mem::take(&mut self.bytes);
+        let span = seal_batch_span(batch_span, &ops, bytes, project_position);
+        batch_tx
+            .send(SinkCommand::Write(ops, tables, span))
+            .await
+            .is_ok()
+    }
+}
+
+const SHARD_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TRACKER_RELEASE_CAP: usize = 1024;
+
+#[inline]
+fn next_map_cap(len: usize, cap: usize) -> usize {
+    if len >= (cap * 7) / 8 {
+        (cap * 2).max(4)
+    } else {
+        cap
+    }
+}
+
+fn hash128(parts: &[&[u8]]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    let out = h.finalize();
+    out[..16].try_into().expect("16 bytes")
+}
+
+fn hash64(parts: &[&[u8]]) -> u64 {
+    let h = hash128(parts);
+    u64::from_be_bytes(h[..8].try_into().expect("8 bytes"))
+}
+
+fn table_needs_txn_tracking(
+    active: &RuleSet,
+    target: &crate::mapping::IndexTarget,
+    schema: &str,
+    table: &str,
+) -> bool {
+    if active.append_only.contains(schema, table) {
+        return false;
+    }
+    if active.mapping.is_shared(&target.pattern()) {
+        return true;
+    }
+    if active.fan_outs.for_table(schema, table).is_some() {
+        return true;
+    }
+    if active
+        .id_templates
+        .for_table(schema, table)
+        .is_some_and(|t| !t.is_pk_bijective())
+    {
+        return true;
+    }
+    if !target.is_pk_only() {
+        return true;
+    }
+    if active
+        .routings
+        .for_table(schema, table)
+        .is_some_and(|r| !r.key_column)
+    {
+        return true;
+    }
+    if active
+        .joins
+        .for_table(schema, table)
+        .is_some_and(|j| j.parent.is_some())
+    {
+        return true;
+    }
+    false
+}
+
+type DocHash = [u8; 16];
+type RowKey = u64;
+
+#[derive(Clone, Copy)]
+struct Claim {
+    row: RowKey,
+    seq: u64,
+}
+
+struct Waiter {
+    table_id: u16,
+    row: RowKey,
+    seq: u64,
+    op: LsnOp,
+}
+
+// Event-order transaction tracker for tables where two rows can target the
+// same (index, id) inside one transaction:
+//   - Events are emitted in arrival order; only conflicting writes are held.
+//   - Compact layout: `claimants` maps 128-bit (index, id) hash to
+//     (64-bit row hash, order seq) = 33 B/slot; routing strings live only in
+//     `claimant_routings` (empty when unrouted) and table ids only in
+//     `claimant_tables` when more than one tracked table shares the txn.
+//   - Rule 1: same row changing routing emits delete then upsert directly and
+//     never queries `_search_shards`. When another row Y claims I, skip the
+//     delete unless routing differs and `_search_shards` puts them on
+//     different shards (uncertain answers halt with index and id).
+//   - Rule 2: when row X writes id I while another row Y claims I, hold X's
+//     document until Y leaves (then emit X, deleting Y's routing first if on
+//     another shard, bumping version to max(X, Y's leave)) or X leaves (drop).
+//     At commit (real collision), only the write with the highest `seq` wins,
+//     claimant included.
+//   - Known limit: if a row moves onto an id whose owner is untouched in the
+//     transaction, the batch flushes, and the row leaves again, the untouched
+//     owner is gone because the engine never observed it.
+#[derive(Default)]
+struct TxnTracker {
+    next_seq: u64,
+    tables: Vec<(String, String)>,
+    table_ids: HashMap<String, u16>,
+    claimants: HashMap<DocHash, Claim>,
+    claimant_routings: HashMap<DocHash, Box<str>>,
+    claimant_tables: HashMap<DocHash, u16>,
+    waiters: HashMap<DocHash, Vec<Waiter>>,
+    shard_cache: HashMap<(String, String), String>,
+    routing_bytes: usize,
+    waiter_vec_cap_bytes: usize,
+    waiter_op_bytes: usize,
+    shard_cache_bytes: usize,
+}
+
+impl TxnTracker {
+    fn next_order(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        s
+    }
+
+    fn table_id(&mut self, qualified_table: &str, index_pattern: &str) -> u16 {
+        if let Some(&id) = self.table_ids.get(qualified_table) {
+            return id;
+        }
+        let id = self.tables.len() as u16;
+        self.tables
+            .push((qualified_table.to_string(), index_pattern.to_string()));
+        self.table_ids.insert(qualified_table.to_string(), id);
+        id
+    }
+
+    fn doc_hash(index: &str, id: &str) -> DocHash {
+        hash128(&[b"d", index.as_bytes(), id.as_bytes()])
+    }
+
+    fn row_key(table_id: u16, pk: &Value) -> RowKey {
+        let mut buf = Vec::with_capacity(32);
+        let _ = serde_json::to_writer(&mut buf, pk);
+        hash64(&[b"r", &table_id.to_be_bytes(), &buf])
+    }
+
+    fn op_routing(op: &LsnOp) -> Option<&str> {
+        match &op.op {
+            DocumentOp::Upsert { routing, .. } | DocumentOp::Delete { routing, .. } => {
+                routing.as_deref()
+            }
+            DocumentOp::DeleteChildren { .. } => None,
+        }
+    }
+
+    fn bump_version(op: &mut LsnOp, floor: Option<u64>) {
+        let Some(f) = floor else { return };
+        if let DocumentOp::Upsert { version, .. } = &mut op.op {
+            *version = Some(version.map_or(f, |v| v.max(f)));
+        }
+    }
+
+    fn estimated_bytes_with(
+        &self,
+        add_claimant: bool,
+        add_routing: usize,
+        add_waiter: usize,
+    ) -> usize {
+        use std::mem::size_of;
+        let claim_slot = size_of::<DocHash>() + size_of::<Claim>() + 1;
+        let c_cap = if add_claimant {
+            next_map_cap(self.claimants.len(), self.claimants.capacity())
+        } else {
+            self.claimants.capacity()
+        };
+        let r_cap = if add_routing > 0 {
+            next_map_cap(
+                self.claimant_routings.len(),
+                self.claimant_routings.capacity(),
+            )
+        } else {
+            self.claimant_routings.capacity()
+        };
+        let t_cap = if add_claimant && self.tables.len() > 1 {
+            next_map_cap(self.claimant_tables.len(), self.claimant_tables.capacity())
+        } else {
+            self.claimant_tables.capacity()
+        };
+        let w_cap = if add_waiter > 0 {
+            next_map_cap(self.waiters.len(), self.waiters.capacity())
+        } else {
+            self.waiters.capacity()
+        };
+        c_cap
+            .saturating_mul(claim_slot)
+            .saturating_add(r_cap.saturating_mul(size_of::<DocHash>() + size_of::<Box<str>>() + 1))
+            .saturating_add(self.routing_bytes)
+            .saturating_add(add_routing)
+            .saturating_add(t_cap.saturating_mul(size_of::<DocHash>() + size_of::<u16>() + 1))
+            .saturating_add(
+                w_cap.saturating_mul(size_of::<DocHash>() + size_of::<Vec<Waiter>>() + 1),
+            )
+            .saturating_add(self.waiter_vec_cap_bytes)
+            .saturating_add(self.waiter_op_bytes)
+            .saturating_add(add_waiter)
+            .saturating_add(
+                self.shard_cache
+                    .capacity()
+                    .saturating_mul(size_of::<(String, String)>() + size_of::<String>() + 1),
+            )
+            .saturating_add(self.shard_cache_bytes)
+    }
+
+    fn check_cap(
+        &self,
+        table: &str,
+        add_claimant: bool,
+        add_routing: usize,
+        add_waiter: usize,
+        cap_bytes: usize,
+        cap_mb: usize,
+    ) -> Result<(), CoreError> {
+        let bytes = self.estimated_bytes_with(add_claimant, add_routing, add_waiter);
+        if bytes > cap_bytes {
+            return Err(CoreError::halted(HaltReason::TxnTrackerCap {
+                table: table.to_string(),
+                rows: self.claimants.len(),
+                bytes,
+                cap_mb,
+            }));
+        }
+        Ok(())
+    }
+
+    fn set_claimant(
+        &mut self,
+        doc: DocHash,
+        table_id: u16,
+        row: RowKey,
+        seq: u64,
+        routing: Option<&str>,
+    ) {
+        self.claimants.insert(doc, Claim { row, seq });
+        if self.tables.len() > 1 {
+            self.claimant_tables.insert(doc, table_id);
+        }
+        if let Some(r) = routing {
+            let new_len = r.len();
+            if let Some(prev) = self.claimant_routings.insert(doc, Box::from(r)) {
+                self.routing_bytes = self.routing_bytes.saturating_sub(prev.len());
+            }
+            self.routing_bytes = self.routing_bytes.saturating_add(new_len);
+        } else if let Some(prev) = self.claimant_routings.remove(&doc) {
+            self.routing_bytes = self.routing_bytes.saturating_sub(prev.len());
+        }
+    }
+
+    fn remove_claimant(&mut self, doc: DocHash) -> Option<Box<str>> {
+        self.claimants.remove(&doc)?;
+        self.claimant_tables.remove(&doc);
+        let prev = self.claimant_routings.remove(&doc);
+        if let Some(ref p) = prev {
+            self.routing_bytes = self.routing_bytes.saturating_sub(p.len());
+        }
+        prev
+    }
+
+    fn drop_waiter_for(&mut self, doc: DocHash, old_rk: RowKey, new_rk: RowKey) {
+        let Some(list) = self.waiters.get_mut(&doc) else {
+            return;
+        };
+        let cap_before = list.capacity() * std::mem::size_of::<Waiter>();
+        let mut i = 0;
+        while i < list.len() {
+            if list[i].row == old_rk || list[i].row == new_rk {
+                let removed = list.remove(i);
+                self.waiter_op_bytes = self.waiter_op_bytes.saturating_sub(op_size(&removed.op));
+            } else {
+                i += 1;
+            }
+        }
+        if list.is_empty() {
+            self.waiter_vec_cap_bytes = self.waiter_vec_cap_bytes.saturating_sub(cap_before);
+            self.waiters.remove(&doc);
+        } else {
+            let cap_after = list.capacity() * std::mem::size_of::<Waiter>();
+            self.waiter_vec_cap_bytes = self
+                .waiter_vec_cap_bytes
+                .saturating_sub(cap_before)
+                .saturating_add(cap_after);
+        }
+    }
+
+    fn pop_waiter(&mut self, doc: DocHash) -> Option<Waiter> {
+        let list = self.waiters.get_mut(&doc)?;
+        let cap_before = list.capacity() * std::mem::size_of::<Waiter>();
+        let w = list.remove(0);
+        self.waiter_op_bytes = self.waiter_op_bytes.saturating_sub(op_size(&w.op));
+        if list.is_empty() {
+            self.waiter_vec_cap_bytes = self.waiter_vec_cap_bytes.saturating_sub(cap_before);
+            self.waiters.remove(&doc);
+        } else {
+            let cap_after = list.capacity() * std::mem::size_of::<Waiter>();
+            self.waiter_vec_cap_bytes = self
+                .waiter_vec_cap_bytes
+                .saturating_sub(cap_before)
+                .saturating_add(cap_after);
+        }
+        Some(w)
+    }
+
+    fn push_waiter(&mut self, doc: DocHash, old_rk: RowKey, waiter: Waiter) {
+        let new_sz = op_size(&waiter.op);
+        let list = self.waiters.entry(doc).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|w| w.row == waiter.row || w.row == old_rk)
+        {
+            self.waiter_op_bytes = self
+                .waiter_op_bytes
+                .saturating_sub(op_size(&existing.op))
+                .saturating_add(new_sz);
+            existing.row = waiter.row;
+            existing.table_id = waiter.table_id;
+            existing.seq = waiter.seq;
+            existing.op = waiter.op;
+            return;
+        }
+        let cap_before = list.capacity() * std::mem::size_of::<Waiter>();
+        list.push(waiter);
+        let cap_after = list.capacity() * std::mem::size_of::<Waiter>();
+        self.waiter_vec_cap_bytes = self
+            .waiter_vec_cap_bytes
+            .saturating_sub(cap_before)
+            .saturating_add(cap_after);
+        self.waiter_op_bytes = self.waiter_op_bytes.saturating_add(new_sz);
+    }
+
+    async fn same_shard(
+        &mut self,
+        sink: &dyn Sink,
+        index: &str,
+        id: &str,
+        r1: Option<&str>,
+        r2: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        if r1 == r2 {
+            return Ok(true);
+        }
+        let s1 = self.lookup_shard(sink, index, id, r1).await?;
+        let s2 = self.lookup_shard(sink, index, id, r2).await?;
+        Ok(match (s1, s2) {
+            (Some(a), Some(b)) => a == b,
+            // Index missing (404): nothing exists on either shard to delete.
+            _ => true,
+        })
+    }
+
+    async fn lookup_shard(
+        &mut self,
+        sink: &dyn Sink,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let route_key = routing.unwrap_or(id);
+        let key = (index.to_string(), route_key.to_string());
+        if let Some(cached) = self.shard_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let shard =
+            tokio::time::timeout(SHARD_LOOKUP_TIMEOUT, sink.routing_shard(index, id, routing))
+                .await
+                .map_err(|_| {
+                    CoreError::SinkTransient(format!(
+                        "timed out resolving shard for {index}/{id} after {}s",
+                        SHARD_LOOKUP_TIMEOUT.as_secs()
+                    ))
+                })??;
+        if let Some(ref s) = shard {
+            self.shard_cache_bytes = self
+                .shard_cache_bytes
+                .saturating_add(key.0.len() + key.1.len() + s.len());
+            self.shard_cache.insert(key, s.clone());
+        }
+        Ok(shard)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_row(
+        &mut self,
+        sink: &dyn Sink,
+        qualified_table: &str,
+        index_pattern: &str,
+        kind: &RowKind,
+        ops: Vec<LsnOp>,
+        cap_bytes: usize,
+        cap_mb: usize,
+    ) -> Result<Vec<LsnOp>, CoreError> {
+        let tid = self.table_id(qualified_table, index_pattern);
+        let (old_rk, new_rk) = match kind {
+            RowKind::Insert { pk, .. } | RowKind::Delete { pk, .. } => {
+                let k = Self::row_key(tid, pk);
+                (k, k)
+            }
+            RowKind::Update {
+                pk, previous_pk, ..
+            } => (
+                Self::row_key(tid, previous_pk.as_ref().unwrap_or(pk)),
+                Self::row_key(tid, pk),
+            ),
+        };
+        let mut written_docs: Vec<DocHash> = Vec::new();
+        let mut deletes: Vec<LsnOp> = Vec::new();
+        let mut upserts: Vec<LsnOp> = Vec::new();
+        let mut cascades: Vec<LsnOp> = Vec::new();
+        for op in ops {
+            match &op.op {
+                DocumentOp::Upsert { index, id, .. } => {
+                    written_docs.push(Self::doc_hash(index, id));
+                    upserts.push(op);
+                }
+                DocumentOp::Delete { .. } => deletes.push(op),
+                DocumentOp::DeleteChildren { .. } => cascades.push(op),
+            }
+        }
+        let mut out = Vec::with_capacity(deletes.len() + upserts.len() + cascades.len());
+        let mut same_id_deletes: HashMap<DocHash, LsnOp> = HashMap::new();
+
+        // Phase A: handle deletes (leaving an id vs changing routing on same id).
+        for del in deletes {
+            let DocumentOp::Delete {
+                ref index,
+                ref id,
+                ref routing,
+                version,
+                ref alias,
+            } = del.op
+            else {
+                continue;
+            };
+            let doc = Self::doc_hash(index, id);
+            if written_docs.contains(&doc) {
+                same_id_deletes.insert(doc, del);
+                continue;
+            }
+            self.drop_waiter_for(doc, old_rk, new_rk);
+            let owner = self
+                .claimants
+                .get(&doc)
+                .map(|c| (c.row, self.claimant_routings.get(&doc).cloned()));
+            match owner {
+                Some((row, c_routing)) if row == old_rk || row == new_rk => {
+                    self.remove_claimant(doc);
+                    if let Some(mut w) = self.pop_waiter(doc) {
+                        let w_routing = Self::op_routing(&w.op).map(str::to_string);
+                        let same = self
+                            .same_shard(sink, index, id, c_routing.as_deref(), w_routing.as_deref())
+                            .await?;
+                        if !same {
+                            out.push(LsnOp {
+                                position: None,
+                                op: DocumentOp::Delete {
+                                    index: index.clone(),
+                                    id: id.clone(),
+                                    routing: c_routing.map(|b| b.into_string()),
+                                    version,
+                                    alias: alias.clone(),
+                                },
+                            });
+                        }
+                        Self::bump_version(&mut w.op, version);
+                        self.set_claimant(doc, w.table_id, w.row, w.seq, w_routing.as_deref());
+                        out.push(w.op);
+                    } else {
+                        out.push(del);
+                    }
+                }
+                Some((_, c_routing)) => {
+                    let same = self
+                        .same_shard(sink, index, id, routing.as_deref(), c_routing.as_deref())
+                        .await?;
+                    if !same {
+                        out.push(del);
+                    }
+                }
+                None => out.push(del),
+            }
+        }
+
+        // Phase B: handle upserts (hold if another row currently owns the id).
+        for up in upserts {
+            let DocumentOp::Upsert {
+                ref index,
+                ref id,
+                ref routing,
+                ..
+            } = up.op
+            else {
+                continue;
+            };
+            let doc = Self::doc_hash(index, id);
+            let owner = self
+                .claimants
+                .get(&doc)
+                .map(|c| (c.row, self.claimant_routings.get(&doc).cloned()));
+            let seq = self.next_order();
+            if let Some((row, ref c_routing)) = owner
+                && row != new_rk
+                && row != old_rk
+            {
+                if let Some(del) = same_id_deletes.remove(&doc) {
+                    let del_routing = Self::op_routing(&del).map(str::to_string);
+                    let same = self
+                        .same_shard(
+                            sink,
+                            index,
+                            id,
+                            del_routing.as_deref(),
+                            c_routing.as_deref(),
+                        )
+                        .await?;
+                    if !same {
+                        out.push(del);
+                    }
+                }
+                let extra = op_size(&up) + std::mem::size_of::<Waiter>();
+                self.check_cap(qualified_table, false, 0, extra, cap_bytes, cap_mb)?;
+                self.push_waiter(
+                    doc,
+                    old_rk,
+                    Waiter {
+                        table_id: tid,
+                        row: new_rk,
+                        seq,
+                        op: up,
+                    },
+                );
+                continue;
+            }
+            if owner.is_none() {
+                self.check_cap(
+                    qualified_table,
+                    true,
+                    routing.as_deref().map_or(0, str::len),
+                    0,
+                    cap_bytes,
+                    cap_mb,
+                )?;
+            }
+            // Same row changing its routing: delete old then upsert new in order,
+            // with no `_search_shards` round trip.
+            if let Some(del) = same_id_deletes.remove(&doc) {
+                out.push(del);
+            }
+            self.set_claimant(doc, tid, new_rk, seq, routing.as_deref());
+            out.push(up);
+        }
+
+        out.extend(cascades);
+        Ok(out)
+    }
+
+    async fn commit(&mut self, sink: &dyn Sink) -> Result<Vec<(String, LsnOp)>, CoreError> {
+        let mut out = Vec::new();
+        let waiters = std::mem::take(&mut self.waiters);
+        for (doc, list) in waiters {
+            let claimant_seq = self.claimants.get(&doc).map(|c| c.seq);
+            let c_routing = self.claimant_routings.get(&doc).cloned();
+            let mut by_routing: HashMap<Option<String>, Waiter> = HashMap::new();
+            for w in list {
+                let r = Self::op_routing(&w.op).map(str::to_string);
+                match by_routing.get(&r) {
+                    Some(prev) if prev.seq > w.seq => {}
+                    _ => {
+                        by_routing.insert(r, w);
+                    }
+                }
+            }
+            for (w_routing, winner) in by_routing {
+                let tname = self
+                    .tables
+                    .get(winner.table_id as usize)
+                    .map(|(t, _)| t.clone())
+                    .unwrap_or_default();
+                let (index, id) = match &winner.op.op {
+                    DocumentOp::Upsert { index, id, .. } => (index.clone(), id.clone()),
+                    _ => continue,
+                };
+                let same = self
+                    .same_shard(
+                        sink,
+                        &index,
+                        &id,
+                        w_routing.as_deref(),
+                        c_routing.as_deref(),
+                    )
+                    .await?;
+                if same {
+                    tracing::warn!(target: "pg2osync::engine",
+                        "duplicate document id {index}/{id} within one transaction on {tname}; \
+                         the latest write wins");
+                    if claimant_seq.is_none_or(|c_seq| winner.seq > c_seq) {
+                        out.push((tname, winner.op));
+                    }
+                } else {
+                    out.push((tname, winner.op));
+                }
+            }
+        }
+        self.clear();
+        Ok(out)
+    }
+
+    fn clear_for_truncate(&mut self, qualified_table: &str, index_pattern: &str, scoped: bool) {
+        let drop_ids: HashSet<u16> = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (t, pat))| {
+                let hit = if scoped {
+                    t == qualified_table
+                } else {
+                    t == qualified_table || pat == index_pattern
+                };
+                hit.then_some(i as u16)
+            })
+            .collect();
+        if drop_ids.is_empty() {
+            return;
+        }
+        if self.tables.len() == 1 {
+            self.clear();
+            return;
+        }
+        let dropped_docs: Vec<DocHash> = self
+            .claimant_tables
+            .iter()
+            .filter_map(|(&doc, &tid)| drop_ids.contains(&tid).then_some(doc))
+            .collect();
+        for doc in dropped_docs {
+            self.remove_claimant(doc);
+        }
+        let mut vcap = 0usize;
+        let mut obytes = 0usize;
+        self.waiters.retain(|_, list| {
+            list.retain(|w| !drop_ids.contains(&w.table_id));
+            if list.is_empty() {
+                false
+            } else {
+                vcap = vcap.saturating_add(list.capacity() * std::mem::size_of::<Waiter>());
+                for w in list.iter() {
+                    obytes = obytes.saturating_add(op_size(&w.op));
+                }
+                true
+            }
+        });
+        self.waiter_vec_cap_bytes = vcap;
+        self.waiter_op_bytes = obytes;
+    }
+
+    fn clear(&mut self) {
+        self.next_seq = 0;
+        self.tables.clear();
+        self.table_ids.clear();
+        if self.claimants.capacity() > TRACKER_RELEASE_CAP {
+            self.claimants = HashMap::new();
+        } else {
+            self.claimants.clear();
+        }
+        if self.claimant_routings.capacity() > TRACKER_RELEASE_CAP {
+            self.claimant_routings = HashMap::new();
+        } else {
+            self.claimant_routings.clear();
+        }
+        if self.claimant_tables.capacity() > TRACKER_RELEASE_CAP {
+            self.claimant_tables = HashMap::new();
+        } else {
+            self.claimant_tables.clear();
+        }
+        if self.waiters.capacity() > TRACKER_RELEASE_CAP {
+            self.waiters = HashMap::new();
+        } else {
+            self.waiters.clear();
+        }
+        if self.shard_cache.capacity() > TRACKER_RELEASE_CAP {
+            self.shard_cache = HashMap::new();
+        } else {
+            self.shard_cache.clear();
+        }
+        self.routing_bytes = 0;
+        self.waiter_vec_cap_bytes = 0;
+        self.waiter_op_bytes = 0;
+        self.shard_cache_bytes = 0;
+    }
+}
+
 /// Whatever is already waiting, stream before copy.
-///
-/// Used everywhere the engine gathers more work without waiting for it, so a
-/// batch fills from both producers instead of one row at a time from the copy.
-fn try_next(
-    events: &mut mpsc::Receiver<ChangeEvent>,
-    copy: &mut LoadIntake,
-) -> Option<ChangeEvent> {
+fn try_next(events: &mut mpsc::Receiver<ChangeEvent>, copy: &mut LoadIntake) -> Option<SourceEv> {
     match events.try_recv() {
-        Ok(ev) => Some(ev),
-        Err(_) => copy.try_recv(),
+        Ok(ev) => Some(SourceEv::Stream(ev)),
+        Err(_) => copy.try_recv().map(SourceEv::Copy),
     }
 }
 

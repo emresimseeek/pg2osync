@@ -801,6 +801,9 @@ pub struct IdTemplate {
     /// all a PostgreSQL delete carries under a non-FULL replica identity;
     /// anything else needs the row's before-image.
     pk_only: bool,
+    /// True when placeholders are drawn only from the primary key AND cover
+    /// every primary-key column, making the rendered id one-to-one with the PK.
+    pk_bijective: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -855,7 +858,16 @@ impl IdTemplate {
         }
         let columns: Vec<&str> = Self::column_names(&parts);
         let pk_only = columns.iter().all(|c| pk_columns.iter().any(|p| p == c));
-        Ok(Self { parts, pk_only })
+        // Only a single primary-key column (with optional fixed literals) is
+        // guaranteed 1:1 without knowing column types; `{a}{b}` and any
+        // multi-column template are tracked because string values can collide.
+        let pk_bijective =
+            pk_columns.len() == 1 && columns.len() == 1 && columns[0] == pk_columns[0];
+        Ok(Self {
+            parts,
+            pk_only,
+            pk_bijective,
+        })
     }
 
     fn column_names(parts: &[IdPart]) -> Vec<&str> {
@@ -889,6 +901,10 @@ impl IdTemplate {
 
     pub fn is_pk_only(&self) -> bool {
         self.pk_only
+    }
+
+    pub fn is_pk_bijective(&self) -> bool {
+        self.pk_bijective
     }
 
     /// Render the id from a row's raw document. A column the row does not
@@ -1564,6 +1580,10 @@ impl TableMapping {
 
     pub fn is_shared(&self, index: &str) -> bool {
         self.shared.contains(index)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(String, String), &IndexTarget)> {
+        self.map.iter()
     }
 }
 

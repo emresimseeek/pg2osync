@@ -871,7 +871,7 @@ impl ElasticsearchSink {
                 }
             }
         }
-        Ok((batch.last().expect("nonempty").position.clone(), permanent))
+        Ok((pg2osync_core::sink::max_position(batch), permanent))
     }
 }
 
@@ -1129,7 +1129,7 @@ impl Sink for ElasticsearchSink {
         let max_position = if halt_on_rejection && !permanent.is_empty() {
             None
         } else {
-            batch.last().expect("nonempty").position.clone()
+            pg2osync_core::sink::max_position(&batch)
         };
         Ok(SinkAck {
             max_position,
@@ -1178,6 +1178,24 @@ impl Sink for ElasticsearchSink {
             return Ok(());
         }
         self.refresh_target(&indices.join(",")).await
+    }
+
+    async fn routing_shard(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let route = routing.unwrap_or(id);
+        let encoded: String = url::form_urlencoded::byte_serialize(route.as_bytes()).collect();
+        let (status, body) = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/{index}/_search_shards?routing={encoded}"),
+                None,
+            )
+            .await?;
+        crate::parse_search_shards(status, index, id, &body)
     }
 
     async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {

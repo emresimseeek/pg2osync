@@ -231,6 +231,7 @@ impl MySqlSource {
         let mut tx_visible = false;
         let mut xa_active = false;
         let mut tx_touched_table: Option<String> = None;
+        let mut txn_open = false;
         let mut checksum_len: usize = 4;
 
         loop {
@@ -300,6 +301,14 @@ impl MySqlSource {
                         match binlog::query_kind(&q.sql) {
                             Some(binlog::QueryKind::Begin) => {
                                 // Keep current_gtid: GTID precedes BEGIN in the group.
+                                if !txn_open {
+                                    txn_open = true;
+                                    tx.send(ChangeEvent::Transaction(TransactionBoundary::Begin {
+                                        position: catalog::position(&current_file, end_pos),
+                                    }))
+                                    .await
+                                    .map_err(|_| MySqlError::ChannelClosed)?;
+                                }
                                 lock_probe = None;
                                 tx_visible = false;
                                 xa_active = false;
@@ -330,6 +339,7 @@ impl MySqlSource {
                                 tx_visible = false;
                                 xa_active = false;
                                 tx_touched_table = None;
+                                txn_open = false;
                                 tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
                                     position: Some(catalog::position(&current_file, end_pos)),
                                     commit_ts_micros: i64::from(h.timestamp) * 1_000_000
@@ -346,6 +356,7 @@ impl MySqlSource {
                                 tx_visible = false;
                                 xa_active = false;
                                 tx_touched_table = None;
+                                txn_open = false;
                                 tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
                                     position: Some(catalog::position(&current_file, end_pos)),
                                     commit_ts_micros: i64::from(h.timestamp) * 1_000_000
@@ -410,6 +421,9 @@ impl MySqlSource {
                                 tx_visible = false;
                                 xa_active = false;
                                 tx_touched_table = None;
+                                if pending.is_empty() {
+                                    txn_open = false;
+                                }
                             }
                             None => {}
                         }
@@ -463,6 +477,14 @@ impl MySqlSource {
                     }
                 }
                 binlog::T_GTID | binlog::T_MARIA_GTID => {
+                    if !txn_open {
+                        txn_open = true;
+                        tx.send(ChangeEvent::Transaction(TransactionBoundary::Begin {
+                            position: catalog::position(&current_file, end_pos),
+                        }))
+                        .await
+                        .map_err(|_| MySqlError::ChannelClosed)?;
+                    }
                     // Capture MySQL's untagged GTID unconditionally so
                     // change-triggered read-backs can wait on it even when
                     // checkpoint GTID tracking is disabled. MariaDB always uses
@@ -506,6 +528,14 @@ impl MySqlSource {
                     }
                 }
                 binlog::T_ANONYMOUS_GTID => {
+                    if !txn_open {
+                        txn_open = true;
+                        tx.send(ChangeEvent::Transaction(TransactionBoundary::Begin {
+                            position: catalog::position(&current_file, end_pos),
+                        }))
+                        .await
+                        .map_err(|_| MySqlError::ChannelClosed)?;
+                    }
                     current_gtid = None;
                     lock_probe = None;
                     tx_visible = false;
@@ -519,6 +549,14 @@ impl MySqlSource {
                     }
                 }
                 binlog::T_GTID_TAGGED => {
+                    if !txn_open {
+                        txn_open = true;
+                        tx.send(ChangeEvent::Transaction(TransactionBoundary::Begin {
+                            position: catalog::position(&current_file, end_pos),
+                        }))
+                        .await
+                        .map_err(|_| MySqlError::ChannelClosed)?;
+                    }
                     current_gtid = None;
                     lock_probe = None;
                     tx_visible = false;
@@ -576,6 +614,7 @@ impl MySqlSource {
                     tx_visible = false;
                     xa_active = false;
                     tx_touched_table = None;
+                    txn_open = false;
                     // XID closes a transaction: this is the only point where a
                     // position may be acknowledged
                     tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {

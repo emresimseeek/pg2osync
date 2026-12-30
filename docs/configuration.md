@@ -1843,7 +1843,7 @@ Defaults are production-sane; tune only against measurements.
 | `batch_max_bytes` | `10485760` | Approximate byte ceiling per request; whichever limit hits first splits the batch |
 | `write_concurrency` | `1` | Write requests open against the target at once. One at a time is what the initial load is limited by, not the source read; raising it multiplies the load on the target. On a halt, up to `write_concurrency` batches already in flight may still finish writing (the checkpoint does not advance past the rejected batch, so replay is idempotent) |
 | `load_max_rows_per_sec` | unset | Ceiling on how many rows a second the initial load, a re-snapshot and a rebuild take in. Unset means unlimited; `0` is refused. Load rows only — the stream is never held back |
-| `txn_buffer_cap_mb` | `256` | Warning threshold for one open transaction |
+| `txn_buffer_cap_mb` | `256` | Memory limit for one open transaction. For 1:1 primary-key tables on unshared indices, warns and splits across requests. For tracked tables, events stream in arrival order and only colliding writes are held; the pipeline halts if claimant maps and held writes exceed the cap |
 | `retry_max` | `10` | Attempts per request before the pipeline stops |
 | `retry_backoff_ms` | `500` | Initial backoff, doubled per attempt, capped at 30 s |
 | `retry_max_elapsed_ms` | — | Ceiling on the time one request spends being retried, measured from its first failure. Unset leaves the attempt count as the only limit; `0` is refused |
@@ -1870,9 +1870,28 @@ is explained where it is read:
 read 200 rows from public.orders in 4.0s (~50 rows/s) over 1 range(s), capped at 50 rows/s
 ```
 
-A transaction larger than `txn_buffer_cap_mb` is split across requests, which
-means the target briefly holds part of it. Everything is idempotent, so the end
-state is correct, but a reader can observe the transaction half-applied.
+A table with a single primary-key column (default id or a single-column `id`
+template) on its own index is not tracked (including parents with embedded
+children, aggregates, and `where` filters); tables with a non-PK or
+multi-column `id` template (including `{a}{b}`), `fan_out`, a templated non-PK
+`index`, non-PK `routing`, join children, or a shared index are tracked. For
+untracked tables, a transaction larger than `txn_buffer_cap_mb` is split across
+requests (a reader can briefly observe it half-applied). For tracked tables,
+events are written in arrival order and only a write that collides with an id
+still claimed by another row in the same transaction is held until that row
+leaves (or until commit, where the write with the highest order number wins).
+When the same row changes its routing, the old place is deleted and the new
+place is upserted directly with no shard lookup. Only when another row holds
+the id on a different routing does pg2osync query `/_search_shards` (cached per
+transaction); if the answer is uncertain (`routing_partition_size > 1`,
+multiple indices behind an alias, `403`, or empty response), the pipeline halts
+naming the index and id. A missing index (`404`) skips the delete. Compact
+claimant entries take ~33 bytes per hash-table slot (~3.5M–6.7M unrouted rows
+in the default `256` MB depending on table doubling); exceeding
+`txn_buffer_cap_mb` halts (`TxnTrackerCap`) naming the table, row count,
+tracked bytes, and setting. Known limit: if a row moves onto an id whose owner
+is untouched in the transaction, the batch flushes, and the row leaves again
+without touching that owner, the untouched owner is gone.
 
 Transient failures (HTTP 429, 5xx, connection resets) are retried with
 exponential backoff. `retry_max` bounds that by attempts and
