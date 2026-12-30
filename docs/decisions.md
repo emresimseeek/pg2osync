@@ -750,7 +750,7 @@ reopen the hole silently, which is why the ordering is stated in both places.
 Raising `index.gc_deletes` for the duration of the load was the alternative and
 is rejected: it moves the window instead of closing it, costs target heap for
 every tombstone it holds, and an interrupted load would leave the setting raised
-the way one already leaves `refresh_interval` at `-1`.
+the way 2.0.1 left `refresh_interval` at `-1`.
 
 **The load runs beside the stream, not before it.** Loading first means nothing
 acknowledges a position for the load's whole duration, so retained WAL grows
@@ -885,9 +885,8 @@ with the versioning that already orders a copied row against a streamed change.
 It records no progress. An interruption means running it again; the alternative is
 bookkeeping under the key the initial load uses, which the next pipeline start
 would read as an unfinished load — the silent skip the load's own progress
-documents exist to prevent. It also leaves `refresh_interval` alone, unlike the
-initial load: it repairs an index that is in use, so hiding new writes for its
-duration would be the wrong trade.
+documents exist to prevent. It also leaves `refresh_interval` alone, matching
+the initial load.
 
 It adds and updates but never deletes. `reconcile` is the other half, and keeping
 them apart is what keeps each one explainable.
@@ -983,9 +982,9 @@ the new instance stopped for its `switch-alias`: the lease check cannot tell a
 pipeline writing the index the alias moves to from one writing the index it
 leaves, so it refuses both, and the second is the one that loses data.
 
-`refresh_interval` *is* suspended for the duration here, unlike a re-snapshot's:
-nothing searches an index no alias points at yet, so there is no visibility to
-trade away. The old index is kept unless `--drop-old` says otherwise, because
+`refresh_interval` and `number_of_replicas` are left alone here too: the index
+keeps the operator's own settings whether the rebuild completes or crashes. The
+old index is kept unless `--drop-old` says otherwise, because
 it is the rollback — one alias flip back — and a `--keep-old` that defaults to
 on would be an option that does nothing. The count proves the number of rows,
 not their contents; what proves the contents is the replay the restart runs.
@@ -2089,3 +2088,15 @@ candidate against PostgreSQL immediately before deleting and uses conditional
 deletion (`if_seq_no` and `if_primary_term`), refusing targets that do not
 supply them, so a row re-inserted or updated while reconciling survives beside
 a running pipeline.
+
+**pg2osync never changes `number_of_replicas` or `refresh_interval`.** (#315.)
+Changing them in memory during a load or rebuild left indices stuck at `0` /
+`-1` whenever the process was killed mid-load. Persisting original values across
+crashes, multiple pipelines, removed tables, alias flips and operator edits
+would mean building a distributed lock and recovery protocol for two temporary
+settings. Removing the writes eliminates the failure mode completely. What we
+give up: a bulk load writes to replicas and refreshes at the index's configured
+interval unless the operator chooses to suspend them by hand (see
+[operations.md](operations.md#large-first-load)). Startup and
+`pg2osync validate` still warn read-only on indices left with `-1` or `0` by
+older versions.

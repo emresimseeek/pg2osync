@@ -1710,17 +1710,11 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     async fn clear_reject(&self, id: &str) -> Result<(), pg2osync_core::CoreError> {
         self.inner.clear_reject(id).await
     }
-    async fn begin_bulk_load(
+    async fn check_index_settings(
         &self,
         indices: &[String],
-    ) -> Result<pg2osync_core::sink::BulkLoadSettings, pg2osync_core::CoreError> {
-        self.inner.begin_bulk_load(indices).await
-    }
-    async fn end_bulk_load(
-        &self,
-        saved: &pg2osync_core::sink::BulkLoadSettings,
-    ) -> Result<(), pg2osync_core::CoreError> {
-        self.inner.end_bulk_load(saved).await
+    ) -> Result<Vec<String>, pg2osync_core::CoreError> {
+        self.inner.check_index_settings(indices).await
     }
     async fn scan_keys(
         &self,
@@ -2281,6 +2275,12 @@ async fn validate_source(cfg: config::AppConfig) -> Result<()> {
             }
         }
         println!("✓ require_alias: every configured index is an alias");
+    }
+    for note in sink
+        .check_index_settings(&run::fixed_index_names(&cfg)?)
+        .await?
+    {
+        println!("! {note}");
     }
     for note in run::embedded_children_with_own_section(&cfg)
         .into_iter()

@@ -255,11 +255,6 @@ pub struct VersionScanPage {
     pub hits: Vec<ScannedVersion>,
 }
 
-/// Index settings put aside while an initial load runs, so they can be put
-/// back afterwards. Opaque to the engine: only the sink knows what it saved.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BulkLoadSettings(pub Vec<(String, Option<String>, Option<String>)>);
-
 /// Callback fired on sink auth failures (`Some(reason)`) and recovery (`None`).
 pub type AuthErrorObserver = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
@@ -404,20 +399,12 @@ pub trait Sink: Send + Sync {
     /// where acceptance already implies visibility do nothing here.
     async fn refresh(&self, indices: &[String]) -> Result<(), CoreError>;
 
-    /// Relax the settings that only cost during a bulk load, returning what
-    /// they were.
-    ///
-    /// An index that refreshes every second and writes replicas while millions
-    /// of rows land is doing work nobody is waiting for: nothing searches an
-    /// index that is still being filled. Targets with no such settings do
-    /// nothing here.
-    async fn begin_bulk_load(&self, _indices: &[String]) -> Result<BulkLoadSettings, CoreError> {
-        Ok(BulkLoadSettings::default())
-    }
-
-    /// Put back what `begin_bulk_load` set aside.
-    async fn end_bulk_load(&self, _saved: &BulkLoadSettings) -> Result<(), CoreError> {
-        Ok(())
+    /// Check configured indices for settings left degraded by an older version
+    /// (`refresh_interval = -1`, or `number_of_replicas = 0` on a multi-node
+    /// cluster without `auto_expand_replicas`). Read-only: returns warning
+    /// strings with the exact `PUT` command to restore each setting.
+    async fn check_index_settings(&self, _indices: &[String]) -> Result<Vec<String>, CoreError> {
+        Ok(Vec::new())
     }
 
     /// One page of `(document id, key value, routing)` from an index, ordered

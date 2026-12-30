@@ -339,9 +339,9 @@ snapshot held one read view for the entire load, and a blocked purge is what
 Percona measured filling 382,969 of ~391,000 buffer-pool pages with undo on a
 1B-row table.
 
-For the duration of the load `refresh_interval` is suspended on every
-configured index, so ordinary searches see nothing new while it runs even though
-the stream is live. `/synced` forces a refresh, so read-your-writes still works.
+`refresh_interval` and `number_of_replicas` are left at the index's own
+settings throughout the load. `/synced` still forces a refresh when a caller
+asks for read-your-writes.
 
 ### Resuming an interrupted load
 
@@ -371,21 +371,16 @@ resumed and that the index matches the source exactly.
 One read of the table, and the rest of the cost on the target: 15M rows at the
 default `batch_size` of 500 is one `COPY` and roughly 30,000 bulk requests.
 
-For the duration of the load `refresh_interval` is set to `-1` and
-`number_of_replicas` to `0`, and both are put back afterwards — the standard
-bulk-load recipe. Nothing searches an index that is still being filled, so
-refreshing it every second and writing replicas is work nobody is waiting for.
-Two honest caveats:
-
-- **It is not always worth anything.** Measured on a single-node development
-  cluster loading 200k narrow rows, it made no measurable difference: with one
-  node the replicas are unassigned and a two-second load spans two refreshes.
-  The work it removes only bills on a cluster that really has replicas and a
-  load that runs for minutes.
-- **An interrupted load leaves refresh suspended**, and the symptom is nasty:
-  writes are accepted, the pipeline looks healthy, and searches return nothing.
-  A later load treats `-1` as "no saved value" rather than restoring it, and
-  startup warns about any configured index still in that state.
+`refresh_interval` and `number_of_replicas` are never altered by pg2osync —
+not during an initial load, not on resume, and not during a rebuild. Changing
+them temporarily required either risking a degraded index after a crash or
+maintaining a distributed recovery record and lock for two settings. Startup and
+`pg2osync validate` still run one batched read-only `_settings` check and warn
+about any index left with `refresh_interval = -1` (or `number_of_replicas = 0`
+on a multi-node cluster without `auto_expand_replicas`) by an older version,
+printing the exact `PUT` to restore it. Operators who want maximum bulk-load
+speed can set and restore them manually as described in
+[operations.md](operations.md#large-first-load).
 
 ## Checkpoints
 

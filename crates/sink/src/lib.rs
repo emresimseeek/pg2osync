@@ -15,9 +15,8 @@ use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::position::Position;
 use pg2osync_core::sink::{
-    BulkLoadSettings, ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec,
-    LeaseToken, LsnOp, Rejection, ScannedKey, Sink, SinkAck, StoredReject, WriteGuard,
-    index_matches_pattern,
+    ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec, LeaseToken, LsnOp,
+    Rejection, ScannedKey, Sink, SinkAck, StoredReject, WriteGuard, index_matches_pattern,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -419,6 +418,42 @@ pub(crate) fn check_search_body<'a>(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .ok_or_else(|| CoreError::Sink(format!("{what}: missing hits.hits array: {body}")))
+}
+
+/// Inspect a batched `/_settings` response and return read-only warnings
+/// with the exact `PUT` command to restore indices left degraded by an older
+/// version (`refresh_interval = -1`, or `number_of_replicas = 0` on a
+/// multi-node cluster without `auto_expand_replicas`).
+pub(crate) fn degraded_settings_warnings(body: &Value, data_nodes: u64) -> Vec<String> {
+    let Some(map) = body.as_object() else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for (name, entry) in map {
+        let settings = &entry["settings"]["index"];
+        if settings["refresh_interval"] == json!("-1") || settings["refresh_interval"] == json!(-1)
+        {
+            warnings.push(format!(
+                "index {name} has refresh_interval = -1, so writes are not searchable until \
+                 refreshed. An interrupted load from an older version leaves it this way; \
+                 restore it with PUT /{name}/_settings {{\"index\":{{\"refresh_interval\":null}}}}"
+            ));
+        }
+        let replicas_zero = settings["number_of_replicas"] == json!("0")
+            || settings["number_of_replicas"] == json!(0);
+        let auto_expand = settings
+            .get("auto_expand_replicas")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v != "false");
+        if replicas_zero && data_nodes > 1 && !auto_expand {
+            warnings.push(format!(
+                "index {name} has number_of_replicas = 0 on a {data_nodes}-node cluster, so no \
+                 copy sits on another node. An interrupted load from an older version leaves it \
+                 this way; restore it with PUT /{name}/_settings {{\"index\":{{\"number_of_replicas\":1}}}}"
+            ));
+        }
+    }
+    warnings
 }
 
 /// Validate an `_mget` response and return `_source` documents in request order.
@@ -1977,47 +2012,14 @@ impl OpenSearchSink {
         result
     }
 
-    async fn warn_on_suspended_refresh(&self, names: &[&str]) {
-        if names.is_empty() {
-            return;
-        }
-        let Ok(resp) = self
-            .client
-            .indices()
-            .get_settings(opensearch::indices::IndicesGetSettingsParts::Index(names))
-            .send()
-            .await
-        else {
+    async fn warn_on_degraded_settings(&self, names: &[&str]) {
+        let owned: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        let Ok(warnings) = self.check_index_settings(&owned).await else {
             return;
         };
-        let Ok(body) = resp.json::<Value>().await else {
-            return;
-        };
-        for name in names.iter().copied() {
-            if body[name]["settings"]["index"]["refresh_interval"] == json!("-1") {
-                tracing::warn!(target: "pg2osync::sink",
-                    "index {name} has refresh_interval = -1, so nothing written to it is \
-                     searchable. An initial load that was interrupted leaves it this way; \
-                     restore it with PUT /{name}/_settings {{\"index\":{{\"refresh_interval\":null}}}}");
-            }
+        for warning in warnings {
+            tracing::warn!(target: "pg2osync::sink", "{warning}");
         }
-    }
-
-    async fn put_settings(&self, index: &str, body: Value) -> Result<(), CoreError> {
-        run_guarded(&self.write_guard, async {
-            let resp = self
-                .client
-                .indices()
-                .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
-                    index,
-                ]))
-                .body(body)
-                .send()
-                .await
-                .map_err(http_err)?;
-            check_status(resp, &format!("settings for {index}")).await
-        })
-        .await
     }
 
     /// Create `name` with `mapping` unless it exists; whether this call made it.
@@ -3036,7 +3038,7 @@ impl Sink for OpenSearchSink {
         }
         // fixed names only: settings for a glob come back one body per index,
         // and there is no index behind a glob yet anyway
-        self.warn_on_suspended_refresh(&fixed).await;
+        self.warn_on_degraded_settings(&fixed).await;
         Ok(())
     }
 
@@ -3208,9 +3210,9 @@ impl Sink for OpenSearchSink {
         check_refresh_body(status, "refresh", &body)
     }
 
-    async fn begin_bulk_load(&self, indices: &[String]) -> Result<BulkLoadSettings, CoreError> {
+    async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {
         if indices.is_empty() {
-            return Ok(BulkLoadSettings::default());
+            return Ok(Vec::new());
         }
         let names: Vec<&str> = indices.iter().map(String::as_str).collect();
         let resp = self
@@ -3221,59 +3223,26 @@ impl Sink for OpenSearchSink {
             .await
             .map_err(http_err)?;
         let (status, body) = read_opensearch_response(resp, "get settings").await?;
+        if status == 404 {
+            return Ok(Vec::new());
+        }
         if !(200..300).contains(&status) {
             return Err(status_error(status, "get settings", &body));
         }
-        if !body.is_object() {
-            return Err(CoreError::Sink(format!(
-                "get settings returned non-object body: {body}"
-            )));
-        }
-
-        let mut saved = Vec::new();
-        for index in indices {
-            let settings = &body[index]["settings"]["index"];
-            // "-1" means a previous load was interrupted before it could put
-            // the setting back; restoring that would make the damage
-            // permanent, so it is treated as "whatever the default is"
-            let refresh = settings["refresh_interval"]
-                .as_str()
-                .map(str::to_string)
-                .filter(|v| v != "-1");
-            let replicas = settings["number_of_replicas"].as_str().map(str::to_string);
-            saved.push((index.clone(), refresh, replicas));
-        }
-        for (index, _, _) in &saved {
-            self.put_settings(
-                index,
-                json!({"index": {"refresh_interval": "-1", "number_of_replicas": 0}}),
-            )
-            .await?;
-        }
-        tracing::info!(target: "pg2osync::sink",
-            "refresh and replicas suspended on {} index(es) for the initial load",
-            saved.len());
-        Ok(BulkLoadSettings(saved))
-    }
-
-    async fn end_bulk_load(&self, saved: &BulkLoadSettings) -> Result<(), CoreError> {
-        for (index, refresh, replicas) in &saved.0 {
-            // null restores the target's own default, which is the honest
-            // answer when the index did not set the value itself
-            self.put_settings(
-                index,
-                json!({"index": {
-                    "refresh_interval": refresh,
-                    "number_of_replicas": replicas
-                }}),
-            )
-            .await?;
-        }
-        if !saved.0.is_empty() {
-            tracing::info!(target: "pg2osync::sink",
-                "refresh and replicas restored on {} index(es)", saved.0.len());
-        }
-        Ok(())
+        let data_nodes = match self
+            .client
+            .cluster()
+            .health(opensearch::cluster::ClusterHealthParts::None)
+            .send()
+            .await
+        {
+            Ok(resp) => match read_opensearch_response(resp, "cluster health").await {
+                Ok((200..=299, health)) => health["number_of_data_nodes"].as_u64().unwrap_or(1),
+                _ => 1,
+            },
+            Err(_) => 1,
+        };
+        Ok(degraded_settings_warnings(&body, data_nodes))
     }
 
     async fn scan_keys(
@@ -8131,5 +8100,100 @@ mod retry_tests {
             sink.quarantine(&[rej]).await,
             Err(CoreError::SinkTransient(_))
         ));
+    }
+
+    #[test]
+    fn degraded_settings_reports_suspended_refresh_and_zero_replicas_only_when_applicable() {
+        let body = json!({
+            "idx_both": {
+                "settings": {"index": {"refresh_interval": "-1", "number_of_replicas": "0"}}
+            },
+            "idx_auto": {
+                "settings": {"index": {"number_of_replicas": "0", "auto_expand_replicas": "0-all"}}
+            },
+            "idx_ok": {
+                "settings": {"index": {"refresh_interval": "5s", "number_of_replicas": "1"}}
+            }
+        });
+        let w_one = degraded_settings_warnings(&body, 1);
+        assert_eq!(w_one.len(), 1, "1-node cluster warns only on -1: {w_one:?}");
+        assert!(w_one[0].contains("PUT /idx_both/_settings"));
+        assert!(w_one[0].contains("refresh_interval"));
+
+        let w_two = degraded_settings_warnings(&body, 2);
+        assert_eq!(
+            w_two.len(),
+            2,
+            "2-node cluster warns on -1 and 0 without auto_expand: {w_two:?}"
+        );
+        assert!(
+            w_two
+                .iter()
+                .any(|w| w.contains("idx_both") && w.contains("number_of_replicas\":1"))
+        );
+        assert!(w_two.iter().all(|w| !w.contains("idx_auto")));
+        assert!(w_two.iter().all(|w| !w.contains("idx_ok")));
+    }
+
+    #[tokio::test]
+    async fn check_index_settings_uses_batched_get_and_never_puts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().unwrap().push(first_line.clone());
+                let body = if first_line.contains("_cluster/health") {
+                    r#"{"number_of_data_nodes":2}"#
+                } else {
+                    r#"{"a":{"settings":{"index":{"refresh_interval":"-1","number_of_replicas":"0"}}},"b":{"settings":{"index":{"number_of_replicas":"1"}}}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let sink = crate::elasticsearch::ElasticsearchSink::new(
+            crate::elasticsearch::ElasticsearchSinkConfig {
+                url: format!("http://{addr}"),
+                username: None,
+                password: None,
+                api_key: None,
+                tls_verify: false,
+                sslrootcert: None,
+                retry: RetryPolicy::default(),
+                require_alias: false,
+            },
+        )
+        .unwrap();
+        let warnings = sink
+            .check_index_settings(&["a".into(), "b".into()])
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected one batched _settings GET and one _cluster/health GET: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().all(|r| r.starts_with("GET ")),
+            "must never PUT: {reqs:?}"
+        );
+        assert!(reqs.iter().any(|r| r.contains("/a,b/_settings")));
     }
 }

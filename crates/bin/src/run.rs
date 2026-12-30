@@ -2242,8 +2242,7 @@ impl crate::recovery::RecoverySource for PgSlotSource<'_> {
             .with_generation(generation)
             .with_only_tables(vec![table.to_string()])
             .with_table_filters(table_filters(ctx.cfg)?);
-        let saved = sink.begin_bulk_load(&fixed_index_names(ctx.cfg)?).await?;
-        let res = crate::backfill::run_with_state(
+        crate::backfill::run_with_state(
             ctx.cfg,
             ctx.admin_url,
             ctx.tls,
@@ -2257,34 +2256,8 @@ impl crate::recovery::RecoverySource for PgSlotSource<'_> {
             &scope,
             Some(ctx.shared_state.as_ref()),
         )
-        .await;
-        if let Err(e) = sink.end_bulk_load(&saved).await {
-            tracing::error!(target: "pg2osync::run",
-                "could not restore index settings after load of {table}: {e}");
-        }
-        res
+        .await
     }
-}
-
-/// Run an initial load with the target's per-load settings relaxed.
-///
-/// Restoring is not optional and not conditional on success: an index left with
-/// refresh suspended looks empty to every search against it, and nothing would
-/// ever put it back.
-async fn with_bulk_load_settings<F, T>(sink: &Arc<dyn Sink>, cfg: &AppConfig, load: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>>,
-{
-    let saved = sink.begin_bulk_load(&fixed_index_names(cfg)?).await?;
-    let result = load.await;
-    // the tail still in the event channel is written after this, which is a
-    // batch or two out of millions
-    if let Err(e) = sink.end_bulk_load(&saved).await {
-        tracing::error!(target: "pg2osync::run",
-            "could not restore index settings after the initial load: {e}. \
-             Set refresh_interval and number_of_replicas back by hand");
-    }
-    result
 }
 
 /// One PostgreSQL streaming attempt: decide where to resume, build the
@@ -3868,7 +3841,6 @@ async fn attempt_mysql(
     // The coordinate is read *before* the first chunk, so streaming from it
     // replays anything a chunk missed or read stale onto an idempotent write.
     // That, not a snapshot, is what makes chunked reads correct.
-    let reload_on_live_target: bool;
     let load_anchor: Option<String>;
     let (start_file, start_pos) = match &resume {
         Some((file, pos)) => {
@@ -3891,7 +3863,7 @@ async fn attempt_mysql(
             } else {
                 None
             };
-            let (pending, from_v201, keep_searchable) = reconcile_mysql_load_manifest(
+            let (pending, from_v201, _keep_searchable) = reconcile_mysql_load_manifest(
                 sink.as_ref(),
                 &stream_id,
                 &synced_tables,
@@ -3900,7 +3872,7 @@ async fn attempt_mysql(
                 &manifest_lock,
             )
             .await?;
-            reload_on_live_target = keep_searchable;
+            let _ = _keep_searchable;
             load_anchor = anchor;
             if from_v201 {
                 tracing::warn!(target: "pg2osync::run",
@@ -3957,7 +3929,7 @@ async fn attempt_mysql(
                 &manifest_lock,
             )
             .await?;
-            reload_on_live_target = had_manifest;
+            let _ = had_manifest;
             load_anchor = anchor;
             // PostgreSQL keeps this coordinate in the slot, which survives
             // whether or not a checkpoint was ever written. MySQL has nowhere
@@ -4097,48 +4069,24 @@ async fn attempt_mysql(
             // as on PostgreSQL: the stream is already running, and the state
             // says a whole table has still to arrive
             load_metrics.set_state(SourceState::Loading);
-            let copied = if reload_on_live_target {
-                pg2osync_source_mysql::load::run(
-                    &mut admin,
-                    &load_tables,
-                    cfg.source.load_chunk_rows.max(1) as u64,
-                    &copy_tx,
-                    load_sink.as_ref(),
-                    &load_stream_id,
-                    load_done_rx,
-                    &scope,
-                    &load_children,
-                    &src_cfg.aggregates,
-                    base,
-                    &admitted.append_only,
-                    cfg.engine.load_max_rows_per_sec,
-                    &manifest_lock,
-                )
-                .await
-                .map_err(anyhow::Error::from)
-            } else {
-                with_bulk_load_settings(&load_sink, cfg, async {
-                    pg2osync_source_mysql::load::run(
-                        &mut admin,
-                        &load_tables,
-                        cfg.source.load_chunk_rows.max(1) as u64,
-                        &copy_tx,
-                        load_sink.as_ref(),
-                        &load_stream_id,
-                        load_done_rx,
-                        &scope,
-                        &load_children,
-                        &src_cfg.aggregates,
-                        base,
-                        &admitted.append_only,
-                        cfg.engine.load_max_rows_per_sec,
-                        &manifest_lock,
-                    )
-                    .await?;
-                    Ok(())
-                })
-                .await
-            };
+            let copied = pg2osync_source_mysql::load::run(
+                &mut admin,
+                &load_tables,
+                cfg.source.load_chunk_rows.max(1) as u64,
+                &copy_tx,
+                load_sink.as_ref(),
+                &load_stream_id,
+                load_done_rx,
+                &scope,
+                &load_children,
+                &src_cfg.aggregates,
+                base,
+                &admitted.append_only,
+                cfg.engine.load_max_rows_per_sec,
+                &manifest_lock,
+            )
+            .await
+            .map_err(anyhow::Error::from);
             copied?;
         }
         // Said rather than implied by the channel closing: see the PostgreSQL
