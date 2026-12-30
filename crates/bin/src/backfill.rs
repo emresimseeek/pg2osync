@@ -482,11 +482,22 @@ pub(crate) async fn run_guarded(
     let manifest_key = load_manifest_key(stream);
     let mut manifest_tables = if write_manifest {
         let mut prior = Vec::new();
-        if let Some(raw) = sink.read_state(&manifest_key).await?
+        // Only carry already-loaded tables forward when loading a subset of
+        // newly added tables; a full load records only what this run covers so
+        // a table dropped mid-load is never falsely marked finished.
+        if scope.only_tables.is_some()
+            && let Some(raw) = sink.read_state(&manifest_key).await?
             && let Some(existing) = LoadManifest::from_doc(&raw)
+            && existing.finished
             && existing.generation == scope.generation
         {
-            prior = existing.tables;
+            let active: std::collections::HashSet<&str> =
+                cfg.sync.values().map(|t| t.table.as_str()).collect();
+            prior = existing
+                .tables
+                .into_iter()
+                .filter(|t| active.contains(t.as_str()))
+                .collect();
         }
         for t in &covered_tables {
             if !prior.contains(t) {

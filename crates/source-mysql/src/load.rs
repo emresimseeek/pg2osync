@@ -127,25 +127,25 @@ pub async fn run_with_hooks(
         .collect();
     let manifest_key = load_manifest_key(stream);
     let mut manifest_tables = if write_manifest {
-        let mut prior = Vec::new();
-        if let Some(raw) = sink.read_state(&manifest_key).await?
-            && let Some(existing) = LoadManifest::from_doc(&raw)
-            && existing.generation == scope.generation
-        {
-            prior = existing.tables;
-        }
-        for t in &covered_tables {
-            if !prior.contains(t) {
-                prior.push(t.clone());
-            }
-        }
+        let existing = sink
+            .read_state(&manifest_key)
+            .await?
+            .as_ref()
+            .and_then(LoadManifest::from_doc);
+        let tables_list = next_manifest_tables(
+            existing.as_ref(),
+            tables,
+            &covered_tables,
+            scope.generation,
+            scope.only_tables.is_some(),
+        );
         let manifest = LoadManifest {
-            tables: prior.clone(),
+            tables: tables_list.clone(),
             finished: false,
             generation: scope.generation,
         };
         sink.write_state(&manifest_key, &manifest.to_doc()).await?;
-        prior
+        tables_list
     } else {
         covered_tables.clone()
     };
@@ -382,6 +382,35 @@ pub async fn run_with_hooks(
         }
     }
     Ok(())
+}
+
+/// Compute the tables recorded in `LoadManifest` for this run.
+/// Only a subset load on top of an already-finished manifest carries forward
+/// active previously loaded tables; a full load records only what it covers so
+/// a table removed mid-load is never falsely marked finished.
+fn next_manifest_tables(
+    existing: Option<&LoadManifest>,
+    configured: &[(String, String)],
+    covered: &[String],
+    generation: u64,
+    is_subset: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if is_subset
+        && let Some(prev) = existing
+        && prev.finished
+        && prev.generation == generation
+    {
+        let active: std::collections::HashSet<String> =
+            configured.iter().map(|(s, t)| format!("{s}.{t}")).collect();
+        out.extend(prev.tables.iter().filter(|t| active.contains(*t)).cloned());
+    }
+    for t in covered {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// Attach every configured collection to one chunk's documents.
@@ -741,5 +770,38 @@ mod tests {
             key_literals(&schema(&["id", "tenant"]), &row),
             Some(vec!["7".to_string(), "'acme'".to_string()])
         );
+    }
+
+    #[test]
+    fn full_load_manifest_does_not_carry_removed_tables_as_finished() {
+        let configured: Vec<(String, String)> =
+            vec![("db".into(), "a".into()), ("db".into(), "b".into())];
+        let covered: Vec<String> = configured.iter().map(|(s, t)| format!("{s}.{t}")).collect();
+        let existing = LoadManifest {
+            tables: vec!["db.a".into(), "db.b".into(), "db.c".into()],
+            finished: false,
+            generation: 0,
+        };
+        let manifest_tables =
+            next_manifest_tables(Some(&existing), &configured, &covered, 0, false);
+        assert_eq!(
+            manifest_tables,
+            vec!["db.a".to_string(), "db.b".to_string()]
+        );
+        // Subset load on top of a finished manifest retains active loaded tables
+        // and drops removed ones.
+        let finished_existing = LoadManifest {
+            tables: vec!["db.a".into(), "db.removed".into()],
+            finished: true,
+            generation: 0,
+        };
+        let subset_tables = next_manifest_tables(
+            Some(&finished_existing),
+            &configured,
+            &["db.b".to_string()],
+            0,
+            true,
+        );
+        assert_eq!(subset_tables, vec!["db.a".to_string(), "db.b".to_string()]);
     }
 }
