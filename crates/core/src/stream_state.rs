@@ -1367,7 +1367,15 @@ pub async fn load_state(
                     }
                 }
             }
-            crate::load::LoadPlan::Full { .. } => {}
+            crate::load::LoadPlan::Full { .. } => {
+                // Record the configured tables as pending so a concurrent stream
+                // write into an unstarted table's index never triggers B4 during
+                // recovery of an interrupted 2.0.1 initial load.
+                let mut pending = table_names;
+                pending.sort();
+                pending.dedup();
+                state.pending_load_tables = pending;
+            }
         }
     }
     Ok((state, true))
@@ -1657,14 +1665,14 @@ mod tests {
         }
 
         // Legacy v3 doc from 2.0.1 / main without pending_load_tables still parses.
-        let legacy = json!({
+        let doc_a = json!({
             "schema_version": 3,
             "generation": 0,
             "version_base": 0,
             "sweeps_due": {},
         });
         assert!(
-            StreamState::from_doc(&legacy)
+            StreamState::from_doc(&doc_a)
                 .unwrap()
                 .pending_load_tables
                 .is_empty()
@@ -2079,6 +2087,49 @@ mod tests {
             st.tables_to_load(&tables(&[("public.a", "idx_a"), ("public.b", "idx_b")])),
             vec!["public.b".to_string()]
         );
+
+        // Partial 2.0.1 load (no manifest, A finished, B absent) populates
+        // pending_load_tables so a non-empty idx_b never bumps the generation.
+        let mut partial_docs = std::collections::HashMap::new();
+        partial_docs.insert(
+            crate::load::load_progress_key(&sid, "public.a"),
+            json!({ "boundaries": [], "done": 1, "finished": true }),
+        );
+        let partial_sink = MapSink(partial_docs);
+        let configured = tables(&[("public.a", "idx_a"), ("public.b", "idx_b")]);
+        let (partial_st, created) =
+            tokio_block_on(load_state(&partial_sink, &sid, &configured, true)).unwrap();
+        assert!(created);
+        assert_eq!(
+            partial_st.pending_load_tables,
+            vec!["public.a".to_string(), "public.b".to_string()]
+        );
+        let obs = Observation {
+            checkpoint_lsn: None,
+            current_wal_lsn: Some(120),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(100, 100, 120),
+            configured_tables: configured,
+            non_empty_indices: vec!["idx_b".into()],
+            now_epoch: 1000,
+            ..Default::default()
+        };
+        match decide(&partial_st, &obs, &DecisionConfig::default()) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                tables_to_load,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 0);
+                assert!(!sweep_due);
+                assert_eq!(
+                    tables_to_load,
+                    vec!["public.a".to_string(), "public.b".to_string()]
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
     }
 
     fn tokio_block_on<F: std::future::Future>(future: F) -> F::Output {
