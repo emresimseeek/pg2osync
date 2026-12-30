@@ -796,9 +796,11 @@ mod tests {
                     } else {
                         ValueShape::Text
                     },
+                    unsigned: false,
                 })
                 .collect(),
             pk_columns: pk.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
         }
     }
 

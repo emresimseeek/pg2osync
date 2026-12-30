@@ -101,10 +101,16 @@ fn labels(column_type: &str) -> Vec<String> {
 pub fn convert(shape: &ValueShape, raw: Option<&[u8]>) -> Value {
     let Some(raw) = raw else { return Value::Null };
     match shape {
-        ValueShape::Int => text(raw)
-            .parse::<i64>()
-            .map(|n| Value::Number(n.into()))
-            .unwrap_or_else(|_| Value::String(text(raw))),
+        ValueShape::Int => {
+            let s = text(raw);
+            if let Ok(n) = s.parse::<i64>() {
+                Value::Number(n.into())
+            } else if let Ok(u) = s.parse::<u64>() {
+                Value::Number(u.into())
+            } else {
+                Value::String(s)
+            }
+        }
         ValueShape::Float => text(raw)
             .parse::<f64>()
             .ok()
@@ -234,6 +240,14 @@ mod tests {
         assert_eq!(
             convert(&ValueShape::Int, Some(b"-7")),
             Value::Number((-7).into())
+        );
+        assert_eq!(
+            convert(&ValueShape::Int, Some(b"3000000000")),
+            Value::Number(3_000_000_000u64.into())
+        );
+        assert_eq!(
+            convert(&ValueShape::Int, Some(b"18446744073709551615")),
+            Value::Number(u64::MAX.into())
         );
         assert_eq!(
             convert(&ValueShape::Json, Some(br#"{"a":1}"#))["a"],

@@ -116,6 +116,8 @@ pub const T_XID: u8 = 16;
 /// Sent when the server has nothing else to send. Its header position is how a
 /// consumer learns the stream has moved on during quiet periods.
 pub const T_HEARTBEAT: u8 = 27;
+/// Prepared XA transaction terminal event (MySQL and MariaDB).
+pub const T_XA_PREPARE: u8 = 38;
 /// A JSON update logged as a diff rather than as a whole row image. Only ever
 /// produced when the server sets `binlog_row_value_options = PARTIAL_JSON`.
 pub const T_PARTIAL_UPDATE_ROWS: u8 = 39;
@@ -178,6 +180,18 @@ pub fn parse_mysql_gtid(body: &[u8]) -> Option<(String, u64)> {
     // would put a nonsense interval in the set the server has to accept back.
     let gno = u64::try_from(gno).ok().filter(|n| *n > 0)?;
     Some((format_uuid(&body[1..17]), gno))
+}
+
+/// MariaDB `GTID_EVENT` flag bit marking a prepared XA transaction group.
+///
+/// MariaDB omits a separate `Query("XA START ...")` event and marks the
+/// group here instead (flags byte at offset 12 of the event body).
+pub const MARIA_GTID_FL_PREPARED_XA: u8 = 64;
+
+/// Whether a MariaDB `GTID_EVENT` body opens a prepared XA group.
+pub fn maria_gtid_is_xa_prepare(body: &[u8]) -> bool {
+    body.get(12)
+        .is_some_and(|flags| flags & MARIA_GTID_FL_PREPARED_XA != 0)
 }
 
 /// MariaDB's GTID: the sequence number and domain of the group that follows.
@@ -274,6 +288,87 @@ pub fn parse_query(payload: &[u8]) -> Option<QueryInfo> {
     r.u8v().ok()?;
     let sql = String::from_utf8_lossy(r.rest()).into_owned();
     Some(QueryInfo { database: db, sql })
+}
+
+/// Transaction-control and DDL classifications for `QUERY_EVENT` statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    Begin,
+    Commit,
+    Rollback,
+    XaStart,
+    XaEnd,
+    XaPrepare,
+    XaComplete,
+    Ddl,
+}
+
+/// Classify a `QUERY_EVENT` SQL statement by its whole transaction-control
+/// statement or leading DDL/XA keywords.
+///
+/// `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO [SAVEPOINT]` are not
+/// transaction ends and return `None`.
+pub fn query_kind(sql: &str) -> Option<QueryKind> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = *words.first()?;
+    if first.eq_ignore_ascii_case("BEGIN") {
+        return matches!(words.len(), 1 | 2 if words.len() == 1 || words[1].eq_ignore_ascii_case("WORK"))
+            .then_some(QueryKind::Begin);
+    }
+    if first.eq_ignore_ascii_case("START")
+        && words.len() >= 2
+        && words[1].eq_ignore_ascii_case("TRANSACTION")
+    {
+        return Some(QueryKind::Begin);
+    }
+    if first.eq_ignore_ascii_case("COMMIT") {
+        let ends_tx = words.len() == 1
+            || (words.len() == 2
+                && (words[1].eq_ignore_ascii_case("WORK")
+                    || words[1].eq_ignore_ascii_case("RELEASE")))
+            || (words.len() >= 2 && words[1].eq_ignore_ascii_case("AND"));
+        return ends_tx.then_some(QueryKind::Commit);
+    }
+    if first.eq_ignore_ascii_case("ROLLBACK") {
+        let is_savepoint = words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("TO"))
+            || (words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("WORK"))
+                && words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("TO")));
+        if is_savepoint {
+            return None;
+        }
+        let ends_tx = words.len() == 1
+            || (words.len() == 2
+                && (words[1].eq_ignore_ascii_case("WORK")
+                    || words[1].eq_ignore_ascii_case("RELEASE")))
+            || (words.len() >= 2 && words[1].eq_ignore_ascii_case("AND"));
+        return ends_tx.then_some(QueryKind::Rollback);
+    }
+    if first.eq_ignore_ascii_case("XA") {
+        let second = *words.get(1)?;
+        if second.eq_ignore_ascii_case("START") || second.eq_ignore_ascii_case("BEGIN") {
+            return Some(QueryKind::XaStart);
+        }
+        if second.eq_ignore_ascii_case("END") {
+            return Some(QueryKind::XaEnd);
+        }
+        if second.eq_ignore_ascii_case("PREPARE") {
+            return Some(QueryKind::XaPrepare);
+        }
+        if second.eq_ignore_ascii_case("COMMIT") || second.eq_ignore_ascii_case("ROLLBACK") {
+            return Some(QueryKind::XaComplete);
+        }
+        return None;
+    }
+    if first.eq_ignore_ascii_case("ALTER")
+        || first.eq_ignore_ascii_case("RENAME")
+        || first.eq_ignore_ascii_case("CREATE")
+        || first.eq_ignore_ascii_case("DROP")
+        || first.eq_ignore_ascii_case("TRUNCATE")
+    {
+        return Some(QueryKind::Ddl);
+    }
+    None
 }
 
 /// The table a `TRUNCATE` statement clears, if that is what this statement is.
@@ -685,12 +780,12 @@ fn decode_value_inner(
         }
         9 => {
             let v = r.u24()?;
-            Ok(if unsigned {
-                num(v as u64)
+            if unsigned {
+                Ok(num(v as u64))
             } else {
                 let se = (v as i32).wrapping_shl(8).wrapping_shr(8);
-                num((se as i64) as u64)
-            })
+                Ok(Value::Number(i64::from(se).into()))
+            }
         }
         3 => {
             if unsigned {
@@ -1408,5 +1503,125 @@ mod tests {
         // -0.01 -> complement bytes
         let v = decode_decimal(&mut R::new(&[0x7F, 0xFE]), 3, 2).unwrap();
         assert_eq!(v, Value::String("-0.01".into()));
+    }
+
+    #[test]
+    fn unsigned_and_signed_integers_decode_across_all_widths() {
+        let shape = Some(ValueShape::Int);
+        // TINYINT: 255 unsigned, -1 signed
+        assert_eq!(
+            decode_value_inner(&mut R::new(&[0xFF]), 1, &[], true, shape.as_ref()).unwrap(),
+            Value::from(255u64)
+        );
+        assert_eq!(
+            decode_value_inner(&mut R::new(&[0xFF]), 1, &[], false, shape.as_ref()).unwrap(),
+            Value::from(-1i64)
+        );
+        // SMALLINT: 65535 unsigned, -1 signed
+        assert_eq!(
+            decode_value_inner(&mut R::new(&[0xFF, 0xFF]), 2, &[], true, shape.as_ref()).unwrap(),
+            Value::from(65_535u64)
+        );
+        assert_eq!(
+            decode_value_inner(&mut R::new(&[0xFF, 0xFF]), 2, &[], false, shape.as_ref()).unwrap(),
+            Value::from(-1i64)
+        );
+        // MEDIUMINT: 16_777_215 unsigned, -1 signed (regression: was u64::MAX)
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&[0xFF, 0xFF, 0xFF]),
+                9,
+                &[],
+                true,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(16_777_215u64)
+        );
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&[0xFF, 0xFF, 0xFF]),
+                9,
+                &[],
+                false,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(-1i64)
+        );
+        // INT: 3_000_000_000 unsigned (regression: was -1_294_967_296)
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&3_000_000_000u32.to_le_bytes()),
+                3,
+                &[],
+                true,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(3_000_000_000u64)
+        );
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&(-1_294_967_296i32).to_le_bytes()),
+                3,
+                &[],
+                false,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(-1_294_967_296i64)
+        );
+        // BIGINT: u64::MAX unsigned, -1 signed
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&u64::MAX.to_le_bytes()),
+                8,
+                &[],
+                true,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(u64::MAX)
+        );
+        assert_eq!(
+            decode_value_inner(
+                &mut R::new(&(-1i64).to_le_bytes()),
+                8,
+                &[],
+                false,
+                shape.as_ref()
+            )
+            .unwrap(),
+            Value::from(-1i64)
+        );
+    }
+
+    #[test]
+    fn query_kind_ignores_savepoints_and_matches_whole_tx_statements() {
+        assert_eq!(query_kind("BEGIN"), Some(QueryKind::Begin));
+        assert_eq!(query_kind("START TRANSACTION"), Some(QueryKind::Begin));
+        assert_eq!(query_kind("COMMIT"), Some(QueryKind::Commit));
+        assert_eq!(query_kind("COMMIT WORK;"), Some(QueryKind::Commit));
+        assert_eq!(query_kind("ROLLBACK"), Some(QueryKind::Rollback));
+        assert_eq!(query_kind("ROLLBACK WORK"), Some(QueryKind::Rollback));
+        assert_eq!(query_kind("SAVEPOINT `sp1`"), None);
+        assert_eq!(query_kind("RELEASE SAVEPOINT sp1"), None);
+        assert_eq!(query_kind("ROLLBACK TO SAVEPOINT sp1"), None);
+        assert_eq!(query_kind("ROLLBACK TO sp1"), None);
+        assert_eq!(query_kind("ROLLBACK WORK TO SAVEPOINT sp1"), None);
+        assert_eq!(
+            query_kind("XA START X'786131',X'',1"),
+            Some(QueryKind::XaStart)
+        );
+        assert_eq!(query_kind("XA END X'786131',X'',1"), Some(QueryKind::XaEnd));
+        assert_eq!(
+            query_kind("XA PREPARE X'786131',X'',1"),
+            Some(QueryKind::XaPrepare)
+        );
+        assert_eq!(
+            query_kind("XA ROLLBACK X'786131',X'',1"),
+            Some(QueryKind::XaComplete)
+        );
     }
 }

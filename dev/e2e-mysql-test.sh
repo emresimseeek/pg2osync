@@ -2707,5 +2707,232 @@ check "restart loaded ml_c once" \
 stop_sync
 ml_cleanup
 
+say "commit visibility under semi-sync AFTER_SYNC (GTID and non-GTID)"
+if [ "$(my "SELECT VERSION() LIKE '%MariaDB%';")" = "1" ]; then
+  ok "semi-sync AFTER_SYNC MySQL test skipped on MariaDB"
+else
+  VIS_ORIG_GTID=$(my "SELECT @@GLOBAL.gtid_mode;")
+  VIS_PORT=$((PORT_BASE + 33))
+  VIS_INSTALLED=0
+  if [ "$(my "SELECT COUNT(*) FROM information_schema.plugins WHERE plugin_name = 'rpl_semi_sync_source';")" = "0" ]; then
+    my "INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so';" > /dev/null
+    VIS_INSTALLED=1
+  fi
+  vis_set_gtid_mode() {
+    local target=$1 cur count
+    cur=$(my "SELECT @@GLOBAL.gtid_mode;")
+    [ "$cur" = "$target" ] && return 0
+    if [ "$target" = "OFF" ]; then
+      my "SET GLOBAL gtid_mode = ON_PERMISSIVE;" || return 1
+      my "SET GLOBAL gtid_mode = OFF_PERMISSIVE;" || return 1
+      my "SET GLOBAL gtid_mode = OFF;" || return 1
+    elif [ "$target" = "ON" ]; then
+      my "SET GLOBAL enforce_gtid_consistency = WARN;" || return 1
+      my "SET GLOBAL enforce_gtid_consistency = ON;" || return 1
+      cur=$(my "SELECT @@GLOBAL.gtid_mode;")
+      [ "$cur" = "OFF" ] && my "SET GLOBAL gtid_mode = OFF_PERMISSIVE;"
+      cur=$(my "SELECT @@GLOBAL.gtid_mode;")
+      [ "$cur" = "OFF_PERMISSIVE" ] && my "SET GLOBAL gtid_mode = ON_PERMISSIVE;"
+      for _ in $(seq 1 30); do
+        count=$(my "SELECT COUNT(*) FROM performance_schema.global_status WHERE VARIABLE_NAME = 'ONGOING_ANONYMOUS_TRANSACTION_COUNT' AND VARIABLE_VALUE <> '0';")
+        [ "$count" = "0" ] && break
+        sleep 1
+      done
+      my "SET GLOBAL gtid_mode = ON;" || return 1
+    fi
+  }
+  vis_cleanup() {
+    sync_kill
+    my "SET GLOBAL rpl_semi_sync_source_enabled = OFF;" > /dev/null 2>&1 || true
+    [ "$VIS_INSTALLED" = "1" ] && my "UNINSTALL PLUGIN rpl_semi_sync_source;" > /dev/null 2>&1 || true
+    vis_set_gtid_mode "$VIS_ORIG_GTID" > /dev/null 2>&1 || true
+    my "DROP TABLE IF EXISTS vis_tags, vis_comments, vis_parents;" > /dev/null 2>&1 || true
+    curl -s -XDELETE "$OS/e2e_mysql_vis?ignore_unavailable=true" > /dev/null 2>&1 || true
+    for sid in 990022 990023; do
+      curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$sid" > /dev/null 2>&1 || true
+      curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$sid" > /dev/null 2>&1 || true
+      curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$sid" > /dev/null 2>&1 || true
+    done
+    rm -f "${VCONFIG:-}"
+  }
+  trap 'cleanup; resume_cleanup; types_cleanup; child_cleanup; where_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; through_cleanup; pseudo_cleanup; rl_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; lease_cleanup; replay_cleanup; ml_cleanup; vis_cleanup' EXIT
+
+  run_vis_case() {
+    local mode=$1 sid=$2 note=$3
+    local target_gtid="ON"
+    [ "$mode" = "nogtid" ] && target_gtid="OFF"
+    vis_set_gtid_mode "$target_gtid"
+    my "SET GLOBAL rpl_semi_sync_source_enabled = OFF;"
+    my "SET GLOBAL rpl_semi_sync_source_wait_point = 'AFTER_SYNC';"
+    my "SET GLOBAL rpl_semi_sync_source_wait_for_replica_count = 1;"
+    my "SET GLOBAL rpl_semi_sync_source_wait_no_replica = ON;"
+    my "SET GLOBAL rpl_semi_sync_source_timeout = 8000;"
+    my "DROP TABLE IF EXISTS vis_tags, vis_comments, vis_parents;"
+    my "CREATE TABLE vis_parents(id bigint unsigned primary key, title varchar(100) not null) ENGINE=InnoDB;"
+    my "CREATE TABLE vis_comments(id int unsigned primary key, parent_id bigint unsigned not null, note varchar(100) not null) ENGINE=InnoDB;"
+    my "CREATE TABLE vis_tags(parent_id bigint unsigned not null, tag varchar(50) not null) ENGINE=InnoDB;"
+    my "INSERT INTO vis_parents VALUES (1, 'hello');"
+    curl -s -XDELETE "$OS/e2e_mysql_vis?ignore_unavailable=true" > /dev/null
+    curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$sid" > /dev/null
+    curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$sid" > /dev/null
+    curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$sid" > /dev/null
+
+    VCONFIG=$(mktemp /tmp/pg2osync-mysql-vis.XXXXXX)
+    cat > "$VCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $sid
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$VIS_PORT"
+
+[sync.vis_parent]
+table = "sourcedb.vis_parents"
+index = "e2e_mysql_vis"
+
+[[sync.vis_parent.children]]
+table = "sourcedb.vis_comments"
+field = "comments"
+foreign_key = "parent_id"
+
+[[sync.vis_parent.aggregates]]
+table = "sourcedb.vis_tags"
+field = "tag_count"
+foreign_key = "parent_id"
+op = "count"
+TOML
+    sync_spawn "$VCONFIG"
+    local found=0
+    for _ in $(seq 1 60); do
+      refresh
+      if curl -sf "$OS/e2e_mysql_vis/_doc/1" 2>/dev/null | grep -q '"found":true'; then
+        found=1; break
+      fi
+      sleep 0.5
+    done
+    check "[$mode] parent doc loaded before semi-sync insert" "$found" "1"
+    local ver_before
+    ver_before=$(curl -s "$OS/e2e_mysql_vis/_doc/1" | jqf "d.get('_version', 0)")
+
+    # Unsigned INT key above i32::MAX (3000000000) proves signedness comes from the catalog.
+    my "SET GLOBAL rpl_semi_sync_source_enabled = ON;"
+    docker exec "$CONTAINER" "$CLIENT" -uroot -p"$ROOT_PASSWORD" sourcedb \
+      -e "INSERT INTO vis_comments VALUES (3000000000, 1, '$note');" > /dev/null 2>&1 &
+    local sql_pid=$!
+
+    local ack_state=""
+    for _ in $(seq 1 50); do
+      ack_state=$(my "SELECT STATE FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO vis_comments%' LIMIT 1;" || true)
+      [ "$ack_state" = "Waiting for semi-sync ACK from replica" ] && break
+      sleep 0.1
+    done
+    check "[$mode] MySQL holds commit at AFTER_SYNC" "$ack_state" "Waiting for semi-sync ACK from replica"
+
+    local wait_g=""
+    for _ in $(seq 1 50); do
+      wait_g=$(curl -sf "http://127.0.0.1:$VIS_PORT/metrics" 2>/dev/null | awk '/^pg2osync_waiting_for_commit\{/{print $2}' || true)
+      [ "$wait_g" = "1" ] && break
+      sleep 0.1
+    done
+    local still_held
+    still_held=$(my "SELECT STATE FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO vis_comments%' LIMIT 1;" || true)
+    local health recon ver_during
+    health=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$VIS_PORT/healthz")
+    recon=$(curl -sf "http://127.0.0.1:$VIS_PORT/metrics" | awk '/^pg2osync_reconnects_total\{/{print $2}')
+    refresh
+    ver_during=$(curl -s "$OS/e2e_mysql_vis/_doc/1" | jqf "d.get('_version', 0)")
+    check "[$mode] healthz stays 200 while waiting" "$health" "200"
+    check "[$mode] waiting_for_commit is 1 while commit is held" "${wait_g:-missing}" "1"
+    check "[$mode] commit is still held while waiting_for_commit is 1" "$still_held" "Waiting for semi-sync ACK from replica"
+    check "[$mode] reconnects_total stays 0 while waiting" "${recon:-missing}" "0"
+    check "[$mode] no premature stale write during AFTER_SYNC hold" "$ver_during" "$ver_before"
+
+    wait "$sql_pid" 2>/dev/null || true
+    local landed=0
+    for _ in $(seq 1 60); do
+      refresh
+      if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep -q "$note"; then
+        landed=1; break
+      fi
+      sleep 0.2
+    done
+    check "[$mode] unsigned child row 3000000000 landed after commit" "$landed" "1"
+    local wait_after recon_after
+    wait_after=$(curl -sf "http://127.0.0.1:$VIS_PORT/metrics" | awk '/^pg2osync_waiting_for_commit\{/{print $2}')
+    recon_after=$(curl -sf "http://127.0.0.1:$VIS_PORT/metrics" | awk '/^pg2osync_reconnects_total\{/{print $2}')
+    check "[$mode] waiting_for_commit returns to 0 after commit" "${wait_after:-missing}" "0"
+    check "[$mode] reconnects_total stays 0 after commit" "${recon_after:-missing}" "0"
+
+    if [ "$mode" = "nogtid" ]; then
+      # Keyless InnoDB aggregate table locks by its foreign-key column under AFTER_SYNC.
+      local ver_before_tag
+      ver_before_tag=$(curl -s "$OS/e2e_mysql_vis/_doc/1" | jqf "d.get('_version', 0)")
+      my "SET GLOBAL rpl_semi_sync_source_enabled = OFF; SET GLOBAL rpl_semi_sync_source_enabled = ON;"
+      docker exec "$CONTAINER" "$CLIENT" -uroot -p"$ROOT_PASSWORD" sourcedb \
+        -e "INSERT INTO vis_tags VALUES (1, 'keyless-tag');" > /dev/null 2>&1 &
+      local tag_pid=$!
+      local tag_ack=""
+      for _ in $(seq 1 50); do
+        tag_ack=$(my "SELECT STATE FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO vis_tags%' LIMIT 1;" || true)
+        [ "$tag_ack" = "Waiting for semi-sync ACK from replica" ] && break
+        sleep 0.1
+      done
+      check "[nogtid-keyless] MySQL holds commit at AFTER_SYNC" "$tag_ack" "Waiting for semi-sync ACK from replica"
+      local tag_wait=""
+      for _ in $(seq 1 50); do
+        tag_wait=$(curl -sf "http://127.0.0.1:$VIS_PORT/metrics" 2>/dev/null | awk '/^pg2osync_waiting_for_commit\{/{print $2}' || true)
+        [ "$tag_wait" = "1" ] && break
+        sleep 0.1
+      done
+      refresh
+      local ver_during_tag
+      ver_during_tag=$(curl -s "$OS/e2e_mysql_vis/_doc/1" | jqf "d.get('_version', 0)")
+      check "[nogtid-keyless] waiting_for_commit is 1 while commit is held" "${tag_wait:-missing}" "1"
+      check "[nogtid-keyless] no premature stale write during AFTER_SYNC hold" "$ver_during_tag" "$ver_before_tag"
+      wait "$tag_pid" 2>/dev/null || true
+      local tag_count=0
+      for _ in $(seq 1 60); do
+        refresh
+        tag_count=$(curl -s "$OS/e2e_mysql_vis/_doc/1" | jqf "d.get('_source',{}).get('tag_count', 0)")
+        [ "$tag_count" = "1" ] && break
+        sleep 0.2
+      done
+      check "[nogtid-keyless] keyless aggregate updated after commit" "$tag_count" "1"
+
+      # Savepoint rollback must not discard kept rows in the same transaction.
+      my "SET GLOBAL rpl_semi_sync_source_enabled = OFF;"
+      my "BEGIN; INSERT INTO vis_comments VALUES (3000000001, 1, 'sp-kept-1'); SAVEPOINT sp1; INSERT INTO vis_comments VALUES (3000000002, 1, 'sp-discarded'); ROLLBACK TO SAVEPOINT sp1; INSERT INTO vis_comments VALUES (3000000003, 1, 'sp-kept-2'); RELEASE SAVEPOINT sp1; COMMIT;"
+      local sp_ok=0
+      for _ in $(seq 1 60); do
+        refresh
+        if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep -q "sp-kept-2"; then
+          sp_ok=1; break
+        fi
+        sleep 0.2
+      done
+      check "[nogtid-savepoint] kept row after ROLLBACK TO SAVEPOINT landed" "$sp_ok" "1"
+      local sp_doc
+      sp_doc=$(curl -s "$OS/e2e_mysql_vis/_doc/1")
+      check "[nogtid-savepoint] kept row before SAVEPOINT present" \
+        "$(grep -q 'sp-kept-1' <<< "$sp_doc" && echo yes || echo no)" "yes"
+      check "[nogtid-savepoint] rolled-back row absent" \
+        "$(grep -q 'sp-discarded' <<< "$sp_doc" && echo yes || echo no)" "no"
+    fi
+
+    stop_sync
+    rm -f "$VCONFIG"
+    VCONFIG=""
+  }
+
+  run_vis_case gtid 990022 "from-semisync-gtid"
+  run_vis_case nogtid 990023 "from-semisync-nogtid"
+  vis_cleanup
+fi
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

@@ -324,6 +324,70 @@ and the two sources write the same document. The intermediate table's keys are
 sent as literals, in slices of 5,000 per statement, because a first-level
 group's elements can be many times the group itself.
 
+### Commit visibility before re-reads
+
+The binlog dump thread can deliver a transaction before InnoDB commits it (for
+example under `rpl_semi_sync_source_wait_point = AFTER_SYNC`, or during group
+commit). Without waiting, a parent/child/aggregate query run on the second
+connection sees the pre-commit state and writes an incomplete document with no
+later event to repair it.
+
+- **MySQL with `gtid_mode = ON` (untagged GTIDs, recommended):** before
+  resolving pending parent/child/aggregate reads (both at mid-group early flush
+  and at transaction end), pg2osync runs
+  `WAIT_FOR_EXECUTED_GTID_SET('<uuid>:<gno>', 1)` on the same SQL connection
+  until the transaction enters `@@global.gtid_executed` (which follows InnoDB
+  commit). Long waits expose `pg2osync_waiting_for_commit = 1` and warn every
+  minute without burning `reconnect_max`.
+- **MySQL without `gtid_mode = ON` (including anonymous and tagged GTIDs), and
+  MariaDB (both primary and replica):** pg2osync runs a single locking read on
+  one InnoDB row modified by the transaction:
+  `SELECT 1 FROM t WHERE pk = ? LOCK IN SHARE MODE` (`READ COMMITTED`,
+  `innodb_lock_wait_timeout = 1`; wrapped in `START TRANSACTION` … `COMMIT` on
+  MariaDB because its docs state `LOCK IN SHARE MODE` has no effect under
+  `autocommit = 1`). Keyless InnoDB read-back tables (such as aggregate sources
+  or `through` junctions) lock using their configured foreign-key column(s).
+  InnoDB holds exclusive locks on every changed row (including delete-marked
+  and uncommitted rows) until after the transaction becomes visible in memory,
+  then releases them. No column values are compared — only the return of the
+  statement matters.
+  - **Requirements:** when MySQL GTID waiting is not guaranteed (`gtid_mode`
+    is not `ON`, or on MariaDB), every table participating in read-backs
+    (parents with children/aggregates, children, second-level children,
+    `through` junctions, and aggregate source tables) must use **InnoDB**;
+    otherwise `validate` and startup refuse with an error naming the table.
+  - **Connection checks:** before starting the binlog dump, pg2osync compares
+    server identity (`@@GLOBAL.server_uuid`, or `server_id:hostname` on
+    MariaDB) on the stream and admin connections and reconnects if they differ.
+    Every query on the admin connection has a client-side deadline (lock wait
+    + 10s) so a dead socket without TCP RST reconnects with backoff.
+  - **Shared lock impact:** the probe briefly takes a shared (`S`) lock on one
+    row (or matching foreign-key rows on a keyless table) and releases it
+    immediately. If a later long-running application transaction holds an
+    exclusive lock on that same row, pg2osync waits with backoff, sets
+    `pg2osync_waiting_for_commit = 1`, and warns every minute without
+    reconnecting.
+  - **Privileges:** MySQL 8.0.22+ and MariaDB 10.6/11.8 require only `SELECT`
+    for `LOCK IN SHARE MODE`. MySQL versions before 8.0.22 require `SELECT`
+    plus at least one of `LOCK TABLES`, `UPDATE`, or `DELETE`.
+    `pg2osync validate` probes `LOCK IN SHARE MODE` on every read-back table
+    and reports what to grant if any table denies it.
+
+### Early flush and transaction boundaries
+
+To bound memory on large transactions, pending parent/child/aggregate work
+flushes at 5,000 entries after waiting for commit visibility first; the binlog
+position is still confirmed only when the transaction ends (`XID`, `COMMIT`,
+`ROLLBACK`, or implicit-commit DDL). Heartbeats never confirm a position while
+rows are pending or a transaction is open.
+
+### XA transactions
+
+MySQL and MariaDB write an XA transaction's rows to the binlog at `XA PREPARE`,
+while the transaction may still be rolled back by `XA ROLLBACK`. If an XA
+transaction touches any synced or read-back table, pg2osync stops with a
+non-retryable error naming the table.
+
 ## Surviving a failover
 
 A binlog file name and offset only mean anything on the server they were read
@@ -368,7 +432,8 @@ that no longer exists.
 
 | Limitation | Detail | Workaround |
 |---|---|---|
-| Tagged GTIDs | MySQL 8.4's tagged GTID events are not decoded | Checkpoints fall back to the coordinate and say so; untagged GTIDs are unaffected |
+| Tagged GTIDs | MySQL 8.4's tagged GTID events are not decoded | Checkpoints fall back to the coordinate and say so; commit visibility falls back to the InnoDB locking read; untagged GTIDs are unaffected |
+| XA transactions | Rows are written to the binlog at `XA PREPARE` before `XA COMMIT`/`XA ROLLBACK` | Unsupported for synced or read-back tables; pg2osync stops with an error naming the table |
 | Timezone edge cases | `DATETIME` values decode naive | Prefer `TIMESTAMP`, or verify your setup |
 
 ## Verifying your setup

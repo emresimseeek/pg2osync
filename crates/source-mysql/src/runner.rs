@@ -52,6 +52,8 @@ pub struct MySqlSourceConfig {
     /// Signalled once the binlog dump handshake succeeds so callers can measure
     /// healthy streaming time separately from connection or load time.
     pub on_connected: Option<tokio::sync::watch::Sender<bool>>,
+    /// Shared gauge exposed as `pg2osync_waiting_for_commit`.
+    pub waiting_for_commit: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl MySqlSourceConfig {
@@ -73,6 +75,11 @@ impl MySqlSourceConfig {
             .append_only
             .contains(&(schema.to_string(), table.to_string()))
     }
+
+    fn keyless_ok(&self, schema: &str, table: &str) -> bool {
+        let key = (schema.to_string(), table.to_string());
+        self.tables.snapshot().append_only.contains(&key) || self.child_parents.contains_key(&key)
+    }
 }
 
 /// A table registered by a TABLE_MAP event, with its resolved schema.
@@ -81,7 +88,9 @@ struct RegisteredTable {
     table: String,
     meta: binlog::TableMeta,
     columns: Vec<String>,
+    shapes: Vec<crate::typemap::ValueShape>,
     pk_columns: Vec<String>,
+    is_innodb: bool,
     append_only: bool,
 }
 
@@ -102,17 +111,20 @@ impl MySqlSource {
     }
 
     /// Verify server prerequisites (`log_bin`, `binlog_format`,
-    /// `binlog_row_image`) and that every configured table is usable.
+    /// `binlog_row_image`), configured tables, and — when MySQL GTID waiting is
+    /// unavailable — InnoDB + primary key + `LOCK IN SHARE MODE` privilege on
+    /// read-back tables.
     pub async fn bootstrap(&self, admin: &mut MySqlConnection) -> Result<()> {
         catalog::check_prerequisites(admin).await?;
         for (schema, table) in &self.cfg.tables.snapshot().tables {
             let resolved =
-                catalog::table_schema(admin, schema, table, self.cfg.is_append_only(schema, table))
+                catalog::table_schema(admin, schema, table, self.cfg.keyless_ok(schema, table))
                     .await?;
             tracing::debug!(target: "pg2osync::source",
                 "{schema}.{table}: {} columns, pk {:?}",
                 resolved.columns.len(), resolved.pk_columns);
         }
+        crate::visibility::check_readback_tables_and_privileges(&self.cfg, admin).await?;
         Ok(())
     }
 
@@ -123,11 +135,16 @@ impl MySqlSource {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let mut admin = self.admin_connection().await?;
+        // Every query on the stream's admin connection has a deadline
+        // (lock wait + 10s), so a dead socket without TCP RST reconnects
+        // with the normal backoff instead of hanging indefinitely.
+        admin.set_query_timeout(crate::visibility::ADMIN_QUERY_TIMEOUT);
         let mut schemas = SchemaCache::default();
 
         let mut conn = MySqlConnection::connect(&self.cfg.connection())
             .await
             .connect_ctx(|| "mysql connect failed".into())?;
+        conn.set_query_timeout(crate::visibility::ADMIN_QUERY_TIMEOUT);
         conn.negotiate_checksum().await?;
         // frequent enough that a caller waiting on a position is not left
         // waiting for unrelated traffic, cheap enough to be invisible
@@ -159,6 +176,19 @@ impl MySqlSource {
         // takes the set in a dump command of its own, MariaDB has no such
         // command and switches on a session variable instead.
         let support = catalog::gtid_support(&mut admin).await?;
+        // Verify stream and admin reached the same server before starting the
+        // dump: during a failover a proxy or DNS entry can split them, which
+        // would read back from the wrong server.
+        let admin_id = catalog::server_identity(&mut admin, support.mariadb).await?;
+        let stream_id = catalog::server_identity(&mut conn, support.mariadb).await?;
+        catalog::verify_same_server(&stream_id, &admin_id)?;
+        // Clear the query timeout on the dump socket before streaming: a quiet
+        // binlog waits on heartbeats rather than query deadlines.
+        conn.clear_query_timeout();
+        // Configure autocommit READ COMMITTED with a short lock-wait timeout
+        // so locking-read visibility probes stay responsive to shutdown and
+        // never hang indefinitely on a single round trip.
+        crate::visibility::configure_lock_read_session(&mut admin).await?;
         let tracking = self.cfg.gtid.is_some();
         // What actually decided where the stream starts, which is what the log
         // has to say — a coordinate printed for a stream the GTID position
@@ -196,6 +226,11 @@ impl MySqlSource {
         let mut signalled_connected = false;
         let mut registered: HashMap<u64, RegisteredTable> = HashMap::new();
         let mut pending = pg2osync_core::children::Pending::default();
+        let mut current_gtid: Option<crate::visibility::TxGtid> = None;
+        let mut lock_probe: Option<crate::visibility::RowLockProbe> = None;
+        let mut tx_visible = false;
+        let mut xa_active = false;
+        let mut tx_touched_table: Option<String> = None;
         let mut checksum_len: usize = 4;
 
         loop {
@@ -262,6 +297,122 @@ impl MySqlSource {
                 }
                 binlog::T_QUERY => {
                     if let Some(q) = binlog::parse_query(body) {
+                        match binlog::query_kind(&q.sql) {
+                            Some(binlog::QueryKind::Begin) => {
+                                // Keep current_gtid: GTID precedes BEGIN in the group.
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::Commit) => {
+                                if flush_visible_pending(
+                                    &self.cfg,
+                                    &mut pending,
+                                    &mut admin,
+                                    support.mariadb,
+                                    &tx,
+                                    Some(version_at(&current_file, end_pos)),
+                                    current_gtid.as_ref(),
+                                    lock_probe.as_ref(),
+                                    &mut tx_visible,
+                                    &shutdown,
+                                    self.cfg.waiting_for_commit.as_deref(),
+                                )
+                                .await?
+                                    == crate::visibility::WaitResult::Shutdown
+                                {
+                                    return Ok(());
+                                }
+                                current_gtid = None;
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                                tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
+                                    position: Some(catalog::position(&current_file, end_pos)),
+                                    commit_ts_micros: i64::from(h.timestamp) * 1_000_000
+                                        - 946_684_800_000_000,
+                                }))
+                                .await
+                                .map_err(|_| MySqlError::ChannelClosed)?;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::Rollback) => {
+                                pending = pg2osync_core::children::Pending::default();
+                                current_gtid = None;
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                                tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
+                                    position: Some(catalog::position(&current_file, end_pos)),
+                                    commit_ts_micros: i64::from(h.timestamp) * 1_000_000
+                                        - 946_684_800_000_000,
+                                }))
+                                .await
+                                .map_err(|_| MySqlError::ChannelClosed)?;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::XaStart) => {
+                                xa_active = true;
+                                tx_touched_table = None;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::XaEnd) => {
+                                if let Some(tbl) = &tx_touched_table {
+                                    return Err(xa_unsupported_error(tbl));
+                                }
+                                continue;
+                            }
+                            Some(binlog::QueryKind::XaPrepare) => {
+                                if let Some(tbl) = &tx_touched_table {
+                                    return Err(xa_unsupported_error(tbl));
+                                }
+                                current_gtid = None;
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::XaComplete) => {
+                                current_gtid = None;
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                                continue;
+                            }
+                            Some(binlog::QueryKind::Ddl) => {
+                                // DDL implies commit; resolve any open pending batch first.
+                                if flush_visible_pending(
+                                    &self.cfg,
+                                    &mut pending,
+                                    &mut admin,
+                                    support.mariadb,
+                                    &tx,
+                                    Some(version_at(&current_file, end_pos)),
+                                    current_gtid.as_ref(),
+                                    lock_probe.as_ref(),
+                                    &mut tx_visible,
+                                    &shutdown,
+                                    self.cfg.waiting_for_commit.as_deref(),
+                                )
+                                .await?
+                                    == crate::visibility::WaitResult::Shutdown
+                                {
+                                    return Ok(());
+                                }
+                                current_gtid = None;
+                                lock_probe = None;
+                                tx_visible = false;
+                                xa_active = false;
+                                tx_touched_table = None;
+                            }
+                            None => {}
+                        }
                         // TRUNCATE is logged as a statement rather than as row
                         // events, so without reading it here the target would
                         // keep every document of a table the source emptied
@@ -311,68 +462,120 @@ impl MySqlSource {
                         }
                     }
                 }
-                binlog::T_GTID | binlog::T_MARIA_GTID if self.cfg.gtid.is_some() => {
-                    // Recorded against the position of the group it opens, so a
-                    // checkpoint written for an earlier position never claims
-                    // this transaction. The group's own end position is not
-                    // known yet; its opening one is enough, because a
-                    // checkpoint at or past it means the group was written.
-                    let at = catalog::position(&current_file, end_pos);
-                    let tracker = self.cfg.gtid.as_ref().expect("checked");
-                    let mut tracker = tracker.lock().expect("not poisoned");
-                    if h.event_type == binlog::T_GTID {
-                        match binlog::parse_mysql_gtid(body) {
-                            Some((uuid, gno)) => tracker.record_mysql(&at, uuid, gno),
-                            None => tracker.mark_incomplete("a GTID event could not be read"),
-                        }
+                binlog::T_GTID | binlog::T_MARIA_GTID => {
+                    // Capture MySQL's untagged GTID unconditionally so
+                    // change-triggered read-backs can wait on it even when
+                    // checkpoint GTID tracking is disabled. MariaDB always uses
+                    // the InnoDB locking read instead of MASTER_GTID_WAIT.
+                    lock_probe = None;
+                    tx_visible = false;
+                    tx_touched_table = None;
+                    let maria_gtid = if h.event_type == binlog::T_MARIA_GTID {
+                        xa_active = binlog::maria_gtid_is_xa_prepare(body);
+                        current_gtid = None;
+                        binlog::parse_maria_gtid(body)
                     } else {
-                        match binlog::parse_maria_gtid(body) {
-                            Some((domain, seq_no)) => {
-                                tracker.record_mariadb(&at, domain, h.server_id, seq_no)
+                        xa_active = false;
+                        current_gtid = binlog::parse_mysql_gtid(body)
+                            .map(|(uuid, gno)| crate::visibility::TxGtid { uuid, gno });
+                        None
+                    };
+                    if let Some(tracker) = &self.cfg.gtid {
+                        // Recorded against the position of the group it opens, so a
+                        // checkpoint written for an earlier position never claims
+                        // this transaction. The group's own end position is not
+                        // known yet; its opening one is enough, because a
+                        // checkpoint at or past it means the group was written.
+                        let at = catalog::position(&current_file, end_pos);
+                        let mut tracker = tracker.lock().expect("not poisoned");
+                        if h.event_type == binlog::T_GTID {
+                            match &current_gtid {
+                                Some(crate::visibility::TxGtid { uuid, gno }) => {
+                                    tracker.record_mysql(&at, uuid.clone(), *gno)
+                                }
+                                None => tracker.mark_incomplete("a GTID event could not be read"),
                             }
-                            None => tracker.mark_incomplete("a GTID event could not be read"),
+                        } else {
+                            match maria_gtid {
+                                Some((domain, seq_no)) => {
+                                    tracker.record_mariadb(&at, domain, h.server_id, seq_no)
+                                }
+                                None => tracker.mark_incomplete("a GTID event could not be read"),
+                            }
                         }
                     }
                 }
-                binlog::T_ANONYMOUS_GTID if self.cfg.gtid.is_some() => {
-                    self.cfg
-                        .gtid
-                        .as_ref()
-                        .expect("checked")
-                        .lock()
-                        .expect("not poisoned")
-                        .mark_incomplete("a transaction was written with no GTID");
+                binlog::T_ANONYMOUS_GTID => {
+                    current_gtid = None;
+                    lock_probe = None;
+                    tx_visible = false;
+                    xa_active = false;
+                    tx_touched_table = None;
+                    if let Some(tracker) = &self.cfg.gtid {
+                        tracker
+                            .lock()
+                            .expect("not poisoned")
+                            .mark_incomplete("a transaction was written with no GTID");
+                    }
                 }
-                binlog::T_GTID_TAGGED if self.cfg.gtid.is_some() => {
-                    self.cfg
-                        .gtid
-                        .as_ref()
-                        .expect("checked")
-                        .lock()
-                        .expect("not poisoned")
-                        .mark_incomplete("a tagged GTID arrived, which this reader cannot decode");
+                binlog::T_GTID_TAGGED => {
+                    current_gtid = None;
+                    lock_probe = None;
+                    tx_visible = false;
+                    xa_active = false;
+                    tx_touched_table = None;
+                    if let Some(tracker) = &self.cfg.gtid {
+                        tracker.lock().expect("not poisoned").mark_incomplete(
+                            "a tagged GTID arrived, which this reader cannot decode",
+                        );
+                    }
+                }
+                binlog::T_XA_PREPARE => {
+                    if let Some(tbl) = &tx_touched_table {
+                        return Err(xa_unsupported_error(tbl));
+                    }
+                    current_gtid = None;
+                    lock_probe = None;
+                    tx_visible = false;
+                    xa_active = false;
+                    tx_touched_table = None;
                 }
                 binlog::T_HEARTBEAT => {
-                    // carries no data; its value is the position it reports
-                    tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
-                        position: Some(catalog::position(&current_file, end_pos)),
-                        commit_ts_micros: 0,
-                    }))
-                    .await
-                    .map_err(|_| MySqlError::ChannelClosed)?;
+                    // Never confirm a position past pending rows or an open
+                    // transaction / XA group.
+                    if pending.is_empty() && !xa_active && tx_touched_table.is_none() {
+                        tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
+                            position: Some(catalog::position(&current_file, end_pos)),
+                            commit_ts_micros: 0,
+                        }))
+                        .await
+                        .map_err(|_| MySqlError::ChannelClosed)?;
+                    }
                 }
                 binlog::T_XID => {
-                    // Everything held for this transaction resolves here, before
-                    // the boundary that flushes the batch — one query per
-                    // collection for the whole group rather than two per row.
-                    flush_pending(
+                    if flush_visible_pending(
                         &self.cfg,
                         &mut pending,
                         &mut admin,
+                        support.mariadb,
                         &tx,
                         Some(version_at(&current_file, end_pos)),
+                        current_gtid.as_ref(),
+                        lock_probe.as_ref(),
+                        &mut tx_visible,
+                        &shutdown,
+                        self.cfg.waiting_for_commit.as_deref(),
                     )
-                    .await?;
+                    .await?
+                        == crate::visibility::WaitResult::Shutdown
+                    {
+                        return Ok(());
+                    }
+                    current_gtid = None;
+                    lock_probe = None;
+                    tx_visible = false;
+                    xa_active = false;
+                    tx_touched_table = None;
                     // XID closes a transaction: this is the only point where a
                     // position may be acknowledged
                     tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
@@ -400,8 +603,9 @@ impl MySqlSource {
                     // server runs binlog_row_metadata=FULL; information_schema
                     // is the portable source of truth
                     let append_only = self.cfg.is_append_only(&meta.schema, &meta.name);
+                    let keyless_ok = self.cfg.keyless_ok(&meta.schema, &meta.name);
                     let mut resolved: TableSchema = schemas
-                        .get(&mut admin, &meta.schema, &meta.name, append_only)
+                        .get(&mut admin, &meta.schema, &meta.name, keyless_ok)
                         .await?
                         .clone();
                     let mut columns = column_names(&opt, &meta, &resolved);
@@ -417,7 +621,7 @@ impl MySqlSource {
                         // it again is what turns a restart into a hiccup.
                         schemas.invalidate(&meta.schema, &meta.name);
                         resolved = schemas
-                            .get(&mut admin, &meta.schema, &meta.name, append_only)
+                            .get(&mut admin, &meta.schema, &meta.name, keyless_ok)
                             .await?
                             .clone();
                         let before = columns.len();
@@ -459,7 +663,11 @@ impl MySqlSource {
                     let mut meta = meta;
                     for (col, resolved) in meta.columns.iter_mut().zip(&resolved.columns) {
                         col.shape = Some(resolved.shape.clone());
+                        col.unsigned = resolved.unsigned;
                     }
+                    let shapes: Vec<crate::typemap::ValueShape> =
+                        resolved.columns.iter().map(|c| c.shape.clone()).collect();
+                    let is_innodb = resolved.is_innodb();
                     registered.insert(
                         tid,
                         RegisteredTable {
@@ -467,7 +675,9 @@ impl MySqlSource {
                             table: meta.name.clone(),
                             meta,
                             columns,
+                            shapes,
                             pk_columns: resolved.pk_columns.clone(),
+                            is_innodb,
                             append_only,
                         },
                     );
@@ -482,6 +692,38 @@ impl MySqlSource {
                     let set = binlog::parse_rows(h.event_type, body, &rt.meta)?;
                     let version = version_at(&current_file, end_pos);
                     let table = (rt.schema.clone(), rt.table.clone());
+                    let qualified = format!("{}.{}", rt.schema, rt.table);
+                    if xa_active {
+                        return Err(xa_unsupported_error(&qualified));
+                    }
+                    if tx_touched_table.is_none() {
+                        tx_touched_table = Some(qualified);
+                    }
+                    let is_parent_table = self.cfg.children.contains_key(&table)
+                        || self.cfg.aggregates.contains_key(&table);
+                    if current_gtid.is_none() && lock_probe.is_none() && rt.is_innodb {
+                        let key_sets = if !rt.pk_columns.is_empty() {
+                            vec![rt.pk_columns.clone()]
+                        } else {
+                            readback_lock_column_sets(&self.cfg, &table)
+                        };
+                        'probe: for row in &set.rows {
+                            for key_cols in &key_sets {
+                                if let Some(probe) = crate::visibility::RowLockProbe::build(
+                                    &rt.schema,
+                                    &rt.table,
+                                    &rt.columns,
+                                    &rt.shapes,
+                                    key_cols,
+                                    &set.kind,
+                                    row,
+                                ) {
+                                    lock_probe = Some(probe);
+                                    break 'probe;
+                                }
+                            }
+                        }
+                    }
                     if let Some(parent) = self.cfg.child_parents.get(&table).cloned() {
                         name_parents_of_rows(
                             self.cfg
@@ -500,9 +742,7 @@ impl MySqlSource {
                             &set.rows,
                             &mut pending,
                         )?;
-                    } else if self.cfg.children.contains_key(&table)
-                        || self.cfg.aggregates.contains_key(&table)
-                    {
+                    } else if is_parent_table {
                         // a parent row: its document is here, only the arrays are
                         // missing, so it waits for the group's read
                         for row in &set.rows {
@@ -521,9 +761,28 @@ impl MySqlSource {
                                 .map_err(|_| MySqlError::ChannelClosed)?;
                         }
                     }
-                    if pending.len() >= PENDING_FLUSH_ROWS {
-                        flush_pending(&self.cfg, &mut pending, &mut admin, &tx, Some(version))
-                            .await?;
+                    // Bound pending memory on huge transactions: the server only
+                    // writes a transaction to the binlog at its commit, so wait
+                    // for InnoDB visibility before flushing mid-group. Position
+                    // is still confirmed only when the transaction ends.
+                    if pending.len() >= PENDING_FLUSH_ROWS
+                        && flush_visible_pending(
+                            &self.cfg,
+                            &mut pending,
+                            &mut admin,
+                            support.mariadb,
+                            &tx,
+                            Some(version),
+                            current_gtid.as_ref(),
+                            lock_probe.as_ref(),
+                            &mut tx_visible,
+                            &shutdown,
+                            self.cfg.waiting_for_commit.as_deref(),
+                        )
+                        .await?
+                            == crate::visibility::WaitResult::Shutdown
+                    {
+                        return Ok(());
                     }
                 }
                 binlog::T_PARTIAL_UPDATE_ROWS => {
@@ -551,6 +810,93 @@ impl MySqlSource {
 /// tables with no children never reach this: they are their own document and go
 /// straight out.
 const PENDING_FLUSH_ROWS: usize = 5_000;
+
+fn xa_unsupported_error(table: &str) -> MySqlError {
+    MySqlError::Config(format!(
+        "XA transaction touched configured table {table}; XA transactions are not supported \
+         because MySQL and MariaDB write rows to the binlog at XA PREPARE while the transaction \
+         may still be rolled back"
+    ))
+}
+
+/// Candidate column sets used to lock-read a keyless InnoDB read-back table
+/// (child, second-level child, `through` junction, or aggregate source).
+fn readback_lock_column_sets(
+    cfg: &MySqlSourceConfig,
+    table: &(String, String),
+) -> Vec<Vec<String>> {
+    fn collect_child(
+        spec: &pg2osync_core::children::ChildSpec,
+        target: &(String, String),
+        out: &mut Vec<Vec<String>>,
+    ) {
+        if spec.schema == target.0 && spec.table == target.1 {
+            out.push(vec![spec.foreign_key.clone()]);
+        }
+        if let Some(through) = &spec.through
+            && through.schema == target.0
+            && through.table == target.1
+        {
+            out.push(vec![spec.foreign_key.clone()]);
+            out.push(vec![through.through_key.clone()]);
+        }
+        for grand in &spec.children {
+            collect_child(grand, target, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    for specs in cfg.children.values() {
+        for spec in specs {
+            collect_child(spec, table, &mut out);
+        }
+    }
+    for aggs in cfg.aggregates.values() {
+        for agg in aggs {
+            if agg.schema == table.0 && agg.table == table.1 {
+                out.push(vec![agg.foreign_key.clone()]);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_visible_pending(
+    cfg: &MySqlSourceConfig,
+    pending: &mut pg2osync_core::children::Pending,
+    admin: &mut MySqlConnection,
+    mariadb: bool,
+    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    version: Option<u64>,
+    current_gtid: Option<&crate::visibility::TxGtid>,
+    lock_probe: Option<&crate::visibility::RowLockProbe>,
+    tx_visible: &mut bool,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_for_commit: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<crate::visibility::WaitResult> {
+    if pending.is_empty() {
+        return Ok(crate::visibility::WaitResult::Visible);
+    }
+    if !*tx_visible {
+        if crate::visibility::wait_for_tx_visible(
+            admin,
+            mariadb,
+            current_gtid,
+            lock_probe,
+            shutdown,
+            waiting_for_commit,
+        )
+        .await?
+            == crate::visibility::WaitResult::Shutdown
+        {
+            return Ok(crate::visibility::WaitResult::Shutdown);
+        }
+        *tx_visible = true;
+    }
+    flush_pending(cfg, pending, admin, tx, version).await?;
+    Ok(crate::visibility::WaitResult::Visible)
+}
 
 /// The column names a row image is to be read with: the binlog's own where the
 /// server runs `binlog_row_metadata = FULL`, and `information_schema`'s
@@ -1065,7 +1411,12 @@ mod tests {
                 columns: vec![],
             },
             columns: vec!["id".into(), "total".into()],
+            shapes: vec![
+                crate::typemap::ValueShape::Int,
+                crate::typemap::ValueShape::Int,
+            ],
             pk_columns: vec!["id".into()],
+            is_innodb: true,
             append_only: false,
         }
     }

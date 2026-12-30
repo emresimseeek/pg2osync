@@ -55,12 +55,26 @@ pub struct MySqlConnection {
     stream: Box<dyn Stream>,
     server_id: u32,
     encrypted: bool,
+    query_timeout: Option<std::time::Duration>,
 }
 
 impl MySqlConnection {
     /// Whether this connection negotiated TLS.
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    /// Set a client-side deadline for text-protocol queries on this connection.
+    ///
+    /// Leaves the binlog dump stream unaffected (its timeout stays `None`),
+    /// while preventing a dead admin socket without TCP RST from hanging
+    /// forever.
+    pub fn set_query_timeout(&mut self, timeout: std::time::Duration) {
+        self.query_timeout = Some(timeout);
+    }
+
+    pub fn clear_query_timeout(&mut self) {
+        self.query_timeout = None;
     }
 
     pub async fn connect(cfg: &MySqlConfig) -> Result<Self> {
@@ -125,6 +139,7 @@ impl MySqlConnection {
             stream,
             server_id: cfg.server_id,
             encrypted: use_tls,
+            query_timeout: None,
         };
         connection.finish_authentication(cfg, &nonce).await?;
         Ok(connection)
@@ -500,14 +515,47 @@ impl MySqlConnection {
     /// The borrow is the guarantee: nothing else can use the connection until
     /// the cursor is dropped, and a cursor dropped with rows still unread would
     /// leave them in the socket for the next query to misparse.
+    async fn read_query_packet(&mut self) -> Result<Vec<u8>> {
+        match self.query_timeout {
+            Some(timeout) => {
+                match tokio::time::timeout(timeout, read_one(&mut self.stream)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(MySqlError::connect(
+                        format!("mysql query timed out after {}s", timeout.as_secs()),
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "query deadline exceeded",
+                        ),
+                    )),
+                }
+            }
+            None => read_one(&mut self.stream).await,
+        }
+    }
+
     pub async fn text_query(&mut self, sql: &str) -> Result<TextRows<'_>> {
-        self.send_query(sql).await?;
-        let head = read_one(&mut self.stream).await?;
+        match self.query_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, self.send_query(sql)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(MySqlError::connect(
+                        format!("mysql query write timed out after {}s", timeout.as_secs()),
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "query deadline exceeded",
+                        ),
+                    ));
+                }
+            },
+            None => self.send_query(sql).await?,
+        }
+        let head = self.read_query_packet().await?;
         let ncols = match head.first() {
             Some(0xFF) => {
+                let err = server_error(&head);
                 return Err(MySqlError::Catalog {
-                    context: format!("query failed: {}", error_message(&head)),
-                    source: None,
+                    context: format!("query failed: {}", err.message),
+                    source: Some(Box::new(err)),
                 });
             }
             // OK packet: a statement with no resultset at all
@@ -518,7 +566,7 @@ impl MySqlConnection {
         // column definitions, then the EOF that closes them
         if ncols > 0 {
             for _ in 0..=ncols {
-                let _ = read_one(&mut self.stream).await?;
+                let _ = self.read_query_packet().await?;
             }
         }
         Ok(TextRows {
@@ -567,12 +615,15 @@ impl TextRows<'_> {
         if self.done {
             return Ok(None);
         }
-        let pkt = read_one(&mut self.conn.stream).await?;
+        let pkt = self.conn.read_query_packet().await?;
         match pkt.first() {
-            Some(0xFF) => Err(MySqlError::Catalog {
-                context: format!("query failed mid-resultset: {}", error_message(&pkt)),
-                source: None,
-            }),
+            Some(0xFF) => {
+                let err = server_error(&pkt);
+                Err(MySqlError::Catalog {
+                    context: format!("query failed mid-resultset: {}", err.message),
+                    source: Some(Box::new(err)),
+                })
+            }
             // EOF packet: 0xFE with a short payload, and CLIENT_DEPRECATE_EOF
             // is not negotiated so it stays five bytes. A row whose first value
             // is 8-byte length-encoded also starts with 0xFE, but its marker
@@ -640,8 +691,13 @@ fn parse_text_row(pkt: &[u8], ncols: usize) -> Result<Vec<Option<Vec<u8>>>> {
     Ok(vals)
 }
 
-fn error_message(payload: &[u8]) -> String {
-    String::from_utf8_lossy(payload.get(9..).unwrap_or(&[])).into_owned()
+fn server_error(payload: &[u8]) -> crate::error::ServerError {
+    let code = u16::from_le_bytes([
+        payload.get(1).copied().unwrap_or(0),
+        payload.get(2).copied().unwrap_or(0),
+    ]);
+    let message = String::from_utf8_lossy(payload.get(9..).unwrap_or(&[])).into_owned();
+    crate::error::ServerError { code, message }
 }
 
 #[cfg(test)]

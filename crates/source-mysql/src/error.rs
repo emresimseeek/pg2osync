@@ -8,6 +8,21 @@
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Error code and message returned by a MySQL or MariaDB ERR packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerError {
+    pub code: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({}): {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MySqlError {
     /// The server could not be reached, or an established connection dropped.
@@ -129,6 +144,22 @@ impl MySqlError {
             context: context.into(),
             source: Some(source.into()),
         }
+    }
+
+    /// Server error code from a MySQL/MariaDB ERR packet, when this error came
+    /// from one (e.g. `1205` lock wait timeout, `1213` deadlock, `1142` access
+    /// denied).
+    pub fn mysql_error_code(&self) -> Option<u16> {
+        let source = match self {
+            Self::Catalog { source, .. } | Self::Connect { source, .. } => source.as_deref()?,
+            _ => return None,
+        };
+        if let Some(err) = source.downcast_ref::<ServerError>() {
+            return Some(err.code);
+        }
+        source
+            .downcast_ref::<MySqlError>()
+            .and_then(MySqlError::mysql_error_code)
     }
 }
 
