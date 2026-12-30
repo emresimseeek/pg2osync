@@ -2698,11 +2698,12 @@ for _ in $(seq 1 30); do
 done
 check "manifest is marked finished after restart completes" "$manifest_finished" "True"
 ml_log=$(tail -n +"$((ml_log_start + 1))" "$LOG")
-if grep -q 'sourcedb.ml_a is marked loaded in the manifest; skipping' <<< "$ml_log"; then
-  ok "restart skipped already-finished ml_a while finishing ml_b and ml_c"
-else
-  bad "restart did not skip already-finished ml_a"
-fi
+check "restart skipped already-finished ml_a (loaded once total)" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_a' <<< "$ml_log" || true)" "1"
+check "restart loaded ml_b once" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_b' <<< "$ml_log" || true)" "1"
+check "restart loaded ml_c once" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_c' <<< "$ml_log" || true)" "1"
 stop_sync
 ml_cleanup
 
