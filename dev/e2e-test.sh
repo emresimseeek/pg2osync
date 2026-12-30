@@ -679,21 +679,46 @@ curl -s -XPUT "$OS/e2e_reject" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"amount":{"type":"long"}}}}' > /dev/null
 pg "INSERT INTO reject_probe VALUES (1, '100');" > /dev/null
 
-# halt is the default: no progress past the bad row, and nothing recorded. The
-# attempt dies and is retried, so the process stays up and the document is tried
-# again — which is what lets a mapping fix unblock it without a restart.
+# halt is the default: no progress past the bad row, nothing recorded, and the
+# single-source process exits non-zero immediately without retrying.
+log_start=$(wc -l < "$LOG" | tr -d ' ')
 sync_spawn "$HCONFIG"
-sleep 5
-halts_before=$(grep -c "halting pipeline: permanent rejection" "$LOG" || true)
-pg "INSERT INTO reject_probe VALUES (2, 'not-a-number');" > /dev/null
-for _ in $(seq 1 20); do
-  [ "$(grep -c 'halting pipeline: permanent rejection' "$LOG" || true)" -gt "$halts_before" ] && break
+halt_pid=$SYNC_PID
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_status e2e_reject 1)" = "200" ] && break
   sleep 1
 done
-if [ "$(grep -c 'halting pipeline: permanent rejection' "$LOG" || true)" -gt "$halts_before" ]; then
-  ok "halt is the default: the refused document stops the pipeline, naming itself"
+check "first valid document loaded before testing halt" "$(os_status e2e_reject 1)" "200"
+pg "INSERT INTO reject_probe VALUES (2, 'not-a-number');" > /dev/null
+halt_exit=0
+for _ in $(seq 1 20); do
+  if ! sync_alive "$halt_pid"; then
+    wait "$halt_pid" || halt_exit=$?
+    break
+  fi
+  sleep 1
+done
+halt_log=$(tail -n +"$((log_start + 1))" "$LOG")
+if [ "$(grep -c 'halting pipeline: permanent rejection' <<< "$halt_log" || true)" -eq 1 ]; then
+  ok "halt is the default: the refused document stops the pipeline once, naming itself"
 else
-  bad "a refused document did not halt the pipeline with on_permanent_rejection unset"
+  bad "expected exactly one permanent rejection halt line in the new process log"
+fi
+if [ "$halt_exit" -ne 0 ]; then
+  ok "halt exits non-zero immediately (exit $halt_exit)"
+else
+  bad "pipeline did not exit non-zero on permanent rejection (exit $halt_exit)"
+fi
+check "halt did not retry the source stream" \
+  "$(grep -c "source stream failed" <<< "$halt_log" || true)" "0"
+final_halt_line=$(grep -E 'source [^ ]+ halted:' <<< "$halt_log" || true)
+if [ "$(wc -l <<< "$final_halt_line" | tr -d ' ')" -eq 1 ] \
+  && grep -q 'e2e_reject/2' <<< "$final_halt_line" \
+  && grep -q 'on_permanent_rejection = "halt"' <<< "$final_halt_line"; then
+  ok "final halt error line names index/id and on_permanent_rejection"
+else
+  bad "final halt error line missing or incomplete: $final_halt_line"
 fi
 refresh
 check "the refused row is not indexed under halt" "$(os_status e2e_reject 2)" "404"

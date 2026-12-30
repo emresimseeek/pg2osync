@@ -33,6 +33,8 @@ pub struct ElasticsearchSink {
     require_alias: bool,
     /// Notified immediately on 401/403 responses and recovery during retries.
     auth_observer: Mutex<Option<crate::AuthObserver>>,
+    /// Whether the configured policy halts on permanent document rejections.
+    halt_on_rejection: std::sync::atomic::AtomicBool,
     /// Highest source WAL LSN observed on this source (0 when unknown).
     source_lsn_ceiling: std::sync::atomic::AtomicU64,
     /// Checked before every mutating attempt to fence retries and split halves
@@ -593,6 +595,7 @@ impl ElasticsearchSink {
             known_indexes: Mutex::new(HashSet::new()),
             require_alias: cfg.require_alias,
             auth_observer: Mutex::new(None),
+            halt_on_rejection: std::sync::atomic::AtomicBool::new(true),
             source_lsn_ceiling: std::sync::atomic::AtomicU64::new(0),
             write_guard: Mutex::new(None),
             index_claimer: Mutex::new(None),
@@ -705,7 +708,7 @@ impl ElasticsearchSink {
                 req = req.header("Content-Type", "application/json").body(b);
             }
             let resp = req.send().await.map_err(|e| {
-                CoreError::Sink(format!(
+                CoreError::SinkTransient(format!(
                     "request failed: {}",
                     crate::format_reqwest_error(e)
                 ))
@@ -720,7 +723,7 @@ impl ElasticsearchSink {
             let text = resp
                 .text()
                 .await
-                .map_err(|e| CoreError::Sink(crate::format_reqwest_error(e)))?;
+                .map_err(|e| CoreError::SinkTransient(crate::format_reqwest_error(e)))?;
             let body = if is_head && text.trim().is_empty() {
                 Value::Null
             } else if (200..300).contains(&status) {
@@ -832,7 +835,10 @@ impl ElasticsearchSink {
             .source_lsn_ceiling
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(ceiling);
-        crate::parse_bulk_response(status, &body, batch, ceiling)
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::parse_bulk_response(status, &body, batch, ceiling, halt_on_rejection)
     }
 
     async fn bulk_with_retry(
@@ -840,6 +846,9 @@ impl ElasticsearchSink {
         batch: &[LsnOp],
     ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
         let observer = crate::lock(&self.auth_observer).clone();
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut permanent = Vec::new();
         let mut pending: Vec<(usize, &[LsnOp])> = vec![(0, batch)];
         while let Some((offset, slice)) = pending.pop() {
@@ -854,14 +863,21 @@ impl ElasticsearchSink {
                 crate::BulkAttempt::Ok {
                     permanent: part,
                     concrete_indices,
+                    incomplete,
                 } => {
-                    if !concrete_indices.is_empty() {
+                    // Return the rejection before claiming indices or sending
+                    // another slice so a fenced lease or later 429 cannot hide it.
+                    let halt_now = incomplete || (halt_on_rejection && !part.is_empty());
+                    if !concrete_indices.is_empty() && !halt_now {
                         let claimer = crate::lock(&self.index_claimer).clone();
                         if let Some(claimer) = claimer {
                             claimer(concrete_indices).await?;
                         }
                     }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
+                    if halt_now {
+                        return Ok((None, permanent));
+                    }
                 }
                 crate::BulkAttempt::Split { .. } if slice.len() > 1 => {
                     let mid = slice.len() / 2;
@@ -870,6 +886,9 @@ impl ElasticsearchSink {
                 }
                 crate::BulkAttempt::Split { reason } => {
                     permanent.push((offset, reason));
+                    if halt_on_rejection {
+                        return Ok((None, permanent));
+                    }
                 }
             }
         }
@@ -989,6 +1008,11 @@ impl Sink for ElasticsearchSink {
         *crate::lock(&self.auth_observer) = Some(observer);
     }
 
+    fn set_halt_on_rejection(&self, halt: bool) {
+        self.halt_on_rejection
+            .store(halt, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn set_write_guard(&self, guard: pg2osync_core::sink::WriteGuard) {
         *crate::lock(&self.write_guard) = Some(guard);
     }
@@ -1063,12 +1087,13 @@ impl Sink for ElasticsearchSink {
         }
         self.ensure_batch_indexes(&batch).await?;
         let claimer = crate::lock(&self.index_claimer).clone();
-        if let Some(claimer) = claimer {
-            claimer(crate::collect_batch_indices(&batch)).await?;
-        }
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
-        // written in the runs between cascades, in order.
+        // written in the runs between cascades, in order. Claim right before
+        // each run/cascade so a halting rejection never claims later indices.
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut permanent = Vec::new();
         let mut start = 0;
         for (nth, op) in batch.iter().enumerate() {
@@ -1083,21 +1108,40 @@ impl Sink for ElasticsearchSink {
                 continue;
             };
             if nth > start {
+                if let Some(claimer) = &claimer {
+                    claimer(crate::collect_batch_indices(&batch[start..nth])).await?;
+                }
                 let (_, perm) = self.bulk_with_retry(&batch[start..nth]).await?;
                 // a rejection is paired with its operation by position, so a
                 // run's positions have to be put back where the batch has them
                 permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
+                if halt_on_rejection && !permanent.is_empty() {
+                    return Ok(SinkAck {
+                        max_position: None,
+                        rejected: crate::rejections(&batch, permanent)?,
+                    });
+                }
+            }
+            if let Some(claimer) = &claimer {
+                claimer(vec![index.clone()]).await?;
             }
             self.delete_children(index, field, parent_name, parent_id, *version)
                 .await?;
             start = nth + 1;
         }
         if start < batch.len() {
+            if let Some(claimer) = &claimer {
+                claimer(crate::collect_batch_indices(&batch[start..])).await?;
+            }
             let (_, perm) = self.bulk_with_retry(&batch[start..]).await?;
             permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
         }
         // the batch is non-empty, checked above
-        let max_position = batch.last().expect("nonempty").position.clone();
+        let max_position = if halt_on_rejection && !permanent.is_empty() {
+            None
+        } else {
+            batch.last().expect("nonempty").position.clone()
+        };
         Ok(SinkAck {
             max_position,
             rejected: crate::rejections(&batch, permanent)?,
@@ -3765,5 +3809,127 @@ mod tests {
         assert_eq!(calls.len(), 2, "must claim pre-write and post-response");
         assert_eq!(calls[0], vec!["orders-alias"]);
         assert_eq!(calls[1], vec!["orders-v2"]);
+    }
+
+    #[tokio::test]
+    async fn halt_mode_skips_post_rejection_claim_split_second_half_and_cascade() {
+        // Post-response claimer must not run after a permanent rejection in halt mode.
+        let (url, _seen) = queued_target(vec![(
+            200,
+            r#"{"errors":true,"items":[{"index":{"_index":"orders-v2","_id":"1","status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}}]}"#
+                .into(),
+        )])
+        .await;
+        let sink = es_sink(url);
+        let claim_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cc = claim_calls.clone();
+        sink.set_index_claimer(std::sync::Arc::new(move |_| {
+            let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Ok(())
+                } else {
+                    Err(CoreError::Sink("lease fenced".into()))
+                }
+            })
+        }));
+        let op = |id: &str| LsnOp {
+            position: Some(pg2osync_core::position::Position::from_bytes(id.as_bytes())),
+            op: DocumentOp::Upsert {
+                index: "orders-alias".into(),
+                id: id.into(),
+                alias: None,
+                routing: None,
+                doc: json!({"id": id}),
+                version: Some(10),
+                pipeline: None,
+            },
+        };
+        let ack = sink
+            .write(vec![op("1")])
+            .await
+            .expect("permanent rejection must beat fenced post-response claim");
+        assert_eq!(claim_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(ack.max_position.is_none());
+        assert_eq!(ack.rejected.len(), 1);
+
+        // Split bulk stops immediately after the first half is permanently rejected.
+        let (url2, seen2) = queued_target(vec![
+            (
+                400,
+                r#"{"error":{"type":"mapper_parsing_exception","reason":"bad batch"}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":true,"items":[{"index":{"_id":"1","status":400,"error":{"type":"mapper_parsing_exception","reason":"bad doc"}}}]}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let sink2 = es_sink(url2);
+        let ack2 = sink2
+            .write(vec![op("1"), op("2")])
+            .await
+            .expect("first half rejection must return without sending second half");
+        assert_eq!(ack2.rejected.len(), 1);
+        assert_eq!(ack2.rejected[0].doc_id, "1");
+        assert_eq!(
+            seen2.lock().unwrap().len(),
+            2,
+            "second half must not be sent"
+        );
+
+        // Cascade and later run for another index must not execute or be claimed in halt mode.
+        let (url3, seen3) = queued_target(vec![(
+            200,
+            r#"{"errors":true,"items":[{"index":{"_id":"1","status":400,"error":{"type":"mapper_parsing_exception","reason":"bad doc"}}}]}"#
+                .into(),
+        )])
+        .await;
+        let sink3 = es_sink(url3);
+        let claimed3 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let c3 = claimed3.clone();
+        sink3.set_index_claimer(std::sync::Arc::new(move |names| {
+            let c3 = c3.clone();
+            Box::pin(async move {
+                c3.lock().unwrap().push(names);
+                Ok(())
+            })
+        }));
+        let ack3 = sink3
+            .write(vec![
+                op("1"),
+                LsnOp {
+                    position: Some(pg2osync_core::position::Position::from_bytes(b"2")),
+                    op: DocumentOp::DeleteChildren {
+                        index: "orders-alias".into(),
+                        field: "items".into(),
+                        parent_name: "order_id".into(),
+                        parent_id: "1".into(),
+                        version: Some(11),
+                    },
+                },
+                LsnOp {
+                    position: Some(pg2osync_core::position::Position::from_bytes(b"3")),
+                    op: DocumentOp::Upsert {
+                        index: "index-b".into(),
+                        id: "3".into(),
+                        alias: None,
+                        routing: None,
+                        doc: json!({"id": "3"}),
+                        version: Some(12),
+                        pipeline: None,
+                    },
+                },
+            ])
+            .await
+            .expect("must return rejection before running cascade");
+        assert_eq!(ack3.rejected.len(), 1);
+        assert_eq!(seen3.lock().unwrap().len(), 1, "cascade must not run");
+        assert_eq!(
+            *claimed3.lock().unwrap(),
+            vec![vec!["orders-alias".to_string()]],
+            "must claim only the run before the cascade, never index-b"
+        );
     }
 }

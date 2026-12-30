@@ -3,6 +3,107 @@
 //! Library crates return these typed errors; only the binary converts them
 //! into exit codes and human-readable diagnostics via anyhow.
 
+/// Structured cause when the engine, sink, or lease deliberately stops the
+/// pipeline so the supervisor halts immediately instead of retrying or
+/// starting a new initial load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaltReason {
+    PermanentRejection {
+        index: String,
+        doc_id: String,
+        reason: String,
+        policy: String,
+    },
+    QuarantineLimitReached {
+        quarantined: u64,
+        max_rejects: u64,
+        index: String,
+        doc_id: String,
+        reason: String,
+        policy: String,
+    },
+    QuarantineWriteFailed {
+        count: usize,
+        index: String,
+        doc_id: String,
+        reason: String,
+        error: String,
+        policy: String,
+    },
+    QuarantineReadFailed {
+        error: String,
+        policy: String,
+    },
+    SinkTaskFailed {
+        error: String,
+    },
+    EngineTaskFailed {
+        error: String,
+    },
+    RowMapping {
+        error: String,
+    },
+    LeaseLost {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for HaltReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermanentRejection {
+                index,
+                doc_id,
+                reason,
+                policy,
+            } => write!(
+                f,
+                "permanent rejection for {index}/{doc_id}: {reason} \
+                 (on_permanent_rejection = \"{policy}\"; set on_permanent_rejection = \
+                 \"quarantine\" to record it and carry on)"
+            ),
+            Self::QuarantineLimitReached {
+                quarantined,
+                max_rejects,
+                index,
+                doc_id,
+                reason,
+                policy,
+            } => write!(
+                f,
+                "quarantine limit reached ({quarantined}/{max_rejects}) on permanent rejection \
+                 for {index}/{doc_id}: {reason} (on_permanent_rejection = \"{policy}\"; fix the \
+                 mapping and run `pg2osync rejects --replay`)"
+            ),
+            Self::QuarantineWriteFailed {
+                count,
+                index,
+                doc_id,
+                reason,
+                error,
+                policy,
+            } => write!(
+                f,
+                "{count} document(s) were refused and could not be quarantined (first: \
+                 {index}/{doc_id}: {reason}): {error} (on_permanent_rejection = \"{policy}\")"
+            ),
+            Self::QuarantineReadFailed { error, policy } => write!(
+                f,
+                "cannot read the quarantine store to enforce max_rejects: {error} \
+                 (on_permanent_rejection = \"{policy}\")"
+            ),
+            Self::SinkTaskFailed { error } => {
+                write!(f, "sink task did not finish: {error}")
+            }
+            Self::EngineTaskFailed { error } => {
+                write!(f, "engine task did not finish: {error}")
+            }
+            Self::RowMapping { error } => write!(f, "{error}"),
+            Self::LeaseLost { reason } => write!(f, "{reason}"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("source error: {0}")]
@@ -23,6 +124,33 @@ pub enum CoreError {
     #[error("sink authentication error: {0}")]
     SinkAuth(String),
 
+    /// Deliberate halt (permanent rejection, quarantine limit or store failure,
+    /// deterministic row-mapping error, lost lease, or crashed pipeline task).
+    /// Retrying would repeat the same failure and re-read the source.
+    #[error("{0}")]
+    Halted(Box<HaltReason>),
+
     #[error("{0}")]
     Other(String),
+}
+
+impl CoreError {
+    /// Wrap a deliberate halt reason without inflating every `Result<_, CoreError>`.
+    pub fn halted(reason: HaltReason) -> Self {
+        Self::Halted(Box::new(reason))
+    }
+
+    /// The structured halt reason, when this error is a deliberate halt.
+    pub fn halt_reason(&self) -> Option<&HaltReason> {
+        match self {
+            Self::Halted(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Whether this error is a deliberate halt that must stop immediately
+    /// without retrying or starting a new initial load.
+    pub fn is_halt(&self) -> bool {
+        matches!(self, Self::Halted(_))
+    }
 }

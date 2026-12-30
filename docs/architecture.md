@@ -174,12 +174,14 @@ Two numbers come from the source's side, never from the engine:
   are not indexed yet — the classic way CDC pipelines lose data on
   crash-restart.
 - **Written or recorded, before acknowledged.** A document the target refuses
-  permanently stops the pipeline by default. Where `on_permanent_rejection =
+  permanently halts the source immediately by default (no retry, no reload; in a
+  single-source process it exits non-zero with the index, id, target error and
+  `on_permanent_rejection`). Where `on_permanent_rejection =
   "quarantine"` is set it is written to a hidden `.pg2osync_rejects` index
-  *before* its batch's position is acknowledged, and a failure to record it halts
-  instead — so the position can never sit past a document that was neither
-  written nor kept. Dead-lettering while the offset advances regardless is how
-  other pipelines lose the document.
+  *before* its batch's position is acknowledged, and a permanent failure to
+  record it halts instead — so the position can never sit past a document that
+  was neither written nor kept. Dead-lettering while the offset advances
+  regardless is how other pipelines lose the document.
 - **Ordering** is guaranteed per row. Across tables there is none, as with any
   CDC system without global serialization.
 - **TRUNCATE** clears the target index, ordered against pending writes.

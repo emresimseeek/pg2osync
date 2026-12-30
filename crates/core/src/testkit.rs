@@ -318,7 +318,12 @@ impl SinkTestHarness {
             },
             self.upsert("kit-after", 602),
         ];
-        let ack = sink.write(batch).await?;
+        // partial_batch exercises the quarantine/partial-write contract where
+        // valid siblings commit and the batch reports its highest position.
+        sink.set_halt_on_rejection(false);
+        let ack = sink.write(batch).await;
+        sink.set_halt_on_rejection(true);
+        let ack = ack?;
         if ack.rejected.len() != 1 {
             return fail(format!(
                 "a batch with one unacceptable document reported {} rejections",

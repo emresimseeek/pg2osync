@@ -1684,6 +1684,9 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     fn set_auth_error_observer(&self, observer: pg2osync_core::sink::AuthErrorObserver) {
         self.inner.set_auth_error_observer(observer);
     }
+    fn set_halt_on_rejection(&self, halt: bool) {
+        self.inner.set_halt_on_rejection(halt);
+    }
     async fn quarantine(
         &self,
         rejections: &[pg2osync_core::sink::Rejection],

@@ -428,9 +428,10 @@ gate a write.
 | `child row carries NULL <fk>` | Child table lacks `REPLICA IDENTITY FULL` | Set it; a delete without the key cannot find its parent |
 | `row of … carries NULL <fk>; cannot locate the … row it is nested in` | A second-level table lacks `REPLICA IDENTITY FULL` | Set it on that table too; see [below](#nested-children-and-replica-identity) |
 | `… and the levels below can embed … nested objects in one document` | A section with a second level allows more than 10,000 nested objects per document, counting every collection together, or a level is unbounded | Cap each level, or index the subtree on its own with a join field; every changed row below the root rewrites the whole document |
-| `halting pipeline: permanent rejection …` | The target refuses the document (usually a mapping conflict) | Fix the mapping or exclude the column; the retry then gets through. Or quarantine it — see below |
-| `halting pipeline: … reached the max_rejects limit` | Enough documents were refused that it is systematic | Fix the mapping, then `pg2osync rejects --replay` |
-| `… were refused and could not be quarantined` | The quarantine store is unwritable | The batch is unacknowledged, so nothing is lost. Fix target access and restart |
+| `halting pipeline: permanent rejection …` | The target refuses the document (usually a mapping conflict) | The source halts immediately (no retry, no reload). Fix the mapping or exclude the column, then restart — or set `on_permanent_rejection = "quarantine"` |
+| `halting pipeline: … reached the max_rejects limit` | Enough documents were refused that it is systematic | The source halts immediately. Fix the mapping, then `pg2osync rejects --replay` and restart |
+| `… were refused and could not be quarantined` | The quarantine store is unwritable (non-transient failure) | The batch is unacknowledged and the source halts immediately. Fix target access and restart |
+| `cannot read the quarantine store, so its limit cannot be honoured` | Reading `.pg2osync_rejects` failed permanently at startup | The source halts immediately. Fix target access and restart |
 | `binlog_format is "STATEMENT"` | MySQL not row-based | `binlog_format = ROW` in `my.cnf`, restart |
 | `server switched to 'caching_sha2_password'` | MySQL user's auth plugin | Recreate the user with `mysql_native_password` |
 | `bogus data in log event` | Resuming at an invalid binlog offset | Delete the checkpoint document to force a fresh initial load |
@@ -439,10 +440,23 @@ gate a write.
 | `[…] … changed from … to …; … restart to change it` | SIGHUP found a change a running pipeline cannot take | The rest of the reload still applied. See [Reloading](configuration.md#reloading) for which class it is and whether the answer is a restart, a re-snapshot or a re-index |
 
 A permanent rejection stops the pipeline on purpose: skipping the document would
-be silent data loss, and every batch after it would widen the divergence. It stops
-by making no progress rather than by exiting — the attempt fails and is retried
-like any other, so the position never passes the document and fixing the mapping
-lets the next attempt through without a restart.
+be silent data loss, and every batch after it would widen the divergence. Under
+`on_permanent_rejection = "halt"` (the default), the source halts immediately
+without retrying or starting a new initial load; the final error names the
+index, document id, target error and `on_permanent_rejection`. In a multi-source
+process the other sources keep running and the halted source reports
+`pg2osync_source_state{state="halted"} = 1` (`/readyz` and `/healthz/<name>`
+return `503`); in a single-source process (or once every source halts) the
+process exits `1`.
+
+A restart keeps the current generation and resumes from the last completed
+table/wave cursor (PostgreSQL) or chunk key cursor (MySQL), so only the
+unfinished wave or chunk containing the refused document is read again. On
+PostgreSQL, tables whose initial load has not finished yet (generation `0` with
+no table marked loaded, or an active recovery generation) are not treated as
+newly re-added if a concurrent WAL row or shared index already wrote to them.
+Transient sink errors (`429`/`5xx`, connection resets), transient quarantine
+store errors and `401`/`403` authentication errors remain retryable with backoff.
 
 ### Carrying on past one refused document
 
