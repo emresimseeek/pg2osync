@@ -119,26 +119,45 @@ pub async fn run_with_hooks(
     // same channel: a mark only has to be increasing, and a single sequence
     // keeps the wait condition a comparison.
     let marks = &scope.marks;
-    let write_manifest = scope.resumable && scope.only.is_none();
+    let use_manifest = scope.resumable;
     let configured_names: Vec<String> = tables.iter().map(|(s, t)| format!("{s}.{t}")).collect();
     let manifest_key = load_manifest_key(stream);
-    let mut manifest = if write_manifest {
+    let mut manifest = if use_manifest {
         let existing = sink
             .read_state(&manifest_key)
             .await?
             .as_ref()
             .and_then(LoadManifest::from_doc);
-        let (next, changed) = match existing {
-            Some(prev) => {
-                let (m, _, changed) = prev.reconcile(&configured_names, None);
-                (m, changed)
+        if scope.only.is_some() {
+            let prev = existing.ok_or_else(|| {
+                MySqlError::Config(
+                    "load manifest is missing for an added table; reconcile it before loading"
+                        .into(),
+                )
+            })?;
+            Some(prev)
+        } else {
+            let (next, changed) = match existing {
+                Some(prev) => {
+                    let (m, _, changed) =
+                        prev.reconcile_with_anchor(&configured_names, None, scope.anchor.clone());
+                    (m, changed)
+                }
+                None => (
+                    LoadManifest::new_for_tables_from(
+                        &configured_names,
+                        1,
+                        None,
+                        scope.anchor.clone(),
+                    ),
+                    true,
+                ),
+            };
+            if changed {
+                sink.write_state(&manifest_key, &next.to_doc()).await?;
             }
-            None => (LoadManifest::new_for_tables(&configured_names, None), true),
-        };
-        if changed {
-            sink.write_state(&manifest_key, &next.to_doc()).await?;
+            Some(next)
         }
-        Some(next)
     } else {
         None
     };
@@ -148,9 +167,13 @@ pub async fn run_with_hooks(
         if !scope.covers(&qualified) {
             continue;
         }
-        if let Some(m) = &manifest
-            && m.is_table_loaded(&qualified)
-        {
+        let sweep_border = manifest
+            .as_ref()
+            .and_then(|m| m.table_sweep_border(&qualified));
+        let table_loaded = manifest
+            .as_ref()
+            .is_some_and(|m| m.is_table_loaded(&qualified));
+        if table_loaded && sweep_border.is_none() {
             tracing::info!(target: "pg2osync::load",
                 "{qualified} is marked loaded in the manifest; skipping");
             continue;
@@ -159,9 +182,11 @@ pub async fn run_with_hooks(
             Some(m) => m.table_generation(&qualified),
             None => scope.generation,
         };
-        let sweep_border = manifest
+        let expected_anchor: Option<String> = manifest
             .as_ref()
-            .and_then(|m| m.table_sweep_border(&qualified));
+            .and_then(|m| m.table_anchor(&qualified))
+            .map(str::to_string)
+            .or_else(|| scope.anchor.clone());
         let progress_key = load_progress_key_gen(stream, &qualified, table_gen);
         let resolved = catalog::table_schema(
             conn,
@@ -180,20 +205,35 @@ pub async fn run_with_hooks(
             .unwrap_or_default();
         let held_back = !specs.is_empty() || !agg_specs.is_empty();
 
-        let stored = if scope.resumable {
-            sink.read_state(&progress_key)
+        let stored = if scope.resumable && !table_loaded {
+            let raw = sink
+                .read_state(&progress_key)
                 .await?
                 .as_ref()
-                .and_then(LoadProgress::from_doc)
+                .and_then(LoadProgress::from_doc);
+            match raw {
+                Some(p)
+                    if expected_anchor.is_some()
+                        && p.anchor.as_deref() != expected_anchor.as_deref() =>
+                {
+                    tracing::warn!(target: "pg2osync::load",
+                        "ignoring load progress {progress_key} for {qualified}: \
+                         stored anchor {:?} does not match current load anchor {:?}",
+                        p.anchor, expected_anchor);
+                    None
+                }
+                other => other,
+            }
         } else {
             None
         };
-        let chunks_already_done = write_manifest && stored.as_ref().is_some_and(|p| p.finished);
+        let chunks_already_done =
+            table_loaded || (use_manifest && stored.as_ref().is_some_and(|p| p.finished));
         let mut cursor: Option<Vec<String>> = match stored {
             // Only the manifest can skip a table in manifest mode; a finished
             // progress doc for the current generation only means chunk reading
             // completed before the sweep/manifest update finished.
-            Some(p) if p.finished && !write_manifest => {
+            Some(p) if p.finished && !use_manifest => {
                 tracing::info!(target: "pg2osync::load",
                     "{qualified} was fully loaded by an earlier run; skipping");
                 continue;
@@ -354,6 +394,7 @@ pub async fn run_with_hooks(
                     let progress = LoadProgress {
                         cursor: LoadCursor::After(cursor.clone().unwrap_or_default()),
                         finished,
+                        anchor: expected_anchor.clone(),
                     };
                     sink.write_state(&progress_key, &progress.to_doc()).await?;
                 }
@@ -362,19 +403,37 @@ pub async fn run_with_hooks(
                 }
             }
         }
-        if let Some(border) = sweep_border
-            && let Some(index) = scope.sweep_indices.get(&qualified)
-        {
-            let deleted = sweep_stale_below(sink, index, border).await?;
-            if deleted > 0 {
-                tracing::info!(target: "pg2osync::load",
-                    "swept {deleted} stale document(s) from {index} below version {border}");
+        let mut sweep_blocked_reason: Option<(u64, String)> = None;
+        if let Some(border) = sweep_border {
+            if let Some(index) = scope.sweep_indices.get(&qualified) {
+                let deleted = sweep_stale_below(sink, index, border).await?;
+                if deleted > 0 {
+                    tracing::info!(target: "pg2osync::load",
+                        "swept {deleted} stale document(s) from {index} below version {border}");
+                }
+            } else {
+                let reason = format!(
+                    "index for {qualified} is shared or templated; cannot sweep stale \
+                     documents below version {border} without risking other tables' documents"
+                );
+                tracing::error!(target: "pg2osync::load",
+                    "sweep blocked for {qualified} (border={border}): {reason}");
+                sweep_blocked_reason = Some((border, reason));
             }
         }
         // Single authoritative completion write: mark only this table loaded at
-        // its generation after chunks are durable and any sweep finished.
+        // its generation after chunks are durable. If the sweep is blocked by a
+        // shared or templated index, keep the sweep debt recorded instead of
+        // silently clearing it.
         if let Some(m) = manifest.as_mut() {
-            m.mark_table_loaded(&qualified, table_gen);
+            match sweep_blocked_reason {
+                Some((border, reason)) => {
+                    m.mark_table_loaded_sweep_blocked(&qualified, table_gen, border, reason);
+                }
+                None => {
+                    m.mark_table_loaded(&qualified, table_gen);
+                }
+            }
             sink.write_state(&manifest_key, &m.to_doc()).await?;
         }
         if scope.resumable

@@ -3598,28 +3598,36 @@ async fn prepare_fresh_mysql_load(
     sink: &dyn Sink,
     stream_id: &StreamId,
     tables: &[String],
+    anchor: Option<String>,
 ) -> Result<()> {
-    // Clearing stale progress must succeed before persisting the new binlog
-    // coordinate; otherwise an old cursor would pair with a newer coordinate
-    // and silently lose changes written between the two.
+    // Clearing stale legacy progress must succeed before persisting the new
+    // binlog coordinate; otherwise an old cursor would pair with a newer
+    // coordinate and silently lose changes written between the two.
     for table in tables {
         let key = pg2osync_core::load::load_progress_key(stream_id, table);
         sink.clear_state(&key)
             .await
             .with_context(|| format!("could not discard stale load progress {key}"))?;
     }
-    write_mysql_load_manifest(sink, stream_id, tables).await
+    // Pick a generation strictly above every generation recorded in any prior
+    // manifest or surviving `-g<N>` progress key so a lost checkpoint never
+    // reuses a stale cursor.
+    let start_gen = pg2osync_core::load::next_fresh_generation(sink, stream_id).await?;
+    write_mysql_load_manifest(sink, stream_id, tables, start_gen, anchor).await
 }
 
 async fn write_mysql_load_manifest(
     sink: &dyn Sink,
     stream_id: &StreamId,
     tables: &[String],
+    start_gen: u64,
+    anchor: Option<String>,
 ) -> Result<()> {
     let mut planned = tables.to_vec();
     planned.sort();
     planned.dedup();
-    let manifest = pg2osync_core::load::LoadManifest::new_for_tables(&planned, None);
+    let manifest =
+        pg2osync_core::load::LoadManifest::new_for_tables_from(&planned, start_gen, None, anchor);
     sink.write_state(
         &pg2osync_core::load::load_manifest_key(stream_id),
         &manifest.to_doc(),
@@ -3629,7 +3637,7 @@ async fn write_mysql_load_manifest(
 }
 
 /// Reconcile the durable MySQL `LoadManifest` with the current configuration
-/// before streaming starts.
+/// before streaming starts or a hot reload changes the table list.
 ///
 /// Returns `(pending_tables, from_v201_without_manifest, keep_target_searchable)`.
 async fn reconcile_mysql_load_manifest(
@@ -3637,6 +3645,7 @@ async fn reconcile_mysql_load_manifest(
     stream_id: &StreamId,
     configured: &[String],
     current_border: Option<u64>,
+    anchor_for_new: Option<String>,
 ) -> Result<(Vec<String>, bool, bool)> {
     let key = pg2osync_core::load::load_manifest_key(stream_id);
     let existing = sink
@@ -3649,14 +3658,21 @@ async fn reconcile_mysql_load_manifest(
             let mut planned = configured.to_vec();
             planned.sort();
             planned.dedup();
-            let manifest =
-                pg2osync_core::load::LoadManifest::new_for_tables(&planned, current_border);
+            let start_gen = pg2osync_core::load::next_fresh_generation(sink, stream_id).await?;
+            // Upgrading from 2.0.1 runs versioned writes only with no sweep.
+            let manifest = pg2osync_core::load::LoadManifest::new_for_tables_from(
+                &planned,
+                start_gen,
+                None,
+                anchor_for_new,
+            );
             sink.write_state(&key, &manifest.to_doc()).await?;
             Ok((planned, true, true))
         }
         Some(prev) => {
             let was_finished = prev.finished;
-            let (next, pending, changed) = prev.reconcile(configured, current_border);
+            let (next, pending, changed) =
+                prev.reconcile_with_anchor(configured, current_border, anchor_for_new);
             if changed {
                 sink.write_state(&key, &next.to_doc()).await?;
             }
@@ -3783,8 +3799,10 @@ async fn attempt_mysql(
     // replays anything a chunk missed or read stale onto an idempotent write.
     // That, not a snapshot, is what makes chunked reads correct.
     let mut reload_on_live_target = false;
+    let load_anchor: Option<String>;
     let (start_file, start_pos) = match &resume {
         Some((file, pos)) => {
+            let anchor = Some(format!("{file}@{pos}"));
             let has_manifest = sink
                 .read_state(&pg2osync_core::load::load_manifest_key(&stream_id))
                 .await?
@@ -3794,7 +3812,10 @@ async fn attempt_mysql(
                 pg2osync_core::load::LoadPlan::Full { .. }
                     | pg2osync_core::load::LoadPlan::Tables { .. }
             );
-            let sweep_border = if !has_manifest || missing_in_manifest {
+            // Upgrading from 2.0.1 (no manifest) uses versioned writes only with
+            // no sweep. Only tables added/returned after a manifest exists get
+            // a sweep border.
+            let sweep_border = if has_manifest && missing_in_manifest {
                 let (cur_file, cur_pos) = mysql_catalog::master_position(&mut admin).await?;
                 Some(mysql_catalog::version(base, &cur_file, cur_pos))
             } else {
@@ -3805,15 +3826,17 @@ async fn attempt_mysql(
                 &stream_id,
                 &synced_tables,
                 sweep_border,
+                anchor.clone(),
             )
             .await?;
             reload_on_live_target = keep_searchable;
+            load_anchor = anchor;
             if from_v201 {
                 tracing::warn!(target: "pg2osync::run",
                     "upgrading from a 2.0.1 checkpoint with no load manifest; cannot prove \
                      the initial load completed, so reloading table(s) [{}] once \
-                     (older rows will not overwrite newer streamed writes, the target stays \
-                     searchable, and rows removed before this start will be swept)",
+                     (versioned writes only, older rows will not overwrite newer streamed writes, \
+                     the target stays searchable, and no existing documents are deleted)",
                     pending.join(", "));
             }
             tracing::info!(target: "pg2osync::run",
@@ -3840,11 +3863,6 @@ async fn attempt_mysql(
                     "an unfinished load has no checkpoint to resume its stream from, \
                      so it starts over rather than leaving a gap behind its cursor");
             }
-            // Clearing stale per-table progress and writing the unfinished load
-            // manifest must succeed before reading/persisting the new binlog
-            // coordinate; otherwise an old cursor would pair with a newer
-            // coordinate and silently lose changes written between the two.
-            prepare_fresh_mysql_load(sink.as_ref(), &stream_id, &synced_tables).await?;
             // Read before the coordinate on purpose: it is the GTID form of
             // "everything that predates this stream", and taking it first can
             // only leave a transaction out, which costs a replay rather than a
@@ -3852,6 +3870,15 @@ async fn attempt_mysql(
             // server ever wrote.
             gtid_baseline = mysql_catalog::gtid_baseline(&mut admin, gtid_support).await;
             let (file, pos) = mysql_catalog::master_position(&mut admin).await?;
+            let anchor = Some(format!("{file}@{pos}"));
+            // Clearing stale per-table progress and writing the unfinished load
+            // manifest (with a generation above all prior manifest and progress
+            // keys and anchored to this position) must succeed before persisting
+            // the new binlog coordinate; otherwise an old cursor would pair with
+            // a newer coordinate and silently lose changes written between the two.
+            prepare_fresh_mysql_load(sink.as_ref(), &stream_id, &synced_tables, anchor.clone())
+                .await?;
+            load_anchor = anchor;
             // PostgreSQL keeps this coordinate in the slot, which survives
             // whether or not a checkpoint was ever written. MySQL has nowhere
             // else to put it, so it is persisted here, before the first chunk:
@@ -3967,7 +3994,8 @@ async fn attempt_mysql(
             let scope = scope
                 .with_marks(marks.clone())
                 .with_table_filters(table_filters(cfg)?)
-                .with_sweep_indices(sweep_indices);
+                .with_sweep_indices(sweep_indices)
+                .with_anchor(load_anchor.clone());
             // as on PostgreSQL: the stream is already running, and the state
             // says a whole table has still to arrive
             load_metrics.set_state(SourceState::Loading);
@@ -4494,20 +4522,20 @@ async fn remove_table_postgres(
     index: &str,
     file: &AppConfig,
 ) -> Result<()> {
-    let (schema, name) = split_qualified(table);
-    deps.live.tables.remove(schema, name);
-    deps.live.adopt(file)?;
-    if let Err(e) = crate::recovery::record_table_removed(
+    // Persist the removal durably BEFORE dropping the table from the live
+    // stream filter, so a restart or failed write never leaves stream-state
+    // claiming the removed table is still loaded.
+    crate::recovery::record_table_removed(
         deps.sink.as_ref(),
         &deps.stream_id,
         table,
         &deps.shared_state,
     )
     .await
-    {
-        tracing::warn!(target: "pg2osync::reload",
-            "could not drop {table} from stream-state: {e}");
-    }
+    .with_context(|| format!("could not drop {table} from stream-state"))?;
+    let (schema, name) = split_qualified(table);
+    deps.live.tables.remove(schema, name);
+    deps.live.adopt(file)?;
     tracing::info!(target: "pg2osync::reload",
         "{table} is no longer synced; index {index:?} is left exactly as it is — nothing here \
          deletes documents");
@@ -4555,6 +4583,20 @@ fn mysql_sections(deps: MySqlSections) -> Option<crate::reload::ApplySection> {
             match edit {
                 crate::reload::SectionEdit::Add(key) => add_table_mysql(&deps, &key, &file).await,
                 crate::reload::SectionEdit::Remove { table, index, .. } => {
+                    // Durably drop the table from the load manifest BEFORE the
+                    // stream continues without it, using the same reconcile
+                    // helper as startup.
+                    let configured: Vec<String> =
+                        file.sync.values().map(|t| t.table.clone()).collect();
+                    reconcile_mysql_load_manifest(
+                        deps.sink.as_ref(),
+                        &deps.stream_id,
+                        &configured,
+                        None,
+                        None,
+                    )
+                    .await
+                    .with_context(|| format!("could not drop {table} from load manifest"))?;
                     let (schema, name) = split_qualified(&table);
                     deps.live.tables.remove(schema, name);
                     deps.live.adopt(&file)?;
@@ -4593,6 +4635,26 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
     pg2osync_source_mysql::catalog::table_schema(&mut conn, schema, table, tbl.append_only).await?;
     deps.sink.ensure_ready(&index_specs(&one)?).await?;
 
+    // Durably record the new generation, sweep border, and anchor in the load
+    // manifest BEFORE adopting the table or reading its first chunk, using the
+    // same reconcile helper as startup.
+    let configured: Vec<String> = file.sync.values().map(|t| t.table.clone()).collect();
+    let (cur_file, cur_pos) = pg2osync_source_mysql::catalog::master_position(&mut conn).await?;
+    let base = deps.version_base.load(Ordering::Relaxed);
+    let sweep_border = Some(pg2osync_source_mysql::catalog::version(
+        base, &cur_file, cur_pos,
+    ));
+    let anchor = Some(format!("{cur_file}@{cur_pos}"));
+    reconcile_mysql_load_manifest(
+        deps.sink.as_ref(),
+        &deps.stream_id,
+        &configured,
+        sweep_border,
+        anchor.clone(),
+    )
+    .await
+    .with_context(|| format!("could not record {} in load manifest", tbl.table))?;
+
     deps.live
         .tables
         .add(schema, table, Vec::new(), tbl.append_only);
@@ -4622,10 +4684,12 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
         load.done,
         &pg2osync_core::load::LoadScope::added_table(&tbl.table)
             .with_marks(load.marks.clone())
-            .with_table_filters(table_filters(&one)?),
+            .with_table_filters(table_filters(&one)?)
+            .with_anchor(anchor)
+            .with_sweep_indices(exclusive_mysql_sweep_indices(file)),
         &HashMap::new(),
         &HashMap::new(),
-        deps.version_base.load(Ordering::Relaxed),
+        base,
         &append_only,
         file.engine.load_max_rows_per_sec,
     )
@@ -6914,9 +6978,15 @@ parent = "{element}"
                 // Case 1: table 1 finished, table 2 failed in chunk 0 before
                 // sink.write_state ran.
                 let sink = MemoryStateSink::new();
-                write_mysql_load_manifest(&sink, &stream_id, &tables)
-                    .await
-                    .unwrap();
+                write_mysql_load_manifest(
+                    &sink,
+                    &stream_id,
+                    &tables,
+                    1,
+                    Some("mysql-bin.000001@154".into()),
+                )
+                .await
+                .unwrap();
                 sink.write_checkpoint(&first_mysql_checkpoint(
                     &stream_id,
                     "mysql-bin.000001",
@@ -6931,6 +7001,7 @@ parent = "{element}"
                     &LoadProgress {
                         cursor: LoadCursor::After(vec!["10".into()]),
                         finished: true,
+                        anchor: None,
                     }
                     .to_doc(),
                 )
@@ -6949,9 +7020,15 @@ parent = "{element}"
                 // Case 2: table 1 itself failed in chunk 0 before any progress
                 // document existed.
                 let sink_t1 = MemoryStateSink::new();
-                write_mysql_load_manifest(&sink_t1, &stream_id, &tables)
-                    .await
-                    .unwrap();
+                write_mysql_load_manifest(
+                    &sink_t1,
+                    &stream_id,
+                    &tables,
+                    1,
+                    Some("mysql-bin.000001@154".into()),
+                )
+                .await
+                .unwrap();
                 sink_t1
                     .write_checkpoint(&first_mysql_checkpoint(
                         &stream_id,
@@ -6976,7 +7053,7 @@ parent = "{element}"
         let two = vec!["db.a".to_string(), "db.b".to_string()];
         // Crash between writing the manifest and writing first_mysql_checkpoint.
         let between = MemoryStateSink::new();
-        write_mysql_load_manifest(&between, &stream_id, &two)
+        write_mysql_load_manifest(&between, &stream_id, &two, 1, None)
             .await
             .unwrap();
         assert_eq!(
@@ -7003,6 +7080,7 @@ parent = "{element}"
                 &LoadProgress {
                     cursor: LoadCursor::After(vec!["10".into()]),
                     finished: true,
+                    anchor: None,
                 }
                 .to_doc(),
             )
@@ -7038,9 +7116,9 @@ parent = "{element}"
             LoadPlan::Full { generation: 0 }
         );
         // After reconcile persists the manifest and the reload finishes, no later
-        // restart reloads again.
+        // restart reloads again. On 2.0.1 upgrades no sweep_border is set.
         let (pending, from_v201, keep_searchable) =
-            reconcile_mysql_load_manifest(&legacy_clean, &stream_id, &two, Some(100))
+            reconcile_mysql_load_manifest(&legacy_clean, &stream_id, &two, None, None)
                 .await
                 .unwrap();
         assert!(from_v201);
@@ -7055,6 +7133,7 @@ parent = "{element}"
         )
         .unwrap();
         for t in &two {
+            assert_eq!(loaded_manifest.table_sweep_border(t), None);
             let g = loaded_manifest.table_generation(t);
             loaded_manifest.mark_table_loaded(t, g);
         }
@@ -7077,6 +7156,7 @@ parent = "{element}"
                 &LoadProgress {
                     cursor: LoadCursor::After(vec!["10".into()]),
                     finished: true,
+                    anchor: None,
                 }
                 .to_doc(),
             )
@@ -7100,7 +7180,7 @@ parent = "{element}"
         let mut sink = MemoryStateSink::new();
         sink.fail_clear = true;
         let tables = vec!["db.a".to_string(), "db.b".to_string()];
-        let err = prepare_fresh_mysql_load(&sink, &stream_id, &tables)
+        let err = prepare_fresh_mysql_load(&sink, &stream_id, &tables, None)
             .await
             .expect_err("failed clear_state must abort fresh load setup");
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
@@ -7111,5 +7191,49 @@ parent = "{element}"
                 .is_none(),
             "manifest must not be written when clearing stale progress failed"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_fresh_mysql_load_picks_gen_above_existing_progress_keys() {
+        use pg2osync_core::load::{LoadCursor, LoadManifest, LoadProgress, load_manifest_key};
+        let stream_id = StreamId {
+            source: "mysql".into(),
+            stream: "srv1".into(),
+            publication: "binlog".into(),
+        };
+        let sink = MemoryStateSink::new();
+        let old_key = pg2osync_core::load::load_progress_key_gen(&stream_id, "db.a", 3);
+        sink.write_state(
+            &old_key,
+            &LoadProgress {
+                cursor: LoadCursor::After(vec!["50".into()]),
+                finished: false,
+                anchor: Some("mysql-bin.000001@100".into()),
+            }
+            .to_doc(),
+        )
+        .await
+        .unwrap();
+        let tables = vec!["db.a".to_string(), "db.b".to_string()];
+        prepare_fresh_mysql_load(
+            &sink,
+            &stream_id,
+            &tables,
+            Some("mysql-bin.000002@200".into()),
+        )
+        .await
+        .unwrap();
+        let m = LoadManifest::from_doc(
+            &sink
+                .read_state(&load_manifest_key(&stream_id))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(m.table_generation("db.a") > 3);
+        assert!(m.table_generation("db.b") > 3);
+        assert_eq!(m.table_anchor("db.a"), Some("mysql-bin.000002@200"));
+        assert_eq!(m.table_anchor("db.b"), Some("mysql-bin.000002@200"));
     }
 }

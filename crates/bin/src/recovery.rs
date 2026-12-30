@@ -1346,6 +1346,7 @@ mod tests {
                     done: 0,
                 },
                 finished: false,
+                anchor: None,
             };
             sink.write_state(&cursor_key, &cur0.to_doc()).await?;
             let batch: Vec<LsnOp> = rows
@@ -1372,6 +1373,7 @@ mod tests {
                     done: 2,
                 },
                 finished: false,
+                anchor: None,
             };
             sink.write_state(&cursor_key, &cur1.to_doc()).await?;
             sink.clear_state(&cursor_key).await?;
@@ -2822,6 +2824,7 @@ mod tests {
                 done: 1,
             },
             finished: false,
+            anchor: None,
         };
         tgt.write_state(
             &load_progress_key_gen(&sid(), "public.extra", 0),

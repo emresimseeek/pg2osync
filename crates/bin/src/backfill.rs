@@ -591,6 +591,7 @@ pub(crate) async fn run_guarded(
                         done: 0,
                     },
                     finished: false,
+                    anchor: None,
                 };
                 if scope.resumable {
                     sink.write_state(&progress_key, &progress.to_doc()).await?;

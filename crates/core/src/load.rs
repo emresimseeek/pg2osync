@@ -15,6 +15,10 @@ pub struct LoadProgress {
     /// Set once the whole table is written, so a restart skips it without
     /// having to compare counts.
     pub finished: bool,
+    /// Position of the load run this cursor belongs to (e.g. `binlog.000003@154`).
+    /// When the caller expects a different anchor, this cursor is ignored so a
+    /// stale cursor can never pair with a newer stream coordinate.
+    pub anchor: Option<String>,
 }
 
 /// How a loader says where it got to, which follows how it cuts the table.
@@ -46,6 +50,9 @@ impl LoadProgress {
             LoadCursor::After(key) => json!({ "after": key }),
         };
         doc["finished"] = Value::Bool(self.finished);
+        if let Some(anchor) = &self.anchor {
+            doc["anchor"] = Value::String(anchor.clone());
+        }
         doc
     }
 
@@ -53,6 +60,10 @@ impl LoadProgress {
     /// by the caller, which costs a reload and never a gap.
     pub fn from_doc(src: &Value) -> Option<Self> {
         let finished = src["finished"].as_bool()?;
+        let anchor = src
+            .get("anchor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         // `after` distinguishes the two shapes, so documents written before
         // there was more than one still read back correctly
         let cursor = match src.get("after") {
@@ -62,7 +73,11 @@ impl LoadProgress {
                 done: src["done"].as_u64()? as usize,
             },
         };
-        Some(Self { cursor, finished })
+        Some(Self {
+            cursor,
+            finished,
+            anchor,
+        })
     }
 }
 
@@ -78,42 +93,52 @@ fn strings(src: &Value) -> Option<Vec<String>> {
 pub struct LoadTableState {
     /// Generation scoping this table's per-table progress document.
     pub generation: u64,
-    /// True ONLY after this table's final chunk was durably written and any
-    /// required `sweep_border` sweep completed.
+    /// True after this table's final chunk was durably written. A table with
+    /// `loaded == true` and `sweep_border.is_some()` is loaded but still owes
+    /// a blocked sweep (its rows are not reloaded on restart).
     pub loaded: bool,
     /// When set, documents in this table's target index with version strictly
-    /// below this border must be swept after loading so rows deleted before
-    /// the load (e.g. while removed or before a 2.0.1 upgrade) are removed.
+    /// below this border must be swept after loading so rows deleted while the
+    /// table was removed are removed. Left empty on 2.0.1 upgrades.
     pub sweep_border: Option<u64>,
+    /// Why a pending `sweep_border` could not run (for example, shared or
+    /// templated index). Kept until the conflict is cleared and the sweep runs.
+    pub sweep_blocked: Option<String>,
+    /// Position of the load run this table's progress cursor belongs to.
+    pub anchor: Option<String>,
 }
 
 // Single source of truth for initial-load completion (stored in
 // `.pg2osync_meta` under `load-manifest-<source>-<stream>`).
 //
-// Rule: a table counts as loaded ONLY when `table_states[table]` exists with
-// `loaded == true` and `sweep_border == None` for its current `generation`.
+// Rule: a table counts as loaded (rows do not need reloading) when
+// `table_states[table]` exists with `loaded == true` for its current
+// `generation`. If `sweep_border` is still set, the table is loaded but not
+// swept; the sweep debt stays recorded with `sweep_blocked` until it can run.
 // Per-table progress docs (`load-<source>-<stream>-<table>-g<table_gen>`) are
-// only resume cursors for ONE `(table, table_gen)` — they never prove a table
-// is loaded and are never read across generations.
+// only resume cursors for ONE `(table, table_gen, anchor)` — they never prove
+// a table is loaded and are never read across generations or anchors.
 //
 // Write order:
 //   1. Reconcile manifest against configured tables and persist BEFORE reading
 //      chunks or streaming: removed tables are dropped from `table_states` and
-//      `next_gen` advances; returning/new tables get a fresh `generation` with
-//      `loaded = false` (and `sweep_border` when reloading an existing index).
+//      `next_gen` advances; returning/new tables get a fresh `generation`
+//      above all existing manifest and progress-key generations, with
+//      `loaded = false`, optional `sweep_border`, and `anchor`.
 //   2. On a fresh start (no checkpoint), persist the manifest BEFORE writing
 //      the initial checkpoint coordinate.
 //   3. During each table's load, write chunk cursors under
-//      `load_progress_key_gen(stream, table, table_gen)` only AFTER the chunk
-//      is durably flushed (`load_done`).
-//   4. After a table's final chunk is durably flushed (and any `sweep_border`
-//      sweep finishes), set `loaded = true`, clear `sweep_border`, and persist
-//      the manifest.
+//      `load_progress_key_gen(stream, table, table_gen)` with `anchor` only
+//      AFTER the chunk is durably flushed (`load_done`).
+//   4. After a table's final chunk is durably flushed: if no sweep is owed or
+//      the sweep succeeds, set `loaded = true` and clear `sweep_border` /
+//      `sweep_blocked`; if the sweep is blocked (shared/templated index), set
+//      `loaded = true` and keep `sweep_border` + `sweep_blocked`.
 //   5. Optional cleanup: delete finished per-table progress docs. A failed
 //      cleanup cannot cause a reload or skip because step 4 governs.
-//   6. Removing a table drops it in step 1; when it comes back later it gets a
-//      strictly higher `generation` and `sweep_border`, so stale progress docs
-//      are ignored and rows deleted meanwhile are swept.
+//   6. Removing a table drops it in step 1 (also on SIGHUP before dropping it
+//      from the live filter); when it comes back later it gets a strictly
+//      higher `generation` and `sweep_border`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadManifest {
     pub tables: Vec<String>,
@@ -121,7 +146,8 @@ pub struct LoadManifest {
     /// Legacy global generation kept for backward compatibility with older docs.
     pub generation: u64,
     /// Next per-table generation to assign; monotonically increasing so a
-    /// removed-and-readded table never reuses an old progress key.
+    /// removed-and-readded table or fresh load after a lost checkpoint never
+    /// reuses an old progress key.
     pub next_gen: u64,
     /// Authoritative per-table load state keyed by qualified table name.
     pub table_states: std::collections::BTreeMap<String, LoadTableState>,
@@ -131,8 +157,19 @@ impl LoadManifest {
     /// Build a manifest for a fresh set of tables, giving each its own unique
     /// generation starting at `1`.
     pub fn new_for_tables(tables: &[String], sweep_border: Option<u64>) -> Self {
+        Self::new_for_tables_from(tables, 1, sweep_border, None)
+    }
+
+    /// Build a manifest for a fresh set of tables, giving each its own unique
+    /// generation starting at `start_gen.max(1)`.
+    pub fn new_for_tables_from(
+        tables: &[String],
+        start_gen: u64,
+        sweep_border: Option<u64>,
+        anchor: Option<String>,
+    ) -> Self {
         let mut table_states = std::collections::BTreeMap::new();
-        let mut next_gen = 1u64;
+        let mut next_gen = start_gen.max(1);
         for t in tables {
             if table_states.contains_key(t) {
                 continue;
@@ -143,6 +180,8 @@ impl LoadManifest {
                     generation: next_gen,
                     loaded: false,
                     sweep_border,
+                    sweep_blocked: None,
+                    anchor: anchor.clone(),
                 },
             );
             next_gen = next_gen.saturating_add(1);
@@ -169,6 +208,17 @@ impl LoadManifest {
         configured: &[String],
         sweep_border_for_new: Option<u64>,
     ) -> (Self, Vec<String>, bool) {
+        self.reconcile_with_anchor(configured, sweep_border_for_new, None)
+    }
+
+    /// Like [`Self::reconcile`], binding newly added tables' progress cursors
+    /// to `anchor_for_new`.
+    pub fn reconcile_with_anchor(
+        &self,
+        configured: &[String],
+        sweep_border_for_new: Option<u64>,
+        anchor_for_new: Option<String>,
+    ) -> (Self, Vec<String>, bool) {
         let mut next = self.clone();
         if next.table_states.is_empty() && !next.tables.is_empty() {
             for t in &next.tables {
@@ -178,6 +228,8 @@ impl LoadManifest {
                         generation: next.generation,
                         loaded: next.finished,
                         sweep_border: None,
+                        sweep_blocked: None,
+                        anchor: None,
                     },
                 );
             }
@@ -217,6 +269,8 @@ impl LoadManifest {
                     generation: table_gen,
                     loaded: false,
                     sweep_border: sweep_border_for_new,
+                    sweep_blocked: None,
+                    anchor: anchor_for_new.clone(),
                 },
             );
             pending.push(t.clone());
@@ -233,6 +287,32 @@ impl LoadManifest {
                 generation,
                 loaded: true,
                 sweep_border: None,
+                sweep_blocked: None,
+                anchor: None,
+            },
+        );
+        self.next_gen = self.next_gen.max(generation.saturating_add(1));
+        self.sync_derived();
+    }
+
+    /// Record that a table's rows finished loading while its sweep could not
+    /// run (e.g. shared or templated index). The sweep debt stays recorded so
+    /// logs, `status`, and later restarts keep surfacing and retrying it.
+    pub fn mark_table_loaded_sweep_blocked(
+        &mut self,
+        table: &str,
+        generation: u64,
+        border: u64,
+        reason: String,
+    ) {
+        self.table_states.insert(
+            table.to_string(),
+            LoadTableState {
+                generation,
+                loaded: true,
+                sweep_border: Some(border),
+                sweep_blocked: Some(reason),
+                anchor: None,
             },
         );
         self.next_gen = self.next_gen.max(generation.saturating_add(1));
@@ -249,10 +329,22 @@ impl LoadManifest {
         self.table_states.get(table).and_then(|st| st.sweep_border)
     }
 
-    pub fn is_table_loaded(&self, table: &str) -> bool {
+    pub fn table_sweep_blocked(&self, table: &str) -> Option<&str> {
         self.table_states
             .get(table)
-            .is_some_and(|st| st.loaded && st.sweep_border.is_none())
+            .and_then(|st| st.sweep_blocked.as_deref())
+    }
+
+    pub fn table_anchor(&self, table: &str) -> Option<&str> {
+        self.table_states
+            .get(table)
+            .and_then(|st| st.anchor.as_deref())
+    }
+
+    /// True once the table's rows finished loading (even if a sweep debt is
+    /// still blocked, so restarts do not re-read all rows).
+    pub fn is_table_loaded(&self, table: &str) -> bool {
+        self.table_states.get(table).is_some_and(|st| st.loaded)
     }
 
     pub fn sync_derived(&mut self) {
@@ -282,6 +374,12 @@ impl LoadManifest {
             if let Some(border) = st.sweep_border {
                 entry.insert("sweep_border".into(), json!(border));
             }
+            if let Some(blocked) = &st.sweep_blocked {
+                entry.insert("sweep_blocked".into(), json!(blocked));
+            }
+            if let Some(anchor) = &st.anchor {
+                entry.insert("anchor".into(), json!(anchor));
+            }
             states_obj.insert(name.clone(), Value::Object(entry));
         }
         let mut doc = json!({
@@ -310,6 +408,14 @@ impl LoadManifest {
                     .unwrap_or(generation);
                 let loaded = val.get("loaded").and_then(Value::as_bool).unwrap_or(false);
                 let sweep_border = val.get("sweep_border").and_then(Value::as_u64);
+                let sweep_blocked = val
+                    .get("sweep_blocked")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let anchor = val
+                    .get("anchor")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 max_gen = max_gen.max(table_gen);
                 table_states.insert(
                     name.clone(),
@@ -317,6 +423,8 @@ impl LoadManifest {
                         generation: table_gen,
                         loaded,
                         sweep_border,
+                        sweep_blocked,
+                        anchor,
                     },
                 );
             }
@@ -347,6 +455,8 @@ impl LoadManifest {
                     generation,
                     loaded: finished,
                     sweep_border: None,
+                    sweep_blocked: None,
+                    anchor: None,
                 },
             );
         }
@@ -399,7 +509,7 @@ pub async fn plan_load(
         let mut pending = Vec::new();
         let mut any_loaded = false;
         for table in tables {
-            if manifest.is_table_loaded(table) {
+            if manifest.is_table_loaded(table) && manifest.table_sweep_border(table).is_none() {
                 any_loaded = true;
             } else {
                 pending.push(table.clone());
@@ -449,16 +559,11 @@ pub async fn unfinished(
     Ok(false)
 }
 
-/// True when the durable manifest or per-table progress records show an
-/// initial load has not completed yet.
+/// True when the durable manifest shows an initial load has not completed yet.
 ///
-/// Handles three cases across upgrades:
-/// - A manifest with `finished = false` (or an unreadable manifest) always
-///   means the load must run.
-/// - A target fully loaded by 2.0.1 has neither a manifest nor per-table
-///   progress documents, so it is not reloaded.
-/// - A 2.0.1 target interrupted mid-load has no manifest, so an unfinished
-///   table or a mix of finished and missing tables triggers a resume.
+/// A missing manifest (including upgrades from 2.0.1, which deletes per-table
+/// progress documents on completion and leaves no proof that the load finished)
+/// returns `true` so the tables reload once with versioned writes only.
 pub async fn unfinished_with_manifest(
     sink: &dyn crate::sink::Sink,
     stream: &crate::checkpoint::StreamId,
@@ -521,6 +626,8 @@ pub struct LoadScope {
     /// Optional target index per qualified table for sweeping stale documents
     /// when a table carries a `sweep_border` in its `LoadManifest`.
     pub sweep_indices: std::collections::HashMap<String, String>,
+    /// Position of the load run this scope's progress cursor belongs to.
+    pub anchor: Option<String>,
     /// Whether progress is recorded, so an interruption resumes instead of
     /// starting over.
     ///
@@ -603,6 +710,11 @@ impl LoadScope {
         self
     }
 
+    pub fn with_anchor(mut self, anchor: Option<String>) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
     /// Whether this run should read `qualified_table` at all.
     pub fn covers(&self, qualified_table: &str) -> bool {
         if let Some(only) = self.only.as_deref() {
@@ -642,6 +754,57 @@ pub fn load_progress_key_gen(
             load_progress_key(stream, qualified_table)
         )
     }
+}
+
+/// Progress key prefix shared by every table and generation of `stream`.
+pub fn load_progress_prefix(stream: &crate::checkpoint::StreamId) -> String {
+    format!(
+        "load-{}-{}-",
+        tame_id(&stream.source),
+        tame_id(&stream.stream)
+    )
+}
+
+/// If `key` is a per-table load progress document for `stream`, return its
+/// generation (`0` for legacy keys without a `-g<N>` suffix).
+pub fn progress_key_generation(stream: &crate::checkpoint::StreamId, key: &str) -> Option<u64> {
+    let prefix = load_progress_prefix(stream);
+    let rest = key.strip_prefix(&prefix)?;
+    // Skip `load-manifest-...` documents, which share the `load-` prefix.
+    if key == load_manifest_key(stream) {
+        return None;
+    }
+    if let Some((_, suffix)) = rest.rsplit_once("-g")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return suffix.parse::<u64>().ok();
+    }
+    Some(0)
+}
+
+/// Pick a generation strictly above every generation present in the existing
+/// manifest and any surviving per-table progress keys in the target store.
+pub async fn next_fresh_generation(
+    sink: &dyn crate::sink::Sink,
+    stream: &crate::checkpoint::StreamId,
+) -> Result<u64, crate::error::CoreError> {
+    let mut next = 1u64;
+    if let Some(raw) = sink.read_state(&load_manifest_key(stream)).await?
+        && let Some(m) = LoadManifest::from_doc(&raw)
+    {
+        next = next.max(m.next_gen);
+        next = next.max(m.generation.saturating_add(1));
+        for st in m.table_states.values() {
+            next = next.max(st.generation.saturating_add(1));
+        }
+    }
+    for (key, _) in sink.list_state().await? {
+        if let Some(g) = progress_key_generation(stream, &key) {
+            next = next.max(g.saturating_add(1));
+        }
+    }
+    Ok(next)
 }
 
 /// Where a stream's whole-load manifest is stored, as a document id.
@@ -712,6 +875,7 @@ mod tests {
             let p = LoadProgress {
                 cursor,
                 finished: false,
+                anchor: Some("binlog.000001@154".into()),
             };
             assert_eq!(LoadProgress::from_doc(&p.to_doc()), Some(p));
         }
@@ -905,7 +1069,13 @@ mod tests {
         async fn list_state(
             &self,
         ) -> Result<Vec<(String, serde_json::Value)>, crate::error::CoreError> {
-            Ok(Vec::new())
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
         }
         async fn resolve_indices_with_base(
             &self,
@@ -977,6 +1147,7 @@ mod tests {
                         done: 1,
                     },
                     finished: true,
+                    anchor: None,
                 }
                 .to_doc(),
             )]);
@@ -1002,6 +1173,7 @@ mod tests {
                             done: 1,
                         },
                         finished: true,
+                        anchor: None,
                     }
                     .to_doc(),
                 ),
@@ -1024,6 +1196,7 @@ mod tests {
                             done: 0,
                         },
                         finished: false,
+                        anchor: None,
                     }
                     .to_doc(),
                 ),
@@ -1066,6 +1239,7 @@ mod tests {
                             done: 1,
                         },
                         finished: true,
+                        anchor: None,
                     }
                     .to_doc(),
                 ),
@@ -1125,34 +1299,79 @@ mod tests {
             }
 
             let existing = st.state.get(&mkey).and_then(LoadManifest::from_doc);
-            let (mut manifest, _, changed) = match existing {
-                Some(prev) => prev.reconcile(&cfg, border),
-                None => (
-                    LoadManifest::new_for_tables(&cfg, border),
+            let is_fresh = st.checkpoint.is_none();
+            let pos = border.unwrap_or(10);
+            let anchor = Some(format!("binlog.000001@{pos}"));
+            let (mut manifest, _, changed) = if is_fresh {
+                let start_gen = block_on(next_fresh_generation(
+                    &MemorySink::with(st.state.clone()),
+                    &sid,
+                ))
+                .unwrap();
+                (
+                    LoadManifest::new_for_tables_from(&cfg, start_gen, None, anchor.clone()),
                     cfg.clone(),
                     true,
-                ),
+                )
+            } else {
+                match existing {
+                    Some(prev) => prev.reconcile_with_anchor(&cfg, border, anchor.clone()),
+                    None => {
+                        let start_gen = block_on(next_fresh_generation(
+                            &MemorySink::with(st.state.clone()),
+                            &sid,
+                        ))
+                        .unwrap();
+                        (
+                            LoadManifest::new_for_tables_from(
+                                &cfg,
+                                start_gen,
+                                None,
+                                anchor.clone(),
+                            ),
+                            cfg.clone(),
+                            true,
+                        )
+                    }
+                }
             };
             if changed {
                 st.state.insert(mkey.clone(), manifest.to_doc());
                 snap(&st);
             }
             if st.checkpoint.is_none() {
-                st.checkpoint = Some(border.unwrap_or(10));
+                st.checkpoint = Some(pos);
                 snap(&st);
             }
 
             for tbl in &cfg {
-                if manifest.is_table_loaded(tbl) {
+                if manifest.is_table_loaded(tbl) && manifest.table_sweep_border(tbl).is_none() {
                     continue;
                 }
                 let tgen = manifest.table_generation(tbl);
                 let pkey = load_progress_key_gen(&sid, tbl, tgen);
                 let sweep = manifest.table_sweep_border(tbl);
-                let stored = st.state.get(&pkey).and_then(LoadProgress::from_doc);
-                if !stored.as_ref().is_some_and(|p| p.finished) {
-                    let ver = sweep.unwrap_or(10);
+                let expected_anchor = manifest
+                    .table_anchor(tbl)
+                    .map(str::to_string)
+                    .or_else(|| anchor.clone());
+                let raw_stored = st.state.get(&pkey).and_then(LoadProgress::from_doc);
+                let stored = raw_stored.filter(|p| {
+                    expected_anchor.is_none() || p.anchor.as_deref() == expected_anchor.as_deref()
+                });
+                let table_loaded = manifest.is_table_loaded(tbl);
+                if !table_loaded && !stored.as_ref().is_some_and(|p| p.finished) {
+                    let resume_after = stored.and_then(|p| match p.cursor {
+                        LoadCursor::After(k) => k.into_iter().next(),
+                        LoadCursor::Ranges { .. } => None,
+                    });
+                    let ver = sweep.unwrap_or(pos);
                     for id in source.get(tbl).unwrap() {
+                        if let Some(after) = resume_after.as_deref()
+                            && id.as_str() <= after
+                        {
+                            continue;
+                        }
                         let e = st.docs.entry(tbl.clone()).or_default();
                         let cur = e.get(id).copied().unwrap_or(0);
                         if ver >= cur {
@@ -1163,6 +1382,7 @@ mod tests {
                             LoadProgress {
                                 cursor: LoadCursor::After(vec![id.clone()]),
                                 finished: false,
+                                anchor: expected_anchor.clone(),
                             }
                             .to_doc(),
                         );
@@ -1173,6 +1393,7 @@ mod tests {
                         LoadProgress {
                             cursor: LoadCursor::After(vec![]),
                             finished: true,
+                            anchor: expected_anchor.clone(),
                         }
                         .to_doc(),
                     );
@@ -1296,6 +1517,7 @@ mod tests {
             LoadProgress {
                 cursor: LoadCursor::After(vec![]),
                 finished: true,
+                anchor: None,
             }
             .to_doc(),
         );
@@ -1331,7 +1553,8 @@ mod tests {
             None,
         );
 
-        // 6. Upgrade from v2.0.1 (checkpoint only, no manifest, no progress docs).
+        // 6. Upgrade from v2.0.1 (checkpoint only, no manifest, no progress docs):
+        //    versioned writes only, NO sweep (existing documents are NOT deleted).
         let mut v201 = FakeStore {
             checkpoint: Some(10),
             ..Default::default()
@@ -1339,21 +1562,29 @@ mod tests {
         v201.docs
             .entry("db.b".into())
             .or_default()
-            .insert("stale".into(), 5);
+            .insert("existing".into(), 5);
         v201.docs
             .entry("db.b".into())
             .or_default()
             .insert("live".into(), 200);
         let (snaps6, upgraded) =
             run_mysql_scenario(v201, &["db.a", "db.b"], &source, Some(100), None);
-        verify_all_restarts(
-            "upgrade_from_201",
-            &snaps6,
-            &["db.a", "db.b"],
-            Some(100),
-            Some(("db.b", "live", 200)),
-        );
-        assert!(!upgraded.docs["db.b"].contains_key("stale"));
+        for (step, snap) in snaps6.iter().enumerate() {
+            let (_, after) =
+                run_mysql_scenario(snap.clone(), &["db.a", "db.b"], &source, None, None);
+            for (tbl, id) in [("db.a", "1"), ("db.a", "2"), ("db.b", "10"), ("db.b", "20")] {
+                assert!(
+                    after.docs[tbl].contains_key(id),
+                    "upgrade_201 step={step} {tbl}/{id}"
+                );
+            }
+            assert!(
+                after.docs["db.b"].contains_key("existing"),
+                "upgrade_201 step={step} must not delete existing documents"
+            );
+            assert_eq!(after.docs["db.b"].get("live"), Some(&200));
+        }
+        assert!(upgraded.docs["db.b"].contains_key("existing"));
         assert_eq!(upgraded.docs["db.b"].get("live"), Some(&200));
         // Second restart after upgrade sees the manifest and does NOT reload again.
         let plan_after = block_on(async {
@@ -1363,6 +1594,96 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(plan_after, LoadPlan::Complete);
+
+        // 7. Hot remove: B is removed durably from manifest before the stream
+        //    drops it; when B is later added back and stops before chunk 0,
+        //    it MUST be loaded (never left marked loaded=true).
+        let mut hot_rm_state = ab_done.clone();
+        let prev_m =
+            LoadManifest::from_doc(hot_rm_state.state.get(&load_manifest_key(&sid)).unwrap())
+                .unwrap();
+        let (m_after_rm, _, changed_rm) =
+            prev_m.reconcile_with_anchor(&["db.a".into()], None, None);
+        assert!(changed_rm);
+        hot_rm_state
+            .state
+            .insert(load_manifest_key(&sid), m_after_rm.to_doc());
+        let after_rm =
+            LoadManifest::from_doc(hot_rm_state.state.get(&load_manifest_key(&sid)).unwrap())
+                .unwrap();
+        assert!(!after_rm.table_states.contains_key("db.b"));
+        // Now B is hot-added back and stops right after manifest write (before chunk 0).
+        let (snaps7, _) =
+            run_mysql_scenario(hot_rm_state, &["db.a", "db.b"], &source, Some(120), None);
+        verify_all_restarts(
+            "hot_remove_and_readd",
+            &snaps7,
+            &["db.a", "db.b"],
+            Some(120),
+            None,
+        );
+
+        // 8. Hot add: B is recorded in manifest with loaded=false, sweep_border,
+        //    and anchor BEFORE first chunk; stopping after every write finishes B.
+        let (_, a_done) = run_mysql_scenario(FakeStore::default(), &["db.a"], &source, None, None);
+        let mut hot_add_init = a_done;
+        hot_add_init
+            .docs
+            .entry("db.b".into())
+            .or_default()
+            .insert("stale_b".into(), 5);
+        hot_add_init
+            .docs
+            .entry("db.b".into())
+            .or_default()
+            .insert("live_b".into(), 200);
+        let (snaps8, hot_add_done) =
+            run_mysql_scenario(hot_add_init, &["db.a", "db.b"], &source, Some(100), None);
+        verify_all_restarts(
+            "hot_add",
+            &snaps8,
+            &["db.a", "db.b"],
+            Some(100),
+            Some(("db.b", "live_b", 200)),
+        );
+        assert!(!hot_add_done.docs["db.b"].contains_key("stale_b"));
+        assert_eq!(hot_add_done.docs["db.b"].get("live_b"), Some(&200));
+
+        // 9. Lost checkpoint with surviving `-g1` / `-g2` progress cursors:
+        //    fresh load MUST pick a generation above all existing keys and bind
+        //    its anchor so stale cursors past row 1 are ignored and NO row is lost.
+        let mut lost_ckpt = FakeStore::default();
+        lost_ckpt.state.insert(
+            load_progress_key_gen(&sid, "db.a", 1),
+            LoadProgress {
+                cursor: LoadCursor::After(vec!["1".into()]), // would skip row "1"!
+                finished: false,
+                anchor: Some("binlog.000001@10".into()),
+            }
+            .to_doc(),
+        );
+        lost_ckpt.state.insert(
+            load_progress_key_gen(&sid, "db.b", 2),
+            LoadProgress {
+                cursor: LoadCursor::After(vec!["10".into()]), // would skip row "10"!
+                finished: false,
+                anchor: Some("binlog.000001@10".into()),
+            }
+            .to_doc(),
+        );
+        let (snaps9, lost_done) =
+            run_mysql_scenario(lost_ckpt, &["db.a", "db.b"], &source, Some(500), None);
+        let lost_manifest =
+            LoadManifest::from_doc(lost_done.state.get(&load_manifest_key(&sid)).unwrap()).unwrap();
+        assert!(lost_manifest.table_generation("db.a") > 2);
+        assert!(lost_manifest.table_generation("db.b") > 2);
+        verify_all_restarts(
+            "lost_checkpoint",
+            &snaps9,
+            &["db.a", "db.b"],
+            Some(500),
+            None,
+        );
 
         // PostgreSQL StreamState check for the same four table cases:
         // first load, added table, removed table, returned table into non-empty index.
@@ -1465,5 +1786,63 @@ mod tests {
             }
             other => panic!("unexpected PG returned table: {other:?}"),
         }
+    }
+
+    #[test]
+    fn next_fresh_generation_beats_manifest_and_surviving_progress_keys() {
+        block_on(async {
+            let stream = StreamId {
+                source: "mysql".into(),
+                stream: "srv".into(),
+                publication: "binlog".into(),
+            };
+            let other_stream = StreamId {
+                source: "mysql".into(),
+                stream: "other".into(),
+                publication: "binlog".into(),
+            };
+            let mut m = LoadManifest::new_for_tables_from(
+                &["db.a".into()],
+                4,
+                None,
+                Some("binlog.000001@10".into()),
+            );
+            m.mark_table_loaded("db.a", 4);
+            let sink = MemorySink::with([
+                (load_manifest_key(&stream), m.to_doc()),
+                (load_progress_key_gen(&stream, "db.b", 9), json!({})),
+                (load_progress_key_gen(&other_stream, "db.x", 99), json!({})),
+            ]);
+            assert_eq!(next_fresh_generation(&sink, &stream).await.unwrap(), 10);
+            assert_eq!(
+                progress_key_generation(&stream, &load_manifest_key(&stream)),
+                None
+            );
+            assert_eq!(
+                progress_key_generation(&stream, &load_progress_key(&stream, "db.a")),
+                Some(0)
+            );
+            assert_eq!(
+                progress_key_generation(&stream, &load_progress_key_gen(&stream, "db.b", 9)),
+                Some(9)
+            );
+            assert_eq!(
+                progress_key_generation(&stream, &load_progress_key_gen(&other_stream, "db.x", 99)),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn blocked_sweep_keeps_debt_while_marking_table_loaded() {
+        let mut m = LoadManifest::new_for_tables(&["db.a".into()], Some(500));
+        let g = m.table_generation("db.a");
+        m.mark_table_loaded_sweep_blocked("db.a", g, 500, "shared index".into());
+        assert!(m.is_table_loaded("db.a"));
+        assert!(!m.finished);
+        assert_eq!(m.table_sweep_border("db.a"), Some(500));
+        assert_eq!(m.table_sweep_blocked("db.a"), Some("shared index"));
+        let round = LoadManifest::from_doc(&m.to_doc()).unwrap();
+        assert_eq!(round, m);
     }
 }
