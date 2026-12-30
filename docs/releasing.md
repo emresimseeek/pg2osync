@@ -76,12 +76,15 @@ off: the one that did land (`Merge pull request #52 …`) made release-please
 consider zero commits and propose nothing.
 
 Watch the **Release** workflow afterwards. It builds static binaries for Linux
-on x86-64 and arm64, attaches them with checksums, and pushes
-`ghcr.io/emresimseeek/pg2osync` and `ghcr.io/emresimseeek/pg2osync-operator`,
-each tagged with the version and with `major.minor`. Both images come from the
+on x86-64 and arm64, attaches them with `SHA256SUMS` and an SPDX SBOM, and
+pushes `ghcr.io/emresimseeek/pg2osync` and
+`ghcr.io/emresimseeek/pg2osync-operator`, each with an image SBOM and tagged
+with the version, `major.minor`, `major` and `latest`. Both images come from the
 same Dockerfile and always ship together: `deploy/operator` pins both, so an
 operator release with no matching pipeline image is an install that cannot come
 up.
+The **Chart** workflow publishes the Helm chart to
+`oci://ghcr.io/emresimseeek/charts/pg2osync`.
 The release body starts as the changelog entry release-please wrote; once the
 binaries are attached, the workflow appends GitHub's "What's Changed" pull
 request list under it, once.
@@ -145,17 +148,7 @@ like.
 ## The documentation site
 
 The **Docs** workflow builds this book out of `docs/` with mdBook and publishes
-it to GitHub Pages on every push to `main` that touches the documentation. Pull
-requests build it without publishing, so a broken page or a chapter missing from
-`SUMMARY.md` fails there rather than on the live site.
-
-Publishing is switched off while the repository is private, because Pages on this
-plan is public whatever the repository is, and the docs must not lead the code
-out. Once the repository is public, one setting starts it:
-
-```sh
-gh api -X POST repos/emresimseeek/pg2osync/pages -f build_type=workflow
-```
-
-Or **Settings → Pages → Source: GitHub Actions**. The site is then
-<https://emresimseeek.github.io/pg2osync/>, and nothing else has to be done again.
+it to GitHub Pages (<https://emresimseeek.github.io/pg2osync/>) on every push
+to `main` that touches the documentation. Pull requests build it without
+publishing, so a broken page or a chapter missing from `SUMMARY.md` fails there
+rather than on the live site.

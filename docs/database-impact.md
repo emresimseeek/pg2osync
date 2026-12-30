@@ -72,14 +72,18 @@ the tables.
 |---|---|
 | Open the replication stream | `REPLICATION` attribute (or superuser) |
 | Read tables for the initial load | `SELECT` on each table, `USAGE` on the schema |
+| Read all rows on tables with RLS | `BYPASSRLS`, or no row-level security on the table; logical replication refuses to start otherwise |
 | Create the replication slot | `REPLICATION` attribute |
 | Create the publication | `CREATE` on the database **and** ownership of every table |
 | `status` | read access to `pg_replication_slots` (public by default) |
 | `drop-slot` | `REPLICATION`, plus ownership of the publication |
 
-MySQL: `SELECT`, `REPLICATION SLAVE`, `REPLICATION CLIENT`, and a
-`mysql_native_password` user. Nothing has to be created server-side, so there is
-no ownership requirement.
+MySQL: `SELECT`, `REPLICATION SLAVE` and `REPLICATION CLIENT` (both
+`caching_sha2_password` and `mysql_native_password` are supported). On MySQL
+versions before 8.0.22 without `gtid_mode = ON`, add `LOCK TABLES` (or
+`UPDATE`/`DELETE`) for the InnoDB commit-visibility locking read (`pg2osync
+validate` checks every read-back table). Nothing has to be created server-side,
+so there is no ownership requirement.
 
 ## Load while streaming
 

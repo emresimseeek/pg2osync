@@ -69,7 +69,7 @@ Plain manifests and the Kubernetes operator are documented in [docs/deployment.m
 
 - [Documentation site](https://emresimseeek.github.io/pg2osync/) ([source](docs/SUMMARY.md)) — [configuration](docs/configuration.md), [sources](docs/sources/postgresql.md), [sinks](docs/sinks/opensearch.md), [Quorix](docs/sinks/quorix.md), [operations](docs/operations.md)
 - [Compatibility matrix](docs/compatibility.md) and [architecture](docs/architecture.md)
-- [Changelog](CHANGELOG.md) and [releasing](docs/releasing.md)
+- [Updating to 2.1](docs/guides/updating-to-2.1.md), [changelog](CHANGELOG.md) and [releasing](docs/releasing.md)
 
 ## Contributing
 

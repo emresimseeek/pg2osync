@@ -410,10 +410,12 @@ so the load does not write versions below the ones already indexed.
 
   Because the read hits the server that decodes the WAL, the returned value is
   this change or a later state (whose own WAL event carries a higher version),
-  and filters, transforms and renames always receive raw source values. Rows
-  must be fully visible to the sync role (no restricting RLS on toastable
-  tables without `REPLICA IDENTITY FULL`), verified at startup; `append_only`
-  refuses updates and `soft_delete` is poll-mode only. The counter
+  and filters, transforms and renames always receive raw source values. Every
+  SQL session of a logical pipeline runs with `row_security = off`, and startup
+  refuses a table whose policies would filter the role, so a hidden row is an
+  error rather than a row that looks deleted
+  ([row-level security](sources/postgresql.md#row-level-security)).
+  `append_only` refuses updates and `soft_delete` is poll-mode only. The counter
   `pg2osync_toast_readbacks_total` counts source rows read back.
 - **Types.** `numeric` and `decimal` become JSON strings, because a float
   round-trip loses precision. `bytea`, MySQL blobs and geometry become base64.

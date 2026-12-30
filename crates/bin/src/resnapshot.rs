@@ -432,9 +432,13 @@ async fn postgres(
     shared_state: Option<&tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
 ) -> Result<()> {
     let tls = cfg.tls_settings(source_url)?;
-    let admin = pg2osync_source::tls::connect(&tls, admin_url)
-        .await
-        .context("cannot connect to source PostgreSQL")?;
+    let admin = pg2osync_source::tls::connect_with_options(
+        &tls,
+        admin_url,
+        &cfg.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")?;
     let mut children = run::child_specs_for(cfg)?;
     run::resolve_child_order(&mut children, &admin).await?;
     let aggregates = run::aggregate_specs_for(cfg)?;

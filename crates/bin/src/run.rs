@@ -1388,6 +1388,13 @@ where
         // the second one fails the same way on every attempt.
         if !immediate_slot_recovery && !worth_retrying(&error) {
             metrics.set_state(SourceState::Halted);
+            if is_permission_denied(&error) {
+                return Err(error.context(
+                    "PostgreSQL refused a read and another attempt would be refused too: give \
+                     the role SELECT on the table and, where it has row level security, \
+                     BYPASSRLS (or take row level security off the table), then start again",
+                ));
+            }
             return Err(error);
         }
         if !policy.should_retry(failures) {
@@ -1438,6 +1445,9 @@ fn worth_retrying(error: &anyhow::Error) -> bool {
     if let Some(e) = error.downcast_ref::<pg2osync_core::CoreError>() {
         return !e.is_halt();
     }
+    if is_permission_denied(error) {
+        return false;
+    }
     if let Some(e) = error.downcast_ref::<pg2osync_source::SourceError>() {
         return e.is_retryable();
     }
@@ -1445,6 +1455,17 @@ fn worth_retrying(error: &anyhow::Error) -> bool {
         return e.is_retryable();
     }
     true
+}
+
+/// Whether PostgreSQL refused a statement for lack of rights (`42501`), which
+/// is also its answer to a read that a row level security policy would filter.
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::code)
+            == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    })
 }
 
 /// Whether a setup failure is one that waiting could get past.
@@ -1728,38 +1749,12 @@ async fn run_postgres(
             let mut children = child_specs_for(&cfg)?;
             resolve_child_order(&mut children, &admin).await?;
             let aggregates = aggregate_specs_for(&cfg)?;
-            let mut tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
-            // Child tables must join the publication or their changes never reach
-            // us, and so must a junction: each of the two carries half of what a
-            // many-to-many collection is made of.
-            for tbl in cfg.sync.values() {
-                for table in embedded_tables(tbl) {
-                    if !tables.contains(table) {
-                        tables.push(table.clone());
-                    }
-                }
-            }
-
-            // an aggregated table must join the publication or its changes never
-            // reach us, exactly as a child table must
-            for table in aggregated_tables(&cfg) {
-                if !tables.contains(&table) {
-                    tables.push(table);
-                }
-            }
-
+            let admitted = watched_tables(&cfg);
             let key_columns = if polling {
                 HashMap::new()
             } else {
                 key_columns_for(&cfg, &admin).await?
             };
-            let admitted: Vec<(String, String)> = tables
-                .iter()
-                .map(|t| {
-                    let (schema, table) = split_qualified(t);
-                    (schema.to_string(), table.to_string())
-                })
-                .collect();
             let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns))?;
             let mut src_cfg: WalSourceConfig = wal_config(
                 &cfg,
@@ -1779,7 +1774,9 @@ async fn run_postgres(
                 pg2osync_source::catalog::check_wal_level(&admin).await?;
                 warn_on_child_replica_identity(&cfg, &admin).await?;
                 check_derived_identity_requirements(&cfg, &admin).await?;
-                pg2osync_source::catalog::check_toast_visibility(&admin, &admitted).await?;
+                pg2osync_source::catalog::check_row_security(&admin, &admitted).await?;
+            } else {
+                warn_on_row_security(&admin, &admitted).await?;
             }
             check_target_reachable(sink_for_preflight.as_ref()).await?;
             Ok((children, src_cfg, live))
@@ -3086,6 +3083,47 @@ pub fn aggregate_specs_for(
         }
     }
     Ok(map)
+}
+
+/// Every table whose rows the configuration reads: synced, child, junction and
+/// aggregated tables, as `(schema, table)`.
+///
+/// Children, junctions and aggregated tables must join the publication as the
+/// synced ones do, or their changes never reach us: a junction carries half of
+/// what a many-to-many collection is made of.
+fn watched_tables(cfg: &AppConfig) -> Vec<(String, String)> {
+    let mut tables: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
+    let embedded = cfg.sync.values().flat_map(embedded_tables).cloned();
+    for table in embedded.chain(aggregated_tables(cfg)) {
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    tables
+        .iter()
+        .map(|t| {
+            let (schema, table) = split_qualified(t);
+            (schema.to_string(), table.to_string())
+        })
+        .collect()
+}
+
+/// Say at startup which tables polling sees only a part of.
+///
+/// Not refused: a poll reads nothing but `SELECT` results, so a policy narrows
+/// what is synced the way a view would, and somebody may mean it to.
+async fn warn_on_row_security(
+    admin: &tokio_postgres::Client,
+    tables: &[(String, String)],
+) -> Result<()> {
+    let (role, filtered) =
+        pg2osync_source::catalog::tables_filtered_by_row_security(admin, tables).await?;
+    for (schema, table) in filtered {
+        tracing::warn!(target: "pg2osync::run",
+            "row level security filters {schema}.{table} for role {role:?}: polling syncs only \
+             the rows this role may see");
+    }
+    Ok(())
 }
 
 /// Every table read as somebody's aggregate.
@@ -4447,11 +4485,7 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
     // The same checks a start makes, for exactly this table.
     let key_columns = key_columns_for(&one, &admin).await?;
     check_derived_identity_requirements(&one, &admin).await?;
-    pg2osync_source::catalog::check_toast_visibility(
-        &admin,
-        &[(schema.to_string(), table.to_string())],
-    )
-    .await?;
+    pg2osync_source::catalog::check_row_security(&admin, &watched_tables(&one)).await?;
     deps.sink.ensure_ready(&index_specs(&one)?).await?;
 
     // The filter first, then the rules. A row admitted before the rules know

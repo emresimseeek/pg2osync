@@ -22,12 +22,15 @@ url = "http://localhost:9200"
   forces a full initial load on the next start, which is safe but expensive.
   Beside it, `lease-<source>-<slot_name>` (or `-<server_id>`) is the lease a
   running pipeline refreshes so `reindex` and `switch-alias` can tell it is
-  running; a clean stop deletes it, and deleting it by hand changes nothing.
+  running; a clean stop writes a `released` marker so a restart acquires
+  immediately, while deleting the lease document by hand on an existing stream
+  makes the next start wait one full fence window (`18s` at the `5s` default).
 - TRUNCATE runs as `_delete_by_query` with a refresh first, so a write that has
   not been refreshed yet cannot survive the truncate.
 - Unmodified TOASTed columns are completed before the write — from the old
-  tuple under `REPLICA IDENTITY FULL`, otherwise by reading the current
-  document back — so a document is never written with a hole in it.
+  tuple under `REPLICA IDENTITY FULL`, otherwise by reading the raw columns
+  back from PostgreSQL, never from the target — so a document is never written
+  with a hole or a stale value in it.
 - Transient failures (429, 5xx, connection resets) are retried with exponential
   backoff per `[engine] retry_max` and `retry_backoff_ms`. A permanent
   rejection stops the pipeline instead of skipping the document.
@@ -49,10 +52,9 @@ Three things would have to change, and each is a real piece of work:
   here carries its row's primary key as `_id`, because that is what makes a
   replay overwrite instead of duplicate. Time-series and vector collections
   reject it outright, so they could never work at all.
-- **The service owns refresh and index settings.** Suspending refresh for an
-  initial load, refreshing before a `TRUNCATE`, and `/synced` all depend on
-  calls the service rejects. Each would need a documented degradation rather
-  than a silent skip.
+- **The service owns refresh and index settings.** Refreshing before a
+  `TRUNCATE` and `/synced` depend on calls the service rejects. Each would
+  need a documented degradation rather than a silent skip.
 
 None of that is impossible; it simply has never been asked for, and carrying a
 flag that had never been run against the service was a support claim nobody

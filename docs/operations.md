@@ -25,8 +25,17 @@ for what it does and does not answer for.
 | `pg2osync_events_total{source,type}` | counter | Change events received from the source |
 | `pg2osync_batches_flushed{source}` | counter | Requests the target accepted |
 | `pg2osync_toast_readbacks_total{source}` | counter | Source rows returned to complete unchanged TOASTed columns |
-| `pg2osync_sink_errors_total{source}` | counter | Requests that failed permanently |
+| `pg2osync_waiting_for_commit{source}` | gauge | 1 while waiting for a decoded commit to become visible in a primary snapshot, 0 otherwise |
+| `pg2osync_sink_errors_total{source}` | counter | Sink write failures |
+| `pg2osync_sink_auth_errors_total{source}` | counter | Sink authentication or authorization failures (HTTP 401/403) |
+| `pg2osync_sink_auth_failed{source}` | gauge | 1 while the sink is failing authentication or authorization, 0 otherwise |
+| `pg2osync_recovery_incomplete{source}` | gauge | 1 while documents of deleted rows may be left because a sweep cannot run, 0 otherwise |
+| `pg2osync_lease_state{source}` | gauge | Lease state: `0` pending, `1` held, `2` fenced, `3` lost |
+| `pg2osync_lease_waiting{source[,holder]}` | gauge | 1 while waiting for another pipeline's lease to stop moving (with `holder` label), 0 otherwise |
+| `pg2osync_rejected_total{source}` | counter | Documents the target refused that were quarantined instead of written |
+| `pg2osync_transform_unconverted_total{source}` | counter | Values a configured transform could not convert, indexed as they were |
 | `pg2osync_schema_drift_total{source,table}` | counter | Times a table changed shape under the running pipeline. The change is never applied, so the index and the table disagree until the index is rebuilt |
+| `pg2osync_config_reloads_total{source,result}` | counter | Configuration reloads by outcome: `applied`, `invalid`, `refused` or `failed` |
 | `pg2osync_reconnects_total{source}` | counter | Source reconnect attempts |
 | `pg2osync_source_connected{source}` | gauge | 1 while streaming, 0 while reconnecting |
 | `pg2osync_source_state{source,state}` | gauge | Exactly one `1` per source, on the state it is in: `starting`, `loading`, `streaming`, `reconnecting`, `halted`, `stopped` |
@@ -196,13 +205,13 @@ needs no flag at all.
 |---|---|
 | `init --table T` | Write a starter config, qualifying `T` and checking the source has it |
 | `validate` | Config, connectivity and server prerequisites, one line each |
-| `run` | Initial load plus continuous streaming (main mode) |
+| `run` | Initial load plus continuous streaming (main mode); `--allow-recovery` overrides the 24-hour continuity-loss recovery cap |
 | `bootstrap` | Create the slot, publication and target indices, then exit |
-| `status` | Checkpoint position versus the source's, the running pipeline's lease, and what each slot retains |
+| `status` | Checkpoint position versus the source's, the running pipeline's lease, continuity state and what each slot retains |
 | `setup-sql` | Print the SQL a DBA needs, derived from your config |
 | `resnapshot --table T` | Read one table again into its index, without reloading the rest |
 | `reconcile` | Name index documents whose row is gone; `--delete` removes them (PostgreSQL sources only) |
-| `rejects` | What the target refused, and `--replay` to submit it again |
+| `rejects` | What the target refused, and `--replay` to submit it again (`--table T --id ID` for legacy shared-index rejects) |
 | `reindex --table T --alias A` | Rebuild the table's index under a fresh name and flip the alias onto it |
 | `switch-alias --alias A` | Point an alias at this config's index, atomically; refused while this stream's pipeline runs |
 | `drop-slot` | Drop the slot and publication when decommissioning |
@@ -432,7 +441,7 @@ gate a write.
 | `… were refused and could not be quarantined` | The quarantine store is unwritable (non-transient failure) | The batch is unacknowledged and the source halts immediately. Fix target access and restart |
 | `cannot read the quarantine store, so its limit cannot be honoured` | Reading `.pg2osync_rejects` failed permanently at startup | The source halts immediately. Fix target access and restart |
 | `binlog_format is "STATEMENT"` | MySQL not row-based | `binlog_format = ROW` in `my.cnf`, restart |
-| `server switched to 'caching_sha2_password'` | MySQL user's auth plugin | Recreate the user with `mysql_native_password` |
+| `server switched to 'caching_sha2_password'` | Full authentication failed (older server or missing RSA key exchange) | Check TLS or user credentials; both `caching_sha2_password` and `mysql_native_password` are supported |
 | `bogus data in log event` | Resuming at an invalid binlog offset | Delete the checkpoint document to force a fresh initial load |
 | Checkpoint ignored, full load runs | Checkpoint belongs to another slot/`server_id`/source | Expected. Restore the original identifier or accept the reload |
 | `the configuration was not reloaded and nothing changed: …` | SIGHUP found a file that does not validate | The process keeps running on the previous configuration. Fix the file and HUP again; counted as `pg2osync_config_reloads_total{result="invalid"}` |
@@ -475,7 +484,7 @@ in the index.
 ```sh
 pg2osync rejects -c pg2osync.toml                         # what was refused, where, and why
 pg2osync rejects -c pg2osync.toml --replay                # after fixing the mapping
-pg2osync rejects -c pg2osync.toml --replay --table s.t    # pick table for legacy shared-index reject
+pg2osync rejects -c pg2osync.toml --replay --table s.t --id ID  # pick table and id for legacy shared-index reject
 ```
 
 A replay reads each refused row's current state from the source through the same
@@ -486,8 +495,9 @@ index than the reject recorded, or if it is gone from the source, the stale
 location is deleted with version protection. A reject is cleared only once the
 target confirms the write (and any old-location delete). New rejects store their
 source table; if an older reject without one lives in an index fed by more than
-one table, replay refuses until you pass `--table <schema.table>`. Anything
-still refused is reported and left in place.
+one table, replay refuses until you pass `--table <schema.table>` together with
+one or more `--id <reject_id>` flags. Anything still refused is reported and
+left in place.
 
 Two things this deliberately does not do. It does not acknowledge a position
 before the document behind it is either written or recorded — if the quarantine
@@ -689,7 +699,7 @@ It builds `users-<unix seconds>` from the section's `mapping_file`, checks what
 it wrote against the source's row count, and moves the alias in one atomic
 request. It refuses to run while the stream is live — an idle pipeline too,
 which it sees by the lease `run` refreshes beside the checkpoint, watched for
-twelve seconds before the load and again before the switch — and that refusal
+eighteen seconds before the load and again before the switch — and that refusal
 is the point: the fresh index is one the stream is not writing to, so a row that
 changed during the load would have nothing there to lose to. The checkpoint
 never moves, so setting `index` to the new name and starting the pipeline again
@@ -739,6 +749,12 @@ Two instances must never share a slot — each needs its own `slot_name` (or
 
 ## Upgrades
 
+For upgrading an existing `2.0.1` deployment to `2.1.0` — removed targets,
+Kubernetes upgrade order, the one-time table reload, repairing documents left
+wrong by earlier versions, RLS and MySQL privilege changes, index settings,
+PostgreSQL 17+ failover slots and rolling back — see
+[Updating to 2.1](guides/updating-to-2.1.md).
+
 A newer binary resumes from checkpoints in the current layout (schema v3). One
 1.x wrote is in an earlier layout and is not resumed from, so the first start
 after an upgrade from 1.x re-runs the initial load. On MySQL the 1.x checkpoint
@@ -773,25 +789,43 @@ then needs fresh index names under `[sync]`. See
 Upgrading from or rolling back to `2.0.1` must stop the old version first
 (scale to `0` replicas before starting the new version): no `2.0.1` instance
 may run alongside a newer instance, because `2.0.1` writes its lease
-unconditionally without compare-and-swap. See
+unconditionally without compare-and-swap. Both PostgreSQL and MySQL `2.0.1`
+pipelines reload every configured table once on the first `2.1.0` start
+(versioned writes only, nothing deleted). See
+[Updating to 2.1](guides/updating-to-2.1.md) and
 [Upgrades and rollbacks](deployment.md#upgrades-and-rollbacks).
 
 ## Performance
 
-Measured with `dev/benchmark.sh` on an Apple M2 laptop (8 cores, 16 GB) against
-dockerized PostgreSQL 17.11 and OpenSearch 2.19 — a single-node dev stack, so
-read this as an order of magnitude, not a capacity plan:
+First load, latency and one large transaction, measured with the schema and the
+workload of `dev/benchmark.sh` and 1,000,000 rows on an Apple M4 (10 cores,
+32 GB). PostgreSQL 17 and the target ran in Docker with 2 CPUs and 2 GB each,
+OpenSearch with a heap of 512 MB; the median of three runs in turn. In every run
+the number of documents equalled the number of rows before a time was taken:
+
+| Metric | Quorix 1.2.1 | OpenSearch 3.10.1 |
+|---|---|---|
+| Initial load | **9.3 s** (~108,000 docs/s) | **22.7 s** (~44,000 docs/s) |
+| One 50K-row transaction | 0.71 s | 0.98 s |
+| Pipeline latency, commit to indexed | p50 1 ms, p99 2 ms | p50 1 ms, p99 2 ms |
+| Commit to searchable, single row, with a forced refresh | p50 49 ms, p99 75 ms | p50 56 ms, p99 93 ms |
+| Peak memory of pg2osync during the load | 94 MB | 120 MB |
+| Peak memory of the target during the load | 311 MB | 912 MB |
+
+In 30 minutes of `dev/soak.sh` against Quorix 1.2.1 with faults in between,
+3,892,096 rows arrived as 3,892,096 documents, and the memory of pg2osync stayed
+at 45 MB over the last quarter of an hour.
+
+The figures below are older. They were measured with `dev/benchmark.sh` on an
+Apple M2 laptop (8 cores, 16 GB) against dockerized PostgreSQL 17.11 and
+OpenSearch 2.19. Both tables come from a single-node dev stack, so read them as
+an order of magnitude, not a capacity plan:
 
 | Metric | Value |
 |---|---|
-| Initial load | 200K docs in ~5.8 s (**~35,000 docs/s**) |
 | Initial load, 2M rows | ~43,000 rows/s with one write request open, **~87,000 with four** (`[engine] write_concurrency`) |
 | Initial load, 10M rows | ~43,000 rows/s at one, **~90,000 at four** — the ratio holds at scale |
 | Initial load with nested children | 27,400 parents/s with one reader, **42,100 with four** (`[source] load_workers`) |
-| Pipeline latency, commit to indexed | **p50 2 ms**, p99 3 ms |
-| Commit to searchable, single row | ~80 ms including the client round-trip and a forced index refresh |
-| One 50K-row transaction | propagated in ~1.4 s |
-| Resident memory under load | ~90 MB |
 | Cores the pipeline needs | **1** — 51,900 rows/s capped at one core, 54,500 at two, and 9 MB of memory when starved to a quarter |
 | What the **source database** pays while replicated | **−0.4% throughput, 0.19 of a core** at ~14,000 tps ([how that was separated from co-location](database-impact.md#load-while-streaming)) |
 
@@ -844,7 +878,7 @@ searchable: 1.1 seconds.
 ## Capacity notes
 
 - Memory is bounded by the channel depths and `batch_max_bytes`; measured at
-  ~90 MB resident while loading 200K docs, and lower at steady state.
+  94 to 120 MB resident while loading 1M rows, and lower at steady state.
 - One instance is single-threaded in effect — the source, engine and sink tasks
   pipeline but do not shard. Scale by splitting tables across instances.
 - **Table count is not what makes you split.** Measured, a table costs about

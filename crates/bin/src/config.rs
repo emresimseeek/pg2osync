@@ -204,6 +204,9 @@ impl SourceConfig {
             lock_timeout_ms: self.lock_timeout_ms,
             statement_timeout_ms: self.statement_timeout_ms,
             idle_in_transaction_session_timeout_ms: self.idle_in_transaction_session_timeout_ms,
+            // polling only ever sends what a SELECT returns, so a policy is a
+            // filter there as it is for a view; with a stream it is a hole
+            policies_filter_rows: self.mode == "poll",
         }
     }
 
@@ -2379,6 +2382,17 @@ table = "public.users"
 "#;
 
     /// A PostgreSQL target, which needs the DDL of the table it writes.
+    #[test]
+    fn only_polling_reads_through_row_level_security_policies() {
+        let logical = parse(MINIMAL).unwrap().source;
+        assert!(!logical.sql_session_options().policies_filter_rows);
+        assert!(!logical.maintenance_session_options().policies_filter_rows);
+        let polling = parse(&MINIMAL.replace("[source]", "[source]\nmode = \"poll\""))
+            .unwrap()
+            .source;
+        assert!(polling.sql_session_options().policies_filter_rows);
+    }
+
     #[test]
     fn removed_target_flavors_are_refused_with_version_and_supported_targets() {
         for flavor in ["meilisearch", "qdrant", "postgres"] {

@@ -306,7 +306,7 @@ Two things are easier here than on PostgreSQL:
   always present. PostgreSQL needs `REPLICA IDENTITY FULL` on the child for the
   same guarantee and warns when it is missing.
 - **There is no TOAST equivalent**, so no value ever arrives as a marker that has
-  to be completed from the target.
+  to be completed from the source.
 
 The array is built from ordinary rows rather than by `JSON_ARRAYAGG(JSON_OBJECT(…))`,
 which would not agree with the rest of the pipeline. `JSON_OBJECT` renders a

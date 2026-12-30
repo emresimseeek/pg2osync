@@ -1075,6 +1075,7 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
             );
         }
         let spec = reconcile::Table {
+            policies_filter_rows: cfg.source.sql_session_options().policies_filter_rows,
             qualified: table.table.clone(),
             target: table
                 .index_target(key, &run::pk_columns_for(table))

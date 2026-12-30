@@ -1318,7 +1318,6 @@ async fn flush_pending(
         toast_cache,
         cfg.expected_read_server.as_ref(),
         txn_xid,
-        false,
         shutdown,
         cfg.waiting_for_commit.as_deref(),
     )
@@ -1344,7 +1343,6 @@ async fn flush_pending(
                 toast_cache,
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
-                false,
                 shutdown,
                 cfg.waiting_for_commit.as_deref(),
             )
@@ -1504,7 +1502,6 @@ async fn flush_pending(
                 toast_cache,
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
-                false,
                 shutdown,
                 cfg.waiting_for_commit.as_deref(),
             )
@@ -1551,7 +1548,6 @@ async fn flush_pending(
                 toast_cache,
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
-                false,
                 shutdown,
                 cfg.waiting_for_commit.as_deref(),
             )
@@ -1702,7 +1698,6 @@ async fn refresh_all_parents(
             toast_cache,
             cfg.expected_read_server.as_ref(),
             txn_xid,
-            false,
             shutdown,
             cfg.waiting_for_commit.as_deref(),
         )

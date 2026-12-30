@@ -20,7 +20,7 @@ so a regression there would ship unnoticed.
 | OpenSearch | 2.19.6 | every pull request |
 | OpenSearch | 3.10.0 | nightly, full suite |
 | OpenSearch | other 2.x, 3.x | not tested |
-| [Quorix](sinks/quorix.md) | 1.1.0 | nightly, full suite |
+| [Quorix](sinks/quorix.md) | 1.2.1 | nightly, full suite |
 | Elasticsearch | 8.19.20 | nightly, full suite |
 | Elasticsearch | 7.x | not tested, known gaps |
 
@@ -52,7 +52,7 @@ scripts, a sink crate or the `Sink` contract, so the change that would break it
 is tested before the night it would be reported — and a sink change is answered
 by the cells that are the only witness of that target.
 
-`./dev/ci-local.sh` runs the same eight cells and that job on your machine, and
+`./dev/ci-local.sh` runs the same ten cells and that job on your machine, and
 runs them automatically for exactly the changes a pull request would;
 `--matrix` forces them. Each cell is a throwaway container on a port of its
 own — PostgreSQL 15433, OpenSearch 9201, Elasticsearch 9202, MySQL/MariaDB

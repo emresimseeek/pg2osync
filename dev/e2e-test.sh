@@ -4347,5 +4347,156 @@ fi
 check "validate does not alter refresh_interval" "$(ls_setting e2e_ls_legacy refresh_interval)" "-1"
 
 
+say "43. row level security never leaves out a row silently"
+RLSCONFIG=$(mktemp /tmp/pg2osync-rls.XXXXXX)
+RLSLOT="pg2osync_e2e_rls"
+RLSROLE="pg2osync_e2e_rls"
+rls_drop() {
+  pg "SELECT pg_drop_replication_slot('$RLSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$RLSLOT');" > /dev/null 2>&1 || true
+  pg "DROP PUBLICATION IF EXISTS ${RLSLOT}_pub; DROP TABLE IF EXISTS rls_orders, rls_parent;" > /dev/null 2>&1 || true
+  pg "DROP OWNED BY $RLSROLE;" > /dev/null 2>&1 || true
+  pg "DROP ROLE IF EXISTS $RLSROLE;" > /dev/null 2>&1 || true
+}
+rls_cleanup() {
+  sync_kill
+  rls_drop
+  curl -s -XDELETE "$OS/e2e_rls?ignore_unavailable=true" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$RLSLOT" > /dev/null 2>&1 || true
+  rm -f "$RLSCONFIG"
+}
+trap 'cleanup; resume_cleanup; reject_cleanup; conc_cleanup; rename_cleanup; workers_cleanup; init_cleanup; fan_cleanup; bid_cleanup; shape_cleanup; where_cleanup; join_cleanup; union_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; reindex_cleanup; rate_cleanup; through_cleanup; ra_cleanup; pseudo_cleanup; rl_cleanup; otel_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; ls_cleanup; rls_cleanup' EXIT
+
+stop_sync
+drop_idle_probe_slots
+rls_drop
+curl -s -XDELETE "$OS/e2e_rls?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$RLSLOT" > /dev/null
+# REPLICA IDENTITY FULL on purpose: the stream then needs no read-back, and the
+# initial load still reads under the policy
+pg "CREATE TABLE rls_parent(id bigint primary key, name text);
+    CREATE TABLE rls_orders(id bigint primary key, parent_id bigint not null, note text);
+    ALTER TABLE rls_parent REPLICA IDENTITY FULL;
+    ALTER TABLE rls_orders REPLICA IDENTITY FULL;
+    INSERT INTO rls_parent VALUES (1,'one'),(2,'two'),(3,'three');
+    INSERT INTO rls_orders VALUES (10,1,'first'),(11,1,'second');
+    CREATE ROLE $RLSROLE LOGIN REPLICATION PASSWORD 'rls';
+    GRANT USAGE ON SCHEMA public TO $RLSROLE;
+    GRANT SELECT ON rls_parent, rls_orders TO $RLSROLE;
+    CREATE PUBLICATION ${RLSLOT}_pub FOR TABLE rls_parent, rls_orders;
+    CREATE POLICY rls_visible ON rls_parent USING (id <> 2);
+    ALTER TABLE rls_parent ENABLE ROW LEVEL SECURITY;" > /dev/null
+
+cat > "$RLSCONFIG" <<TOML
+[source]
+url = "postgres://$RLSROLE:rls@localhost:$PG_PORT/sourcedb"
+slot_name = "$RLSLOT"
+publication = "${RLSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 44))"
+
+[sync.rls]
+table = "public.rls_parent"
+index = "e2e_rls"
+
+[[sync.rls.children]]
+table = "public.rls_orders"
+field = "orders"
+foreign_key = "parent_id"
+TOML
+
+# waits for the pipeline to end by itself and prints its exit status
+rls_exit() {
+  local code=running
+  for _ in $(seq 1 60); do
+    if ! sync_alive "$SYNC_PID"; then
+      code=0
+      wait "$SYNC_PID" || code=$?
+      break
+    fi
+    sleep 1
+  done
+  RLS_EXIT=$code
+}
+
+log_start=$(wc -l < "$LOG" | tr -d ' ')
+sync_spawn "$RLSCONFIG"
+rls_exit
+if [ "$RLS_EXIT" != running ] && [ "$RLS_EXIT" != 0 ]; then
+  ok "the start is refused when a policy hides rows of a FULL table"
+else
+  bad "the pipeline started although a policy hides rows (exit $RLS_EXIT)"
+fi
+stop_sync
+rls_log=$(tail -n +"$((log_start + 1))" "$LOG")
+if grep -q "row level security hides rows of public.rls_parent" <<< "$rls_log" \
+  && grep -q "BYPASSRLS" <<< "$rls_log"; then
+  ok "the refusal names the table and the way out"
+else
+  bad "the refusal does not name public.rls_parent and BYPASSRLS"
+fi
+refresh
+check "nothing was loaded by the refused start" "$(os_count e2e_rls)" "0"
+
+pg "ALTER TABLE rls_parent DISABLE ROW LEVEL SECURITY;" > /dev/null
+log_start=$(wc -l < "$LOG" | tr -d ' ')
+sync_spawn "$RLSCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_rls)" = "3" ] && break
+  sleep 1
+done
+check "every parent is loaded without the policy" "$(os_count e2e_rls)" "3"
+check "with both of its children" "$(os_len e2e_rls 1 orders)" "2"
+# a policy added while running: the next change to a child makes the pipeline
+# read that parent's children again
+pg "CREATE POLICY rls_visible ON rls_orders USING (id <> 11);
+    ALTER TABLE rls_orders ENABLE ROW LEVEL SECURITY;" > /dev/null
+pg "UPDATE rls_orders SET note = 'changed' WHERE id = 10;" > /dev/null
+rls_exit
+if [ "$RLS_EXIT" != running ] && [ "$RLS_EXIT" != 0 ]; then
+  ok "a policy added while running halts the pipeline"
+else
+  bad "the pipeline went on reading under a new policy (exit $RLS_EXIT)"
+fi
+stop_sync
+rls_log=$(tail -n +"$((log_start + 1))" "$LOG")
+if grep -q 'row-level security policy for table "rls_orders"' <<< "$rls_log"; then
+  ok "the halt says which table's policy it was"
+else
+  bad "the halt does not name the policy of rls_orders"
+fi
+check "the halt did not retry" "$(grep -c "source stream failed" <<< "$rls_log" || true)" "0"
+refresh
+check "the hidden child is still in the document" "$(os_len e2e_rls 1 orders)" "2"
+
+pg "ALTER TABLE rls_parent ENABLE ROW LEVEL SECURITY;" > /dev/null
+rec_code=0
+rec_out=$($BIN reconcile -c "$RLSCONFIG" --delete 2>&1) || rec_code=$?
+echo "$rec_out" >> "$LOG"
+if [ "$rec_code" -ne 0 ] && grep -q "row-level security" <<< "$rec_out"; then
+  ok "reconcile refuses to compare under a policy"
+else
+  bad "reconcile ran under a policy (exit $rec_code): $rec_out"
+fi
+refresh
+check "reconcile deleted no document of a hidden row" "$(os_count e2e_rls)" "3"
+
+pg "ALTER ROLE $RLSROLE BYPASSRLS;" > /dev/null
+sync_spawn "$RLSCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(curl -s "$OS/e2e_rls/_doc/1" | jqf "sorted(o['note'] for o in d['_source']['orders'])")" = "['changed', 'second']" ] && break
+  sleep 1
+done
+check "with BYPASSRLS the change arrives and no child is missing" \
+  "$(curl -s "$OS/e2e_rls/_doc/1" | jqf "sorted(o['note'] for o in d['_source']['orders'])")" \
+  "['changed', 'second']"
+stop_sync
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

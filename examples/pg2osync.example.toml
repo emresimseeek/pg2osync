@@ -239,8 +239,8 @@ email = "redact"                     # "redact" -> "***", "hash" -> SHA-256 pref
 # the key needs REPLICA IDENTITY FULL (MySQL's binlog_row_image = FULL already
 # covers it). Each index is created the first time a row lands in it, with
 # mapping_file if set. A TRUNCATE clears every index the template can render
-# (events-*), which is why the template needs a literal part. reconcile and
-# switch-alias refuse a templated table.
+# (events-*), which is why the template needs a literal part. reconcile walks
+# every matching index; switch-alias and reindex require `alias` on the section.
 # [sync.events]
 # table = "public.events"
 # index = "events-{tenant}"

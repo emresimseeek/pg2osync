@@ -31,6 +31,10 @@
         },
         {
           "type": "generic",
+          "path": "docs/sinks/quorix.md"
+        },
+        {
+          "type": "generic",
           "path": "examples/docker-compose.yml"
         },
         {
