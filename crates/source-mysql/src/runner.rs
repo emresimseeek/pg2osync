@@ -191,11 +191,9 @@ impl MySqlSource {
             // `@slave_connect_state` is set, exactly as its own replica does.
             None => conn.send_binlog_dump(&current_file, start_pos).await?,
         }
-        if let Some(tx) = &self.cfg.on_connected {
-            let _ = tx.send(true);
-        }
         tracing::info!(target: "pg2osync::source", "binlog dump from {resumed_by}");
 
+        let mut signalled_connected = false;
         let mut registered: HashMap<u64, RegisteredTable> = HashMap::new();
         let mut pending = pg2osync_core::children::Pending::default();
         let mut checksum_len: usize = 4;
@@ -209,16 +207,15 @@ impl MySqlSource {
                 pkt = conn.read_packet() => pkt.connect_ctx(|| "binlog stream failed".into())?,
                 _ = wait_shutdown(&shutdown) => return Ok(()),
             };
-            if pkt.first() == Some(&0xFF) {
-                return Err(MySqlError::protocol(format!(
-                    "server error: {}",
-                    String::from_utf8_lossy(pkt.get(9..).unwrap_or(&[]))
-                )));
-            }
-            let ev = &pkt[1..];
-            let Some(h) = binlog::parse_header(ev) else {
+            let Some(h) = signal_on_first_binlog_packet(
+                &pkt,
+                &mut signalled_connected,
+                self.cfg.on_connected.as_ref(),
+            )?
+            else {
                 continue;
             };
+            let ev = &pkt[1..];
             let body = event_body(ev, h.event_type, checksum_len)?;
             let end_pos = match h.event_type {
                 // Reports where the stream is without being part of it, and is
@@ -863,6 +860,35 @@ async fn flush_pending(
 
 /// The event between its 19-byte header and the checksum the server appends.
 ///
+/// Check one binlog dump packet and signal `on_connected` only on the first
+/// valid non-error event header. Writing COM_BINLOG_DUMP alone does not prove
+/// the server accepted it: ERR packets arrive afterwards.
+fn signal_on_first_binlog_packet(
+    pkt: &[u8],
+    signalled: &mut bool,
+    on_connected: Option<&tokio::sync::watch::Sender<bool>>,
+) -> Result<Option<binlog::EventHeader>> {
+    if pkt.first() == Some(&0xFF) {
+        return Err(MySqlError::protocol(format!(
+            "server error: {}",
+            String::from_utf8_lossy(pkt.get(9..).unwrap_or(&[]))
+        )));
+    }
+    let Some(ev) = pkt.get(1..) else {
+        return Ok(None);
+    };
+    let Some(header) = binlog::parse_header(ev) else {
+        return Ok(None);
+    };
+    if !*signalled {
+        *signalled = true;
+        if let Some(tx) = on_connected {
+            let _ = tx.send(true);
+        }
+    }
+    Ok(Some(header))
+}
+
 /// The header alone says nothing about the checksum, so an event can parse a
 /// header and still be too short to hold one; slicing it blindly would panic
 /// where a corrupt or truncated stream should surface as an error.
@@ -1316,5 +1342,42 @@ mod tests {
             after: Some(vec![None, Some(json!("1.00"))]),
         };
         assert!(build_change(&table(), &RowsKind::Write, &row, 900).is_err());
+    }
+
+    #[test]
+    fn on_connected_waits_for_first_valid_binlog_packet_and_ignores_err() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut signalled = false;
+        // Truncated/non-event packet keeps on_connected false.
+        assert!(
+            signal_on_first_binlog_packet(&[0x00, 0x01], &mut signalled, Some(&tx))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!*rx.borrow());
+
+        // ERR packet from the server after COM_BINLOG_DUMP fails without signalling.
+        let mut err_pkt = vec![0xFF, 0xD4, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0'];
+        err_pkt.extend_from_slice(b"Could not find first log file");
+        let err = signal_on_first_binlog_packet(&err_pkt, &mut signalled, Some(&tx))
+            .err()
+            .expect("ERR packet must fail");
+        assert!(
+            err.to_string().contains("Could not find first log file"),
+            "{err}"
+        );
+        assert!(!*rx.borrow());
+
+        // First valid OK + 19-byte binlog header flips on_connected to true.
+        let mut ok_pkt = vec![0x00];
+        ok_pkt.extend_from_slice(&[0u8; binlog::HEADER_LEN]);
+        ok_pkt[5] = binlog::T_HEARTBEAT;
+        assert!(
+            signal_on_first_binlog_packet(&ok_pkt, &mut signalled, Some(&tx))
+                .unwrap()
+                .is_some()
+        );
+        assert!(*rx.borrow());
+        assert!(signalled);
     }
 }
