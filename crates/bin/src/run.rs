@@ -3594,6 +3594,23 @@ fn resume_generation(
     Ok(opened)
 }
 
+async fn prepare_fresh_mysql_load(
+    sink: &dyn Sink,
+    stream_id: &StreamId,
+    tables: &[String],
+) -> Result<()> {
+    // Clearing stale progress must succeed before persisting the new binlog
+    // coordinate; otherwise an old cursor would pair with a newer coordinate
+    // and silently lose changes written between the two.
+    for table in tables {
+        let key = pg2osync_core::load::load_progress_key(stream_id, table);
+        sink.clear_state(&key)
+            .await
+            .with_context(|| format!("could not discard stale load progress {key}"))?;
+    }
+    write_mysql_load_manifest(sink, stream_id, tables).await
+}
+
 async fn write_mysql_load_manifest(
     sink: &dyn Sink,
     stream_id: &StreamId,
@@ -3739,13 +3756,11 @@ async fn attempt_mysql(
                     "an unfinished load has no checkpoint to resume its stream from, \
                      so it starts over rather than leaving a gap behind its cursor");
             }
-            for tbl in cfg.sync.values() {
-                let key = pg2osync_core::load::load_progress_key(&stream_id, &tbl.table);
-                if let Err(e) = sink.clear_state(&key).await {
-                    tracing::warn!(target: "pg2osync::run",
-                        "could not discard load progress {key}: {e}");
-                }
-            }
+            // Clearing stale per-table progress and writing the unfinished load
+            // manifest must succeed before reading/persisting the new binlog
+            // coordinate; otherwise an old cursor would pair with a newer
+            // coordinate and silently lose changes written between the two.
+            prepare_fresh_mysql_load(sink.as_ref(), &stream_id, &synced_tables).await?;
             // Read before the coordinate on purpose: it is the GTID form of
             // "everything that predates this stream", and taking it first can
             // only leave a transaction out, which costs a replay rather than a
@@ -3758,11 +3773,6 @@ async fn attempt_mysql(
             // else to put it, so it is persisted here, before the first chunk:
             // the load's replay argument rests on the stream resuming from a
             // position that predates every chunk, and this is what remembers it.
-            // Record the unfinished load manifest *before* persisting the first
-            // checkpoint so a halt, kill, or lost connection in chunk 0 of any
-            // table (before its own progress doc exists) still resumes the load
-            // instead of skipping unstarted tables forever.
-            write_mysql_load_manifest(sink.as_ref(), &stream_id, &synced_tables).await?;
             sink.write_checkpoint(&first_mysql_checkpoint(
                 &stream_id,
                 &file,
@@ -6612,6 +6622,7 @@ parent = "{element}"
     struct MemoryStateSink {
         checkpoint: std::sync::Mutex<Option<Checkpoint>>,
         state: std::sync::Mutex<HashMap<String, serde_json::Value>>,
+        fail_clear: bool,
     }
 
     impl MemoryStateSink {
@@ -6619,6 +6630,7 @@ parent = "{element}"
             Self {
                 checkpoint: std::sync::Mutex::new(None),
                 state: std::sync::Mutex::new(HashMap::new()),
+                fail_clear: false,
             }
         }
     }
@@ -6744,6 +6756,11 @@ parent = "{element}"
             Ok(())
         }
         async fn clear_state(&self, key: &str) -> Result<(), pg2osync_core::CoreError> {
+            if self.fail_clear {
+                return Err(pg2osync_core::CoreError::SinkTransient(
+                    "connection reset".into(),
+                ));
+            }
             self.state.lock().unwrap().remove(key);
             Ok(())
         }
@@ -6935,6 +6952,29 @@ parent = "{element}"
                 .await
                 .unwrap(),
             LoadPlan::Full { generation: 0 }
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_fresh_mysql_load_aborts_before_manifest_when_clear_fails() {
+        let stream_id = StreamId {
+            source: "mysql".into(),
+            stream: "srv1".into(),
+            publication: "binlog".into(),
+        };
+        let mut sink = MemoryStateSink::new();
+        sink.fail_clear = true;
+        let tables = vec!["db.a".to_string(), "db.b".to_string()];
+        let err = prepare_fresh_mysql_load(&sink, &stream_id, &tables)
+            .await
+            .expect_err("failed clear_state must abort fresh load setup");
+        assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
+        assert!(
+            sink.read_state(&pg2osync_core::load::load_manifest_key(&stream_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "manifest must not be written when clearing stale progress failed"
         );
     }
 }
