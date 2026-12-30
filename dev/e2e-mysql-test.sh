@@ -391,11 +391,20 @@ my "INSERT INTO composite_probe SELECT IF(id%2=0,'acme','globex'), id, CONCAT('c
       FROM resume_probe WHERE id <= 5000;"
 curl -s -XDELETE "$OS/e2e_mysql_resume,e2e_mysql_composite?ignore_unavailable=true" > /dev/null
 PROG=load-mysql-$RSID-sourcedb_resume_probe
+MANIFEST_R=load-manifest-mysql-$RSID
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$PROG" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/${PROG}-g1" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$MANIFEST_R" > /dev/null
 big_rows=$(my 'SELECT count(*) FROM resume_probe;')
 composite_rows=$(my 'SELECT count(*) FROM composite_probe;')
 
-cursor_len() { curl -s "$OS/.pg2osync_meta/_doc/$PROG" | jqf "len((d.get('_source') or {}).get('after') or [])"; }
+cursor_len() {
+  local g
+  g=$(curl -s "$OS/.pg2osync_meta/_doc/$MANIFEST_R" | jqf "(d.get('_source',{}).get('manifest_table_states') or {}).get('sourcedb.resume_probe',{}).get('generation','')")
+  local key="$PROG"
+  [ -n "$g" ] && [ "$g" != "0" ] && key="${PROG}-g${g}"
+  curl -s "$OS/.pg2osync_meta/_doc/$key" | jqf "len((d.get('_source') or {}).get('after') or [])"
+}
 sync_spawn "$RCONFIG"
 for _ in $(seq 1 120); do
   [ "$(cursor_len)" -ge 1 ] 2> /dev/null && break
@@ -463,10 +472,11 @@ stop_sync
 curl -s -XPUT "$OS/.pg2osync_meta/_doc/mysql-$RSID?refresh=true" -H 'Content-Type: application/json' \
   -d "{\"source\":\"mysql\",\"stream\":\"$RSID\",\"slot_name\":\"$RSID\",\"publication\":\"\",
        \"position\":\"binlog.000001:4\",\"token\":4,\"schema_version\":2}" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$MANIFEST_R" > /dev/null
 curl -s -XPUT "$OS/.pg2osync_meta/_doc/$PROG?refresh=true" -H 'Content-Type: application/json' \
   -d '{"after":["999999"],"finished":true}' > /dev/null
 my "UPDATE resume_probe SET v='changed-before-the-upgrade' WHERE id = 78;"
-skips_before=$(grep -c "sourcedb.resume_probe was fully loaded by an earlier run" "$LOG" || true)
+skips_before=$(grep -c "sourcedb.resume_probe is marked loaded in the manifest; skipping" "$LOG" || true)
 # The load only upserts and the stream starts from now, so a row deleted while
 # 1.x was stopped is in neither: the run has to say so, and name the rebuild.
 gap_warnings_before=$(grep -c "WARN.*last checkpointed by 1.x" "$LOG" || true)
@@ -479,7 +489,7 @@ done
 check "a refused checkpoint loads again, past finished load records" \
   "$(os_field e2e_mysql_resume 78 v)" "changed-before-the-upgrade"
 check "no table is skipped as already loaded" \
-  "$(grep -c "sourcedb.resume_probe was fully loaded by an earlier run" "$LOG" || true)" "$skips_before"
+  "$(grep -c "sourcedb.resume_probe is marked loaded in the manifest; skipping" "$LOG" || true)" "$skips_before"
 gap_warnings=$(grep "WARN.*last checkpointed by 1.x" "$LOG" || true)
 if [ "$(grep -c . <<< "$gap_warnings")" -gt "$gap_warnings_before" ] \
   && tail -n 1 <<< "$gap_warnings" | grep -qF "pg2osync reindex --table sourcedb.resume_probe"; then
@@ -2688,7 +2698,7 @@ for _ in $(seq 1 30); do
 done
 check "manifest is marked finished after restart completes" "$manifest_finished" "True"
 ml_log=$(tail -n +"$((ml_log_start + 1))" "$LOG")
-if grep -q 'sourcedb.ml_a was fully loaded by an earlier run; skipping' <<< "$ml_log"; then
+if grep -q 'sourcedb.ml_a is marked loaded in the manifest; skipping' <<< "$ml_log"; then
   ok "restart skipped already-finished ml_a while finishing ml_b and ml_c"
 else
   bad "restart did not skip already-finished ml_a"
