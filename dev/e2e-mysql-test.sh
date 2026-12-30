@@ -2680,8 +2680,13 @@ refresh
 check "after restart ml_a still has all rows" "$(os_count e2e_ml_a)" "3"
 check "after restart ml_b has all rows including fixed row 1" "$(os_count e2e_ml_b)" "3"
 check "after restart ml_c has all rows" "$(os_count e2e_ml_c)" "3"
-check "manifest is marked finished after restart completes" \
-  "$(curl -s "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" | jqf "d.get('_source',{}).get('finished')")" "True"
+manifest_finished="missing"
+for _ in $(seq 1 30); do
+  manifest_finished=$(curl -s "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" | jqf "d.get('_source',{}).get('finished')")
+  [ "$manifest_finished" = "True" ] && break
+  sleep 0.5
+done
+check "manifest is marked finished after restart completes" "$manifest_finished" "True"
 ml_log=$(tail -n +"$((ml_log_start + 1))" "$LOG")
 if grep -q 'sourcedb.ml_a was fully loaded by an earlier run; skipping' <<< "$ml_log"; then
   ok "restart skipped already-finished ml_a while finishing ml_b and ml_c"
