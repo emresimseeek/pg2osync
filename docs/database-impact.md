@@ -231,8 +231,8 @@ Every row returned 100,000 answered read-backs (`pg2osync_toast_readbacks_total`
 now counts rows returned by PostgreSQL after each chunk commits, rather than
 requests before the query). Every read-back chunk runs inside `BEGIN READ ONLY; SET LOCAL row_security =
 off;` and verifies the server identity (`current_database()`, plus
-`system_identifier` and `timeline_id` when `pg_control_system()` /
-`pg_control_checkpoint()` are permitted) and that the transaction's `xid` from
+the timeline of the current WAL file, and `system_identifier` when
+`pg_control_system()` is permitted) and that the transaction's `xid` from
 the `Begin` message is visible in `pg_current_snapshot()`
 (`pg_visible_in_snapshot` on PostgreSQL 13+, `txid_visible_in_snapshot` on
 older versions) before reading rows; table names are resolved by OID inside the

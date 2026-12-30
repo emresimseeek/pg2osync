@@ -363,9 +363,9 @@ pub struct ExpectedReadServer {
 }
 
 /// Server identity read inside the TOAST read-back `BEGIN READ ONLY`
-/// transaction. `system_identifier` and `timeline_id` are `None` on managed
-/// PostgreSQL roles that lack permission for `pg_control_system()` /
-/// `pg_control_checkpoint()`; `database` and `in_recovery` are always verified.
+/// transaction. `system_identifier` is `None` on managed PostgreSQL roles that
+/// lack permission for `pg_control_system()`, and `timeline_id` on a server in
+/// recovery, which is refused whatever else it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadGuardRow {
     pub database: String,
@@ -374,38 +374,35 @@ pub struct ReadGuardRow {
     pub timeline_id: Option<i32>,
 }
 
-/// Query `current_database()`, `pg_is_in_recovery()` and, when
-/// `include_control` is true, `system_identifier` and `timeline_id` on the
-/// current SQL connection.
+/// The timeline the server writes to, as the first eight digits of the name of
+/// its current WAL file.
 ///
-/// Managed PostgreSQL services often deny `pg_control_system()` /
-/// `pg_control_checkpoint()` (`42501`); probing once and falling back to
-/// `include_control = false` avoids running another query inside an aborted
-/// transaction.
+/// Not `pg_control_checkpoint()`: a promoted standby records its new timeline
+/// there only with its next checkpoint, up to `checkpoint_timeout` later, while
+/// `IDENTIFY_SYSTEM` reports it at once. `pg_walfile_name` cannot run during
+/// recovery, so there is no answer then.
+const WRITE_TIMELINE_SQL: &str = "CASE WHEN pg_is_in_recovery() THEN NULL ELSE \
+     ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END";
+
+/// Query `current_database()`, `pg_is_in_recovery()`, the timeline and, when
+/// `include_control` is true, `system_identifier` on the current SQL
+/// connection.
+///
+/// Managed PostgreSQL services often deny `pg_control_system()` (`42501`);
+/// probing once and falling back to `include_control = false` avoids running
+/// another query inside an aborted transaction.
 pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<ReadGuardRow> {
-    if !include_control {
-        let db_row = client
-            .query_one("SELECT current_database(), pg_is_in_recovery()", &[])
-            .await
-            .map_err(|err| {
-                SourceError::connect(
-                    "cannot verify current_database()/pg_is_in_recovery() for read-back",
-                    err,
-                )
-            })?;
-        return Ok(ReadGuardRow {
-            database: db_row.get(0),
-            in_recovery: db_row.get(1),
-            system_identifier: None,
-            timeline_id: None,
-        });
-    }
+    let system_identifier = if include_control {
+        "(SELECT system_identifier::text FROM pg_control_system())"
+    } else {
+        "NULL::text"
+    };
     let row = client
         .query_one(
-            "SELECT current_database(), \
-                    pg_is_in_recovery(), \
-                    (SELECT system_identifier::text FROM pg_control_system()), \
-                    (SELECT timeline_id FROM pg_control_checkpoint())",
+            &format!(
+                "SELECT current_database(), pg_is_in_recovery(), {system_identifier}, \
+                 {WRITE_TIMELINE_SQL}"
+            ),
             &[],
         )
         .await
@@ -414,8 +411,7 @@ pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<
                 db.code() == &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
             }) {
                 SourceError::Refused {
-                    context: "cannot read pg_control_system()/pg_control_checkpoint() (42501)"
-                        .into(),
+                    context: "cannot read pg_control_system() (42501)".into(),
                     source: Some(Box::new(e)),
                 }
             } else {
@@ -488,16 +484,16 @@ pub fn verify_read_guard(actual: &ReadGuardRow, expected: &ExpectedReadServer) -
 }
 
 /// Confirm the SQL connection used for TOAST read-backs reaches the same
-/// database (and, when `pg_control_system()` / `pg_control_checkpoint()` are
-/// readable, the same cluster and timeline) as the replication stream.
+/// database and timeline (and, when `pg_control_system()` is readable, the same
+/// cluster) as the replication stream.
 pub async fn check_same_server(client: &Client, expected: &ExpectedReadServer) -> Result<()> {
     let actual = match query_read_guard(client, true).await {
         Ok(row) => row,
         Err(SourceError::Refused { .. }) => {
             tracing::warn!(
                 target: "pg2osync::catalog",
-                "cannot read pg_control_system()/pg_control_checkpoint() (42501); verifying \
-                 TOAST read-back server using current_database() and transaction visibility only"
+                "cannot read pg_control_system() (42501); verifying the TOAST read-back server \
+                 by database, timeline and transaction visibility, not by system identifier"
             );
             query_read_guard(client, false).await?
         }
@@ -1583,40 +1579,6 @@ pub async fn fetch_live_identity_and_history(
 pub struct ServerIdentity {
     pub system_identifier: String,
     pub timeline_id: i32,
-}
-
-/// Read the cluster's system identifier and current timeline.
-///
-/// Returns `Ok(None)` when a hardened server denies access (`42501`) rather
-/// than blocking startup; every other failure is propagated.
-pub async fn server_identity(client: &Client) -> Result<Option<ServerIdentity>> {
-    match client
-        .query_one(
-            "SELECT (SELECT system_identifier::text FROM pg_control_system()), \
-                    (SELECT timeline_id FROM pg_control_checkpoint())",
-            &[],
-        )
-        .await
-    {
-        Ok(row) => Ok(Some(ServerIdentity {
-            system_identifier: row.get(0),
-            timeline_id: row.get(1),
-        })),
-        Err(e)
-            if e.as_db_error().is_some_and(|db| {
-                db.code() == &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
-            }) =>
-        {
-            tracing::warn!(target: "pg2osync::catalog",
-                "cannot read pg_control_system()/pg_control_checkpoint() (permission denied); \
-                 timeline and system-identifier changes cannot be detected automatically");
-            Ok(None)
-        }
-        Err(e) => Err(SourceError::catalog(
-            "cannot read PostgreSQL system identifier and timeline",
-            e,
-        )),
-    }
 }
 
 /// Continuity-relevant state of one logical replication slot.

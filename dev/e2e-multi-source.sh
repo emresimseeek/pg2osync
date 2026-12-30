@@ -116,6 +116,8 @@ drop_slot() { pg "SELECT pg_drop_replication_slot('$1') WHERE EXISTS (SELECT 1 F
 drop_own_slot() {
   drop_slot pg2osync_multi
   drop_slot pg2osync_multi_late
+  drop_slot pg2osync_multi_far
+  pg "DROP PUBLICATION IF EXISTS pg2osync_multi_far_pub;" > /dev/null 2>&1 || true
   pg "DROP PUBLICATION IF EXISTS pg2osync_multi_late_pub;" > /dev/null 2>&1 || true
 }
 # The last section needs a source that is unreachable and then reachable, at an
@@ -137,6 +139,7 @@ stop_relay() {
 cleanup() {
   stop_sync
   stop_relay
+  kill "${FAR_RELAY_PID:-}" 2> /dev/null || true
   docker start "$MYSQL_CONTAINER" > /dev/null 2>&1 || true
   drop_own_slot
   rm -rf "$CONFIG_DIR"
@@ -454,6 +457,75 @@ fi
 check "one process" "$(sync_count)" "1"
 stop_sync
 stop_relay
+
+say "11. a target that goes away stops one source for that long, and no longer"
+rm -f "$CONFIG_DIR/latesrc.toml"
+FAR_RELAY_PORT=$((PORT_BASE + 36))
+OS_PORT=${OS##*:}
+start_far_relay() {
+  python3 "$CONFIG_DIR/relay.py" "$FAR_RELAY_PORT" "${OS_PORT%%/*}" >> "$LOG" 2>&1 &
+  FAR_RELAY_PID=$!
+}
+cat > "$CONFIG_DIR/farsrc.toml" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "pg2osync_multi_far"
+publication = "pg2osync_multi_far_pub"
+reconnect_max = 1
+reconnect_backoff_ms = 500
+
+[target]
+url = "http://127.0.0.1:$FAR_RELAY_PORT"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "$METRICS"
+
+[api]
+enabled = true
+bind = "$API"
+
+[sync.users]
+table = "public.users"
+index = "e2e_multi_far_users"
+exclude_columns = ["password_hash"]
+TOML
+start_far_relay
+# a lease fenced after three seconds rather than fifteen
+export PG2OSYNC_LEASE_INTERVAL_MS=1000
+start_sync
+FAR_SYNC=$SYNC_PID
+await_count e2e_multi_far_users 4
+check "the source behind the relay indexes" "$(os_count e2e_multi_far_users)" "4"
+MARK=$(wc -l < "$LOG")
+kill "$FAR_RELAY_PID" 2> /dev/null || true
+for _ in $(seq 1 60); do
+  [ "$(curl -s "http://$METRICS/readyz/farsrc")" = "lease_fenced" ] && break
+  sleep 1
+done
+check "it says it cannot reach its target" "$(curl -s "http://$METRICS/readyz/farsrc")" "lease_fenced"
+pg "INSERT INTO users (id,name,email,password_hash) VALUES (6,'frank','frank@test.io','secret-6');"
+users=$(pg "SELECT count(*) FROM users;")
+await_count e2e_multi_pg_users "$users"
+check "the other source keeps indexing" "$(os_count e2e_multi_pg_users)" "$users"
+start_far_relay
+await_count e2e_multi_far_users "$users"
+check "what was written meanwhile arrives" "$(os_count e2e_multi_far_users)" "$users"
+await_state farsrc streaming || true
+check "and the source streams again" "$(state_of farsrc)" "streaming"
+check "no source halted" \
+  "$(tail -n "+$((MARK + 1))" "$LOG" | grep -cE "source [^ ]+ halted:")" "0"
+if kill -0 "$FAR_SYNC" 2> /dev/null; then
+  ok "the process was never restarted"
+else
+  bad "the process was restarted"
+fi
+stop_sync
+unset PG2OSYNC_LEASE_INTERVAL_MS
+kill "$FAR_RELAY_PID" 2> /dev/null || true
+pg "SELECT pg_drop_replication_slot('pg2osync_multi_far') WHERE EXISTS
+      (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_multi_far');
+    DROP PUBLICATION IF EXISTS pg2osync_multi_far_pub;" > /dev/null
 
 say "Result"
 printf "  %d passed, %d failed\n" "$PASS" "$FAIL"
