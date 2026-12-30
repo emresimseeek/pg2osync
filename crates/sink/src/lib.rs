@@ -2263,6 +2263,9 @@ impl OpenSearchSink {
         retry: &RetryPolicy,
     ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
         let observer = lock(&self.auth_observer).clone();
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut permanent = Vec::new();
         // Push the right half first so the left half always executes before it.
         let mut pending: Vec<(usize, &[LsnOp])> = vec![(0, batch)];
@@ -2277,14 +2280,17 @@ impl OpenSearchSink {
                     concrete_indices,
                     incomplete,
                 } => {
-                    if !concrete_indices.is_empty() && !incomplete {
+                    // Return the rejection before claiming indices or sending
+                    // another slice so a fenced lease or later 429 cannot hide it.
+                    let halt_now = incomplete || (halt_on_rejection && !part.is_empty());
+                    if !concrete_indices.is_empty() && !halt_now {
                         let claimer = lock(&self.index_claimer).clone();
                         if let Some(claimer) = claimer {
                             claimer(concrete_indices).await?;
                         }
                     }
                     permanent.extend(part.into_iter().map(|(i, why)| (offset + i, why)));
-                    if incomplete {
+                    if halt_now {
                         return Ok((None, permanent));
                     }
                 }
@@ -2295,6 +2301,9 @@ impl OpenSearchSink {
                 }
                 BulkAttempt::Split { reason } => {
                     permanent.push((offset, reason));
+                    if halt_on_rejection {
+                        return Ok((None, permanent));
+                    }
                 }
             }
         }
@@ -3065,6 +3074,9 @@ impl Sink for OpenSearchSink {
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
         // written in the runs between cascades, in order.
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut permanent = Vec::new();
         let mut start = 0;
         for (nth, op) in batch.iter().enumerate() {
@@ -3085,6 +3097,12 @@ impl Sink for OpenSearchSink {
                 // a rejection is paired with its operation by position, so a
                 // run's positions have to be put back where the batch has them
                 permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
+                if halt_on_rejection && !permanent.is_empty() {
+                    return Ok(SinkAck {
+                        max_position: None,
+                        rejected: rejections(&batch, permanent)?,
+                    });
+                }
             }
             self.delete_children(
                 index,
@@ -3101,7 +3119,11 @@ impl Sink for OpenSearchSink {
             permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
         }
         // the batch is non-empty, checked above
-        let max_position = batch.last().expect("nonempty checked").position.clone();
+        let max_position = if halt_on_rejection && !permanent.is_empty() {
+            None
+        } else {
+            batch.last().expect("nonempty checked").position.clone()
+        };
         let rejected = rejections(&batch, permanent)?;
         Ok(SinkAck {
             max_position,
@@ -8073,6 +8095,7 @@ mod retry_tests {
             username: None,
             password: None,
             tls_verify: false,
+            sslrootcert: None,
             retry: RetryPolicy::new(0, 1, None),
             require_alias: false,
         };
