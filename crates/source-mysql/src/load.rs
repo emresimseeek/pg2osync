@@ -22,7 +22,7 @@ use pg2osync_core::checkpoint::StreamId;
 use pg2osync_core::children::ChildSpec;
 use pg2osync_core::event::{ChangeEvent, RowChange, RowKind, TransactionBoundary};
 use pg2osync_core::load::{
-    LoadCursor, LoadManifest, LoadProgress, LoadScope, load_manifest_key, load_progress_key,
+    LoadCursor, LoadManifest, LoadProgress, LoadScope, load_manifest_key, load_progress_key_gen,
 };
 use pg2osync_core::sink::Sink;
 use tokio::sync::mpsc::Sender;
@@ -120,43 +120,49 @@ pub async fn run_with_hooks(
     // keeps the wait condition a comparison.
     let marks = &scope.marks;
     let write_manifest = scope.resumable && scope.only.is_none();
-    let covered_tables: Vec<String> = tables
-        .iter()
-        .map(|(s, t)| format!("{s}.{t}"))
-        .filter(|q| scope.covers(q))
-        .collect();
+    let configured_names: Vec<String> = tables.iter().map(|(s, t)| format!("{s}.{t}")).collect();
     let manifest_key = load_manifest_key(stream);
-    let mut manifest_tables = if write_manifest {
+    let mut manifest = if write_manifest {
         let existing = sink
             .read_state(&manifest_key)
             .await?
             .as_ref()
             .and_then(LoadManifest::from_doc);
-        let tables_list = next_manifest_tables(
-            existing.as_ref(),
-            tables,
-            &covered_tables,
-            scope.generation,
-            scope.only_tables.is_some(),
-        );
-        let manifest = LoadManifest {
-            tables: tables_list.clone(),
-            finished: false,
-            generation: scope.generation,
+        let (next, changed) = match existing {
+            Some(prev) => {
+                let (m, _, changed) = prev.reconcile(&configured_names, None);
+                (m, changed)
+            }
+            None => (LoadManifest::new_for_tables(&configured_names, None), true),
         };
-        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
-        tables_list
+        if changed {
+            sink.write_state(&manifest_key, &next.to_doc()).await?;
+        }
+        Some(next)
     } else {
-        covered_tables.clone()
+        None
     };
-    let mut progress_keys: Vec<String> = Vec::new();
 
     for (schema, table) in tables {
         let qualified = format!("{schema}.{table}");
         if !scope.covers(&qualified) {
             continue;
         }
-        let progress_key = load_progress_key(stream, &qualified);
+        if let Some(m) = &manifest
+            && m.is_table_loaded(&qualified)
+        {
+            tracing::info!(target: "pg2osync::load",
+                "{qualified} is marked loaded in the manifest; skipping");
+            continue;
+        }
+        let table_gen = match &manifest {
+            Some(m) => m.table_generation(&qualified),
+            None => scope.generation,
+        };
+        let sweep_border = manifest
+            .as_ref()
+            .and_then(|m| m.table_sweep_border(&qualified));
+        let progress_key = load_progress_key_gen(stream, &qualified, table_gen);
         let resolved = catalog::table_schema(
             conn,
             schema,
@@ -175,7 +181,6 @@ pub async fn run_with_hooks(
         let held_back = !specs.is_empty() || !agg_specs.is_empty();
 
         let stored = if scope.resumable {
-            progress_keys.push(progress_key.clone());
             sink.read_state(&progress_key)
                 .await?
                 .as_ref()
@@ -183,8 +188,12 @@ pub async fn run_with_hooks(
         } else {
             None
         };
+        let chunks_already_done = write_manifest && stored.as_ref().is_some_and(|p| p.finished);
         let mut cursor: Option<Vec<String>> = match stored {
-            Some(p) if p.finished => {
+            // Only the manifest can skip a table in manifest mode; a finished
+            // progress doc for the current generation only means chunk reading
+            // completed before the sweep/manifest update finished.
+            Some(p) if p.finished && !write_manifest => {
                 tracing::info!(target: "pg2osync::load",
                     "{qualified} was fully loaded by an earlier run; skipping");
                 continue;
@@ -192,7 +201,7 @@ pub async fn run_with_hooks(
             Some(LoadProgress {
                 cursor: LoadCursor::After(key),
                 ..
-            }) if !key.is_empty() => {
+            }) if !key.is_empty() && !chunks_already_done => {
                 tracing::info!(target: "pg2osync::load",
                     "resuming the load of {qualified} after key {}", key.join(", "));
                 Some(key)
@@ -231,122 +240,148 @@ pub async fn run_with_hooks(
         let started = std::time::Instant::now();
         let mut count: u64 = 0;
         let mut chunks: u64 = 0;
-        loop {
-            // The position read before the chunk becomes the version of every
-            // document the chunk produces. A change committed after this point
-            // necessarily has a higher position, so it wins at the target
-            // whichever order the two arrive in — which is what allows the load
-            // to run beside the stream. It is a version only: these rows still
-            // never advance the checkpoint.
-            let label = match cursor.as_deref() {
-                Some(keys) if !keys.is_empty() => format!("after {}", keys.join(",")),
-                _ => "start".into(),
-            };
-            on_chunk_start(&label);
-            let (file, pos) = catalog::master_position(conn).await?;
-            let version = Some(catalog::version(version_base, &file, pos));
-            let sql = chunk_statement(
-                schema,
-                table,
-                &resolved,
-                cursor.as_deref(),
-                chunked.then_some(chunk_rows),
-                scope.filter.as_deref(),
-                scope.table_filter(&format!("{schema}.{table}")),
-            );
-
-            let mut rows = conn
-                .text_query(&sql)
-                .await
-                .catalog_ctx(|| format!("initial load of {qualified} failed reading a chunk"))?;
-            let mut in_chunk: u64 = 0;
-            let mut last: Option<Vec<String>> = None;
-            // Held only when there are collections to attach: their read needs the
-            // connection this chunk is still using, and one query for the chunk is
-            // the whole point. Without children the rows go straight out, as
-            // before.
-            let mut held: Vec<RowChange> = Vec::new();
-            while let Some(row) = rows.next().await? {
-                in_chunk += 1;
-                count += 1;
-                if chunked {
-                    last = key_literals(&resolved, &row);
-                }
-                let (doc, pk) = catalog::build_document(&resolved, &row);
-                let change = RowChange {
-                    schema: schema.clone(),
-                    table: table.clone(),
-                    kind: RowKind::Insert { pk, doc },
-                    version,
+        if !chunks_already_done {
+            loop {
+                // The position read before the chunk becomes the version of every
+                // document the chunk produces. A change committed after this point
+                // necessarily has a higher position, so it wins at the target
+                // whichever order the two arrive in — which is what allows the load
+                // to run beside the stream. It is a version only: these rows still
+                // never advance the checkpoint.
+                let label = match cursor.as_deref() {
+                    Some(keys) if !keys.is_empty() => format!("after {}", keys.join(",")),
+                    _ => "start".into(),
                 };
-                if !held_back {
-                    tx.send(ChangeEvent::Row(change)).await.map_err(|_| {
-                        MySqlError::LoadInterrupted("engine closed during the initial load".into())
-                    })?;
-                    if count.is_multiple_of(ROWS_PER_BOUNDARY) {
-                        send_boundary(tx).await?;
-                    }
-                } else {
-                    held.push(change);
-                }
-            }
-            // The cursor's borrow of the connection ends with the loop above,
-            // which is what leaves the connection free to read the collections.
-            if held_back {
-                attach_to_chunk(conn, &specs, &mut held).await?;
-                crate::aggregate::attach_aggregates(conn, &agg_specs, &mut held).await?;
-                for (nth, change) in held.into_iter().enumerate() {
-                    tx.send(ChangeEvent::Row(change)).await.map_err(|_| {
-                        MySqlError::LoadInterrupted("engine closed during the initial load".into())
-                    })?;
-                    if (nth as u64 + 1).is_multiple_of(ROWS_PER_BOUNDARY) {
-                        send_boundary(tx).await?;
-                    }
-                }
-            }
-            chunks += 1;
-            send_boundary(tx).await?;
+                on_chunk_start(&label);
+                let (file, pos) = catalog::master_position(conn).await?;
+                let version = Some(catalog::version(version_base, &file, pos));
+                let sql = chunk_statement(
+                    schema,
+                    table,
+                    &resolved,
+                    cursor.as_deref(),
+                    chunked.then_some(chunk_rows),
+                    scope.filter.as_deref(),
+                    scope.table_filter(&format!("{schema}.{table}")),
+                );
 
-            // Strict order: rows, then the mark, then the progress document. A
-            // crash anywhere in it can only lose the chunk and redo it, which an
-            // idempotent write makes free — the reverse order would claim a
-            // chunk that was never written.
-            let mark = marks.next();
-            tx.send(ChangeEvent::LoadMark(mark)).await.map_err(|_| {
-                MySqlError::LoadInterrupted("engine closed during the initial load".into())
-            })?;
-            load_done
-                .wait_for(|written| *written >= mark)
-                .await
-                .map_err(|_| {
-                    MySqlError::LoadInterrupted(
-                        "engine stopped before the chunk was written".into(),
-                    )
+                let mut rows = conn.text_query(&sql).await.catalog_ctx(|| {
+                    format!("initial load of {qualified} failed reading a chunk")
                 })?;
-            on_chunk_done();
+                let mut in_chunk: u64 = 0;
+                let mut last: Option<Vec<String>> = None;
+                // Held only when there are collections to attach: their read needs the
+                // connection this chunk is still using, and one query for the chunk is
+                // the whole point. Without children the rows go straight out, as
+                // before.
+                let mut held: Vec<RowChange> = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    in_chunk += 1;
+                    count += 1;
+                    if chunked {
+                        last = key_literals(&resolved, &row);
+                    }
+                    let (doc, pk) = catalog::build_document(&resolved, &row);
+                    let change = RowChange {
+                        schema: schema.clone(),
+                        table: table.clone(),
+                        kind: RowKind::Insert { pk, doc },
+                        version,
+                    };
+                    if !held_back {
+                        tx.send(ChangeEvent::Row(change)).await.map_err(|_| {
+                            MySqlError::LoadInterrupted(
+                                "engine closed during the initial load".into(),
+                            )
+                        })?;
+                        if count.is_multiple_of(ROWS_PER_BOUNDARY) {
+                            send_boundary(tx).await?;
+                        }
+                    } else {
+                        held.push(change);
+                    }
+                }
+                // The cursor's borrow of the connection ends with the loop above,
+                // which is what leaves the connection free to read the collections.
+                if held_back {
+                    attach_to_chunk(conn, &specs, &mut held).await?;
+                    crate::aggregate::attach_aggregates(conn, &agg_specs, &mut held).await?;
+                    for (nth, change) in held.into_iter().enumerate() {
+                        tx.send(ChangeEvent::Row(change)).await.map_err(|_| {
+                            MySqlError::LoadInterrupted(
+                                "engine closed during the initial load".into(),
+                            )
+                        })?;
+                        if (nth as u64 + 1).is_multiple_of(ROWS_PER_BOUNDARY) {
+                            send_boundary(tx).await?;
+                        }
+                    }
+                }
+                chunks += 1;
+                send_boundary(tx).await?;
 
-            // A short chunk is the last one: there is nothing past its final
-            // key that this statement could have left behind. A full chunk that
-            // yielded no cursor cannot be continued, and treating that as the
-            // end would silently load part of a table.
-            let finished = !chunked || in_chunk < chunk_rows;
-            if !finished && last.is_none() {
-                return Err(MySqlError::Config(format!(
-                    "{qualified}: a full chunk produced no key to continue from, \
+                // Strict order: rows, then the mark, then the progress document. A
+                // crash anywhere in it can only lose the chunk and redo it, which an
+                // idempotent write makes free — the reverse order would claim a
+                // chunk that was never written.
+                let mark = marks.next();
+                tx.send(ChangeEvent::LoadMark(mark)).await.map_err(|_| {
+                    MySqlError::LoadInterrupted("engine closed during the initial load".into())
+                })?;
+                load_done
+                    .wait_for(|written| *written >= mark)
+                    .await
+                    .map_err(|_| {
+                        MySqlError::LoadInterrupted(
+                            "engine stopped before the chunk was written".into(),
+                        )
+                    })?;
+                on_chunk_done();
+
+                // A short chunk is the last one: there is nothing past its final
+                // key that this statement could have left behind. A full chunk that
+                // yielded no cursor cannot be continued, and treating that as the
+                // end would silently load part of a table.
+                let finished = !chunked || in_chunk < chunk_rows;
+                if !finished && last.is_none() {
+                    return Err(MySqlError::Config(format!(
+                        "{qualified}: a full chunk produced no key to continue from, \
                      so the rest of the table cannot be read"
-                )));
+                    )));
+                }
+                cursor = last;
+                if scope.resumable {
+                    let progress = LoadProgress {
+                        cursor: LoadCursor::After(cursor.clone().unwrap_or_default()),
+                        finished,
+                    };
+                    sink.write_state(&progress_key, &progress.to_doc()).await?;
+                }
+                if finished {
+                    break;
+                }
             }
-            cursor = last;
-            if scope.resumable {
-                let progress = LoadProgress {
-                    cursor: LoadCursor::After(cursor.clone().unwrap_or_default()),
-                    finished,
-                };
-                sink.write_state(&progress_key, &progress.to_doc()).await?;
+        }
+        if let Some(border) = sweep_border
+            && let Some(index) = scope.sweep_indices.get(&qualified)
+        {
+            let deleted = sweep_stale_below(sink, index, border).await?;
+            if deleted > 0 {
+                tracing::info!(target: "pg2osync::load",
+                    "swept {deleted} stale document(s) from {index} below version {border}");
             }
-            if finished {
-                break;
-            }
+        }
+        // Single authoritative completion write: mark only this table loaded at
+        // its generation after chunks are durable and any sweep finished.
+        if let Some(m) = manifest.as_mut() {
+            m.mark_table_loaded(&qualified, table_gen);
+            sink.write_state(&manifest_key, &m.to_doc()).await?;
+        }
+        if scope.resumable
+            && let Err(e) = sink.clear_state(&progress_key).await
+        {
+            tracing::warn!(target: "pg2osync::load",
+                "could not remove load progress {progress_key}: {e}");
         }
         let secs = started.elapsed().as_secs_f64();
         tracing::info!(target: "pg2osync::load",
@@ -356,61 +391,51 @@ pub async fn run_with_hooks(
             pg2osync_core::load::rate_cap_note(rate_cap));
     }
 
-    // Mark the whole load finished before clearing per-table documents so a
-    // failed clear or an unstarted table after chunk 0 never looks complete on
-    // the next start.
-    if write_manifest {
-        for t in &covered_tables {
-            if !manifest_tables.contains(t) {
-                manifest_tables.push(t.clone());
-            }
-        }
-        let manifest = LoadManifest {
-            tables: manifest_tables,
-            finished: true,
-            generation: scope.generation,
-        };
-        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
-    }
-
-    // Nothing left to resume, so nothing should claim otherwise on the next
-    // start. Left behind, a finished document is merely a wasted read.
-    for key in progress_keys {
-        if let Err(e) = sink.clear_state(&key).await {
-            tracing::warn!(target: "pg2osync::load",
-                "could not remove load progress {key}: {e}");
-        }
-    }
     Ok(())
 }
 
-/// Compute the tables recorded in `LoadManifest` for this run.
-/// Only a subset load on top of an already-finished manifest carries forward
-/// active previously loaded tables; a full load records only what it covers so
-/// a table removed mid-load is never falsely marked finished.
-fn next_manifest_tables(
-    existing: Option<&LoadManifest>,
-    configured: &[(String, String)],
-    covered: &[String],
-    generation: u64,
-    is_subset: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if is_subset
-        && let Some(prev) = existing
-        && prev.finished
-        && prev.generation == generation
-    {
-        let active: std::collections::HashSet<String> =
-            configured.iter().map(|(s, t)| format!("{s}.{t}")).collect();
-        out.extend(prev.tables.iter().filter(|t| active.contains(*t)).cloned());
-    }
-    for t in covered {
-        if !out.contains(t) {
-            out.push(t.clone());
+/// Remove documents strictly older than `border` from an exclusive index.
+async fn sweep_stale_below(sink: &dyn Sink, index: &str, border: u64) -> Result<usize> {
+    use pg2osync_core::sink::ConditionalDelete;
+    const PAGE: usize = 500;
+    sink.refresh(&[index.to_string()]).await?;
+    let mut cursor: Option<String> = None;
+    let mut deleted = 0usize;
+    loop {
+        let page = sink
+            .scan_versions_page(index, cursor.as_deref(), PAGE)
+            .await?;
+        if page.hits.is_empty() {
+            break;
+        }
+        let deletes: Vec<ConditionalDelete> = page
+            .hits
+            .into_iter()
+            .filter(|h| h.version < border)
+            .map(|h| ConditionalDelete {
+                index: h.index,
+                id: h.id,
+                routing: h.routing,
+                if_seq_no: h.seq_no,
+                if_primary_term: h.primary_term,
+            })
+            .collect();
+        if !deletes.is_empty() {
+            let outcome = sink.delete_if_unchanged(deletes).await?;
+            deleted += outcome.deleted;
+            if !outcome.rejected.is_empty() {
+                let (r_idx, r_id, r_why) = &outcome.rejected[0];
+                return Err(MySqlError::Config(format!(
+                    "sweep of {r_idx}/{r_id} below version {border} was refused: {r_why}"
+                )));
+            }
+        }
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
     }
-    out
+    Ok(deleted)
 }
 
 /// Attach every configured collection to one chunk's documents.
@@ -773,35 +798,24 @@ mod tests {
     }
 
     #[test]
-    fn full_load_manifest_does_not_carry_removed_tables_as_finished() {
-        let configured: Vec<(String, String)> =
-            vec![("db".into(), "a".into()), ("db".into(), "b".into())];
-        let covered: Vec<String> = configured.iter().map(|(s, t)| format!("{s}.{t}")).collect();
-        let existing = LoadManifest {
-            tables: vec!["db.a".into(), "db.b".into(), "db.c".into()],
-            finished: false,
-            generation: 0,
-        };
-        let manifest_tables =
-            next_manifest_tables(Some(&existing), &configured, &covered, 0, false);
-        assert_eq!(
-            manifest_tables,
-            vec!["db.a".to_string(), "db.b".to_string()]
-        );
-        // Subset load on top of a finished manifest retains active loaded tables
-        // and drops removed ones.
-        let finished_existing = LoadManifest {
-            tables: vec!["db.a".into(), "db.removed".into()],
-            finished: true,
-            generation: 0,
-        };
-        let subset_tables = next_manifest_tables(
-            Some(&finished_existing),
-            &configured,
-            &["db.b".to_string()],
-            0,
-            true,
-        );
-        assert_eq!(subset_tables, vec!["db.a".to_string(), "db.b".to_string()]);
+    fn manifest_reconcile_drops_removed_and_bumps_generation_on_return() {
+        let mut m =
+            LoadManifest::new_for_tables(&["db.a".into(), "db.b".into(), "db.c".into()], None);
+        let ga = m.table_generation("db.a");
+        let gb = m.table_generation("db.b");
+        m.mark_table_loaded("db.a", ga);
+        let (m2, pending2, changed2) = m.reconcile(&["db.a".into(), "db.b".into()], None);
+        assert!(changed2);
+        assert_eq!(pending2, vec!["db.b".to_string()]);
+        assert!(!m2.table_states.contains_key("db.c"));
+        let mut m3 = m2;
+        m3.mark_table_loaded("db.b", gb);
+        let (m4, pending4, changed4) =
+            m3.reconcile(&["db.a".into(), "db.b".into(), "db.c".into()], Some(500));
+        assert!(changed4);
+        assert_eq!(pending4, vec!["db.c".to_string()]);
+        assert!(!m4.is_table_loaded("db.c"));
+        assert!(m4.table_generation("db.c") > m.table_generation("db.c"));
+        assert_eq!(m4.table_sweep_border("db.c"), Some(500));
     }
 }

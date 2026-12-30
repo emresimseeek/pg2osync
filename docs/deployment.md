@@ -750,6 +750,14 @@ After upgrading from `2.0.1`, the first start sees an absent lease beside an
 existing checkpoint and waits one full fence window (`18s` at the `5s` default)
 before taking ownership; subsequent clean stops write a `released` marker so
 normal restarts acquire immediately.
+MySQL pipelines from `2.0.1` read their tables once more after the update; plan
+for the load on the source. The reload runs with versioned writes (older rows
+never overwrite newer streamed writes), keeps the target searchable, and sweeps
+rows removed before the start; once the load manifest is recorded, later
+restarts do not repeat it. PostgreSQL pipelines upgraded from `2.0.1` with no
+load manifest follow the same rule because `2.0.1` deletes per-table progress
+documents on completion and cannot prove an initial load finished before a
+crash.
 On PostgreSQL, rolling back to `2.0.1` stays open while `generation = 0` and
 requires a new target index after the first recovery (`generation >= 1`); see
 [Upgrading from 2.0.1 and rolling back](guides/self-hosted-postgres.md#upgrading-from-201-and-rolling-back).

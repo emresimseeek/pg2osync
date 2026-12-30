@@ -337,9 +337,13 @@ A slot can be invalidated by `max_slot_wal_keep_size`, PostgreSQL 18's
 
 ### Upgrading from 2.0.1 and rolling back
 
-Fresh installs and upgrades from 2.0.1 (checkpoint present, no
-`stream-state-*`) start at `generation = 0` and `version_base = 0`: document
+Fresh installs start at `generation = 0` and `version_base = 0`: document
 versions match 2.0.1 bit-for-bit, no count probe runs, and no sweep runs.
+Upgrades from 2.0.1 with a checkpoint but no `load-manifest-*` document cannot
+prove the initial load completed (2.0.1 deletes per-table progress documents on
+completion), so all configured tables reload once at `generation = 0` with
+versioned writes and `pending_load_tables` keeps later restarts from bumping
+the generation or reloading again.
 **If `stream-state-*` is deleted by hand while target indices are non-empty**,
 `load_state` reads `_meta.pg2osync.version_base` from every configured target
 index via `resolve_indices_with_base`. If any index holds a base `> 0`, it
