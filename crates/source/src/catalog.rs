@@ -373,16 +373,18 @@ pub struct ExpectedReadServer {
 /// Server identity read inside the TOAST read-back `BEGIN READ ONLY`
 /// transaction. `system_identifier` and `timeline_id` are `None` on managed
 /// PostgreSQL roles that lack permission for `pg_control_system()` /
-/// `pg_control_checkpoint()`; `database` is always verified.
+/// `pg_control_checkpoint()`; `database` and `in_recovery` are always verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadGuardRow {
     pub database: String,
+    pub in_recovery: bool,
     pub system_identifier: Option<String>,
     pub timeline_id: Option<i32>,
 }
 
-/// Query `current_database()` and, when `include_control` is true,
-/// `system_identifier` and `timeline_id` on the current SQL connection.
+/// Query `current_database()`, `pg_is_in_recovery()` and, when
+/// `include_control` is true, `system_identifier` and `timeline_id` on the
+/// current SQL connection.
 ///
 /// Managed PostgreSQL services often deny `pg_control_system()` /
 /// `pg_control_checkpoint()` (`42501`); probing once and falling back to
@@ -391,13 +393,17 @@ pub struct ReadGuardRow {
 pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<ReadGuardRow> {
     if !include_control {
         let db_row = client
-            .query_one("SELECT current_database()", &[])
+            .query_one("SELECT current_database(), pg_is_in_recovery()", &[])
             .await
             .map_err(|err| {
-                SourceError::connect("cannot verify current_database() for TOAST read-back", err)
+                SourceError::connect(
+                    "cannot verify current_database()/pg_is_in_recovery() for read-back",
+                    err,
+                )
             })?;
         return Ok(ReadGuardRow {
             database: db_row.get(0),
+            in_recovery: db_row.get(1),
             system_identifier: None,
             timeline_id: None,
         });
@@ -405,6 +411,7 @@ pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<
     let row = client
         .query_one(
             "SELECT current_database(), \
+                    pg_is_in_recovery(), \
                     (SELECT system_identifier::text FROM pg_control_system()), \
                     (SELECT timeline_id FROM pg_control_checkpoint())",
             &[],
@@ -428,15 +435,28 @@ pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<
         })?;
     Ok(ReadGuardRow {
         database: row.get(0),
-        system_identifier: row.get(1),
-        timeline_id: row.get(2),
+        in_recovery: row.get(1),
+        system_identifier: row.get(2),
+        timeline_id: row.get(3),
     })
 }
 
-/// Verify a [`ReadGuardRow`] matches the replication session. Any mismatch
-/// returns a transient error so the batch is retried and the position is never
-/// confirmed prematurely.
+fn recovery_error() -> SourceError {
+    SourceError::connect(
+        "source read-back SQL connection is in recovery (standby); refusing to trust snapshot \
+         visibility on a standby because active subtransactions are only tracked in subxip — \
+         connect to the primary (retrying in case the server is being promoted)",
+        std::io::Error::other("read-back server is in recovery"),
+    )
+}
+
+/// Verify a [`ReadGuardRow`] matches the replication session. Any mismatch or
+/// recovery state returns a transient error so the batch is retried and the
+/// position is never confirmed prematurely.
 pub fn verify_read_guard(actual: &ReadGuardRow, expected: &ExpectedReadServer) -> Result<()> {
+    if actual.in_recovery {
+        return Err(recovery_error());
+    }
     if actual.database != expected.database {
         return Err(SourceError::connect(
             format!(
@@ -523,15 +543,19 @@ pub async fn is_xid_visible(client: &Client, xid: u32, pg13_plus: bool) -> Resul
         return Ok(true);
     }
     let xmax_sql = if pg13_plus {
-        "SELECT pg_snapshot_xmax(pg_current_snapshot())::text"
+        "SELECT pg_is_in_recovery(), pg_snapshot_xmax(pg_current_snapshot())::text"
     } else {
-        "SELECT txid_snapshot_xmax(txid_current_snapshot())::text"
+        "SELECT pg_is_in_recovery(), txid_snapshot_xmax(txid_current_snapshot())::text"
     };
-    let xmax_str: String = client
+    let row = client
         .query_one(xmax_sql, &[])
         .await
-        .map_err(|e| SourceError::connect("cannot read current snapshot xmax", e))?
-        .get(0);
+        .map_err(|e| SourceError::connect("cannot read current snapshot xmax", e))?;
+    let in_recovery: bool = row.get(0);
+    if in_recovery {
+        return Err(recovery_error());
+    }
+    let xmax_str: String = row.get(1);
     let snap_xmax = xmax_str
         .parse::<u64>()
         .map_err(|_| SourceError::protocol(format!("invalid snapshot xmax {xmax_str:?}")))?;
@@ -2451,6 +2475,7 @@ mod tests {
         };
         let full_ok = ReadGuardRow {
             database: "app".into(),
+            in_recovery: false,
             system_identifier: Some("12345".into()),
             timeline_id: Some(2),
         };
@@ -2458,10 +2483,20 @@ mod tests {
 
         let managed_ok = ReadGuardRow {
             database: "app".into(),
+            in_recovery: false,
             system_identifier: None,
             timeline_id: None,
         };
         assert!(verify_read_guard(&managed_ok, &expected).is_ok());
+
+        let standby = ReadGuardRow {
+            in_recovery: true,
+            ..full_ok.clone()
+        };
+        assert!(matches!(
+            verify_read_guard(&standby, &expected).unwrap_err(),
+            SourceError::Connect { .. }
+        ));
 
         let wrong_db = ReadGuardRow {
             database: "other".into(),

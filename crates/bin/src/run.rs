@@ -1708,6 +1708,7 @@ async fn run_postgres(
                 &tls,
             )?;
             src_cfg.toast_readbacks = Some(metrics.toast_readbacks_total.clone());
+            src_cfg.waiting_for_commit = Some(metrics.waiting_for_commit.clone());
             if !polling {
                 // Read-only preflight: never create/drop a publication or slot
                 // or write stream state before this instance holds the lease.
@@ -2811,6 +2812,7 @@ fn wal_config(
         auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
         toast_column_filter,
         toast_readbacks: None,
+        waiting_for_commit: None,
         expected_read_server: None,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     })

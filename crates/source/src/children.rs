@@ -665,7 +665,146 @@ pub struct ToastGroupOutcome {
 /// Upper bounds for one TOAST read-back group.
 pub const MAX_TOAST_CHUNK_ROWS: usize = 1000;
 pub const MAX_TOAST_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-const VISIBILITY_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100, 100, 150];
+/// Growing pauses while waiting for a decoded commit to become visible in a
+/// primary snapshot (capped at 5s). Waiting here does not count as a reconnect.
+const VISIBILITY_BACKOFF_MS: &[u64] =
+    &[5, 10, 20, 40, 80, 150, 300, 600, 1_000, 2_000, 3_000, 5_000];
+const VISIBILITY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_RENAME_RETRIES: usize = 16;
+
+/// Result of opening a visibility-verified read-back transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadTxStart {
+    /// The `BEGIN READ ONLY` transaction is open, verified, and ready.
+    Open,
+    /// Shutdown fired while waiting for the commit to become visible; no
+    /// transaction is left open.
+    Shutdown,
+}
+
+struct WaitingGaugeGuard<'a>(Option<&'a std::sync::atomic::AtomicU64>);
+
+impl<'a> WaitingGaugeGuard<'a> {
+    fn set(&self) {
+        if let Some(g) = self.0 {
+            g.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for WaitingGaugeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.0 {
+            g.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+async fn wait_shutdown_signal(shutdown: &tokio::sync::watch::Receiver<bool>) {
+    let mut rx = shutdown.clone();
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+struct VisibilityWaiter<'a> {
+    fallback_schema: &'a str,
+    fallback_table: &'a str,
+    txn_xid: Option<u32>,
+    shutdown: &'a tokio::sync::watch::Receiver<bool>,
+    gauge: WaitingGaugeGuard<'a>,
+    attempt: usize,
+    wait_started: Option<tokio::time::Instant>,
+    next_warn: Option<tokio::time::Instant>,
+}
+
+impl<'a> VisibilityWaiter<'a> {
+    fn new(
+        fallback_schema: &'a str,
+        fallback_table: &'a str,
+        txn_xid: Option<u32>,
+        shutdown: &'a tokio::sync::watch::Receiver<bool>,
+        waiting_gauge: Option<&'a std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            fallback_schema,
+            fallback_table,
+            txn_xid,
+            shutdown,
+            gauge: WaitingGaugeGuard(waiting_gauge),
+            attempt: 0,
+            wait_started: None,
+            next_warn: None,
+        }
+    }
+
+    async fn sleep_or_shutdown(&mut self) -> ReadTxStart {
+        if *self.shutdown.borrow() {
+            return ReadTxStart::Shutdown;
+        }
+        let now = tokio::time::Instant::now();
+        let started = *self.wait_started.get_or_insert(now);
+        let warn_at = *self
+            .next_warn
+            .get_or_insert(started + VISIBILITY_WARN_INTERVAL);
+        self.gauge.set();
+        if now >= warn_at {
+            tracing::warn!(
+                target: "pg2osync::source",
+                "{}.{}: still waiting for transaction xid {:?} to become visible in snapshot \
+                 after {}s (check synchronous_standby_names or a long-running commit on the \
+                 primary); retrying without reconnecting or confirming position",
+                self.fallback_schema,
+                self.fallback_table,
+                self.txn_xid,
+                now.saturating_duration_since(started).as_secs()
+            );
+            self.next_warn = Some(now + VISIBILITY_WARN_INTERVAL);
+        }
+        let delay_ms = VISIBILITY_BACKOFF_MS[self.attempt.min(VISIBILITY_BACKOFF_MS.len() - 1)];
+        self.attempt = self.attempt.saturating_add(1);
+        tokio::select! {
+            biased;
+            _ = wait_shutdown_signal(self.shutdown) => ReadTxStart::Shutdown,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => ReadTxStart::Open,
+        }
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_xid_visibility<F, Fut>(
+    fallback_schema: &str,
+    fallback_table: &str,
+    txn_xid: Option<u32>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_gauge: Option<&std::sync::atomic::AtomicU64>,
+    mut attempt_open: F,
+) -> Result<ReadTxStart>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let mut waiter = VisibilityWaiter::new(
+        fallback_schema,
+        fallback_table,
+        txn_xid,
+        shutdown,
+        waiting_gauge,
+    );
+    loop {
+        if *shutdown.borrow() {
+            return Ok(ReadTxStart::Shutdown);
+        }
+        if attempt_open().await? {
+            return Ok(ReadTxStart::Open);
+        }
+        if waiter.sleep_or_shutdown().await == ReadTxStart::Shutdown {
+            return Ok(ReadTxStart::Shutdown);
+        }
+    }
+}
 
 /// Partition row byte estimates into contiguous groups bounded by `max_bytes`
 /// and `max_rows`. A single row larger than `max_bytes` gets a group of its own.
@@ -805,11 +944,79 @@ async fn live_columns_by_oid(
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
 }
 
+async fn relation_oid_by_name(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    fallback_schema: &str,
+    fallback_table: &str,
+) -> Result<Option<u32>> {
+    let row = client
+        .query_opt(
+            "SELECT c.oid::bigint \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .await
+        .map_err(|e| classify_toast_query_error(fallback_schema, fallback_table, e))?;
+    Ok(row.and_then(|r| u32::try_from(r.get::<_, i64>(0)).ok()))
+}
+
+enum LockRelationOutcome {
+    Locked,
+    NameChanged,
+    PermissionDenied(tokio_postgres::Error),
+}
+
+/// Acquire `ACCESS SHARE` on `schema.table` (the same lock a `SELECT` takes,
+/// allowed inside `BEGIN READ ONLY` with `SELECT` privilege) and re-check
+/// that the locked name still resolves to `rel_oid`. Holding the lock before
+/// reading guarantees a concurrent rename/swap cannot cause `SELECT` to return
+/// rows from a different table.
+async fn lock_and_verify_relation_oid(
+    client: &Client,
+    rel_oid: u32,
+    schema: &str,
+    table: &str,
+) -> Result<LockRelationOutcome> {
+    let lock_sql = format!(
+        "LOCK TABLE {}.{} IN ACCESS SHARE MODE",
+        pg_quote_ident(schema),
+        pg_quote_ident(table),
+    );
+    match client.batch_execute(&lock_sql).await {
+        Ok(()) => {}
+        Err(e)
+            if e.as_db_error()
+                .is_some_and(|db| db.code().code() == "42P01") =>
+        {
+            return Ok(LockRelationOutcome::NameChanged);
+        }
+        Err(e)
+            if e.as_db_error()
+                .is_some_and(|db| db.code().code() == "42501") =>
+        {
+            return Ok(LockRelationOutcome::PermissionDenied(e));
+        }
+        Err(e) => return Err(classify_toast_query_error(schema, table, e)),
+    }
+    let current = relation_oid_by_name(client, schema, table, schema, table).await?;
+    if current == Some(rel_oid) {
+        Ok(LockRelationOutcome::Locked)
+    } else {
+        Ok(LockRelationOutcome::NameChanged)
+    }
+}
+
 /// Begin a `BEGIN READ ONLY` transaction verified against `expected_server` and
 /// transaction visibility of `txn_xid`. When `disable_rls` is true, sets
 /// `LOCAL row_security = off` so hidden rows error (`42501`) instead of looking
 /// absent. Leaves the transaction open; caller must close it via
-/// [`finish_read_tx`].
+/// [`finish_read_tx`]. Waiting for `txn_xid` visibility never burns reconnect
+/// attempts and exits cleanly on `shutdown`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn begin_verified_read_tx(
     client: &Client,
     fallback_schema: &str,
@@ -818,7 +1025,9 @@ pub(crate) async fn begin_verified_read_tx(
     expected_server: Option<&crate::catalog::ExpectedReadServer>,
     txn_xid: Option<u32>,
     disable_rls: bool,
-) -> Result<()> {
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_gauge: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<ReadTxStart> {
     let pg13_plus = match txn_xid {
         Some(xid) if xid >= 3 => cache.is_pg13_plus(client).await?,
         _ => true,
@@ -828,8 +1037,17 @@ pub(crate) async fn begin_verified_read_tx(
     } else {
         "BEGIN READ ONLY;"
     };
-    let mut attempt = 0usize;
+    let mut waiter = VisibilityWaiter::new(
+        fallback_schema,
+        fallback_table,
+        txn_xid,
+        shutdown,
+        waiting_gauge,
+    );
     loop {
+        if *shutdown.borrow() {
+            return Ok(ReadTxStart::Shutdown);
+        }
         let include_control = cache.can_read_control_fns.unwrap_or(true);
         client
             .batch_execute(begin_sql)
@@ -853,24 +1071,13 @@ pub(crate) async fn begin_verified_read_tx(
                 if expected_server.is_some() && cache.can_read_control_fns.is_none() {
                     cache.can_read_control_fns = Some(include_control);
                 }
-                return Ok(());
+                return Ok(ReadTxStart::Open);
             }
             Ok(false) => {
                 let _ = client.batch_execute("ROLLBACK").await;
-                if let Some(&delay_ms) = VISIBILITY_BACKOFF_MS.get(attempt) {
-                    attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    continue;
+                if waiter.sleep_or_shutdown().await == ReadTxStart::Shutdown {
+                    return Ok(ReadTxStart::Shutdown);
                 }
-                return Err(SourceError::connect(
-                    format!(
-                        "{fallback_schema}.{fallback_table}: transaction xid {:?} is not yet \
-                         visible in snapshot after bounded wait; retrying without confirming \
-                         position",
-                        txn_xid
-                    ),
-                    std::io::Error::other("xid not yet visible in snapshot"),
-                ));
             }
             Err(SourceError::Refused { .. }) if include_control => {
                 let _ = client.batch_execute("ROLLBACK").await;
@@ -906,6 +1113,7 @@ pub(crate) async fn finish_read_tx<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn begin_verified_toast_tx(
     client: &Client,
     rel_oid: u32,
@@ -914,8 +1122,10 @@ async fn begin_verified_toast_tx(
     cache: &mut ToastTableCache,
     expected_server: Option<&crate::catalog::ExpectedReadServer>,
     txn_xid: Option<u32>,
-) -> Result<Option<ResolvedRelation>> {
-    begin_verified_read_tx(
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_gauge: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<Option<Option<ResolvedRelation>>> {
+    if begin_verified_read_tx(
         client,
         fallback_schema,
         fallback_table,
@@ -923,10 +1133,16 @@ async fn begin_verified_toast_tx(
         expected_server,
         txn_xid,
         true,
+        shutdown,
+        waiting_gauge,
     )
-    .await?;
+    .await?
+        == ReadTxStart::Shutdown
+    {
+        return Ok(None);
+    }
     match resolve_relation_by_oid(client, rel_oid, fallback_schema, fallback_table).await {
-        Ok(rel) => Ok(rel),
+        Ok(rel) => Ok(Some(rel)),
         Err(e) => {
             let _ = client.batch_execute("ROLLBACK").await;
             Err(e)
@@ -985,6 +1201,7 @@ fn build_toast_unnest_sql(
 /// `MAX_TOAST_CHUNK_BYTES` (32 MiB; a single larger row goes alone), and
 /// streams rows strictly by `unnest(...) WITH ORDINALITY` with `ORDER BY u.ord`.
 /// Returns the count of rows actually answered by PostgreSQL.
+/// Returns `Ok(None)` if `shutdown` fired while waiting for commit visibility.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_toast_group<F>(
     client: &Client,
@@ -995,19 +1212,21 @@ pub async fn resolve_toast_group<F>(
     cache: &mut ToastTableCache,
     expected_server: Option<&crate::catalog::ExpectedReadServer>,
     txn_xid: Option<u32>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_gauge: Option<&std::sync::atomic::AtomicU64>,
     mut on_row: F,
-) -> Result<ToastGroupOutcome>
+) -> Result<Option<ToastGroupOutcome>>
 where
     F: FnMut(usize, Option<serde_json::Map<String, Value>>),
 {
     use futures::TryStreamExt;
 
     if requests.is_empty() {
-        return Ok(ToastGroupOutcome {
+        return Ok(Some(ToastGroupOutcome {
             processed_len: 0,
             dropped_cols: Vec::new(),
             answered_rows: 0,
-        });
+        }));
     }
     let pk_cols: Vec<(String, u32)> = requests[0]
         .raw_pk
@@ -1043,20 +1262,21 @@ where
     }
     let mut dropped_cols: Vec<String> = Vec::new();
     let mut retried_42703 = false;
+    let mut rename_retries = 0usize;
 
     loop {
         if wanted_cols.is_empty() {
             for i in 0..requests.len() {
                 on_row(i, Some(serde_json::Map::new()));
             }
-            return Ok(ToastGroupOutcome {
+            return Ok(Some(ToastGroupOutcome {
                 processed_len: requests.len(),
                 dropped_cols,
                 answered_rows: 0,
-            });
+            }));
         }
 
-        let Some((schema, table, is_partitioned)) = begin_verified_toast_tx(
+        let Some(resolved) = begin_verified_toast_tx(
             client,
             rel_oid,
             fallback_schema,
@@ -1064,9 +1284,14 @@ where
             cache,
             expected_server,
             txn_xid,
+            shutdown,
+            waiting_gauge,
         )
         .await?
         else {
+            return Ok(None);
+        };
+        let Some((schema, table, is_partitioned)) = resolved else {
             client
                 .batch_execute("COMMIT")
                 .await
@@ -1075,12 +1300,59 @@ where
             for i in 0..requests.len() {
                 on_row(i, None);
             }
-            return Ok(ToastGroupOutcome {
+            return Ok(Some(ToastGroupOutcome {
                 processed_len: requests.len(),
                 dropped_cols,
                 answered_rows: 0,
-            });
+            }));
         };
+        // Lock the resolved name in ACCESS SHARE mode and verify it still
+        // maps to `rel_oid` before issuing any table read, so a rename/swap
+        // between catalog lookup and SELECT cannot return another table's rows.
+        match lock_and_verify_relation_oid(client, rel_oid, &schema, &table).await {
+            Ok(LockRelationOutcome::Locked) => {}
+            Ok(LockRelationOutcome::NameChanged) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                rename_retries += 1;
+                if rename_retries > MAX_RENAME_RETRIES {
+                    return Err(SourceError::connect(
+                        format!(
+                            "{fallback_schema}.{fallback_table} (oid {rel_oid}): table kept \
+                             changing name during TOAST read-back; retrying later"
+                        ),
+                        std::io::Error::other("relation name changed repeatedly"),
+                    ));
+                }
+                continue;
+            }
+            Ok(LockRelationOutcome::PermissionDenied(e)) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                // A swap can temporarily put an unreadable table under the old
+                // name; check `pg_class` outside the aborted transaction before
+                // declaring a real permission error.
+                if relation_oid_by_name(client, &schema, &table, fallback_schema, fallback_table)
+                    .await?
+                    != Some(rel_oid)
+                {
+                    rename_retries += 1;
+                    if rename_retries > MAX_RENAME_RETRIES {
+                        return Err(SourceError::connect(
+                            format!(
+                                "{fallback_schema}.{fallback_table} (oid {rel_oid}): table kept \
+                                 changing name during TOAST read-back; retrying later"
+                            ),
+                            std::io::Error::other("relation name changed repeatedly"),
+                        ));
+                    }
+                    continue;
+                }
+                return Err(classify_toast_query_error(&schema, &table, e));
+            }
+            Err(e) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                return Err(e);
+            }
+        }
 
         let mut pk_array_types = Vec::with_capacity(pk_cols.len());
         for (pk_name, _) in &pk_cols {
@@ -1291,6 +1563,9 @@ where
                 // Guard against compressed columns expanding past the budget:
                 // stop before accepting this row and resume from `local_idx`
                 // on the next call (`ORDER BY u.ord` keeps the prefix intact).
+                // This check runs client-side to bound pg2osync memory; a
+                // compressed row at the split boundary may be read again,
+                // which is intentional.
                 if chunk_answered > 0
                     && chunk_bytes.saturating_add(row_bytes) > MAX_TOAST_CHUNK_BYTES
                 {
@@ -1328,13 +1603,9 @@ where
             });
             continue;
         }
-        if tx_res.is_err() {
+        if let Err(e) = tx_res {
             let _ = client.batch_execute("ROLLBACK").await;
-            return tx_res.map(|()| ToastGroupOutcome {
-                processed_len: 0,
-                dropped_cols: Vec::new(),
-                answered_rows: 0,
-            });
+            return Err(e);
         }
         client
             .batch_execute("COMMIT")
@@ -1346,11 +1617,11 @@ where
                 on_row(local_idx, None);
             }
         }
-        return Ok(ToastGroupOutcome {
+        return Ok(Some(ToastGroupOutcome {
             processed_len,
             dropped_cols,
             answered_rows: chunk_answered,
-        });
+        }));
     }
 }
 
@@ -1599,6 +1870,62 @@ mod tests {
         ] {
             assert_eq!(classify_toast_sqlstate(code), ToastErrorClass::Transient);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visibility_wait_keeps_polling_past_reconnect_window_and_stops_on_shutdown() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let gauge = std::sync::atomic::AtomicU64::new(0);
+        let mut calls = 0usize;
+        let result =
+            wait_for_xid_visibility("public", "articles", Some(42), &rx, Some(&gauge), || {
+                calls += 1;
+                let tx = tx.clone();
+                let current = calls;
+                async move {
+                    if current == 15 {
+                        // Signal shutdown well past the old ~500ms limit.
+                        let _ = tx.send(true);
+                    }
+                    Ok(false)
+                }
+            })
+            .await
+            .expect("waiting must not return a reconnect error");
+        assert_eq!(result, ReadTxStart::Shutdown);
+        assert_eq!(calls, 15);
+        assert_eq!(
+            gauge.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "gauge must reset when wait ends"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visibility_wait_succeeds_after_long_sync_standby_pause() {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let gauge = std::sync::atomic::AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let mut calls = 0usize;
+        let result =
+            wait_for_xid_visibility("public", "articles", Some(99), &rx, Some(&gauge), || {
+                calls += 1;
+                let elapsed = start.elapsed();
+                let ready = elapsed >= std::time::Duration::from_secs(125);
+                if calls == 2 {
+                    assert_eq!(
+                        gauge.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "gauge must be set while waiting"
+                    );
+                }
+                async move { Ok(ready) }
+            })
+            .await
+            .expect("long visibility wait must succeed without exhausting reconnects");
+        assert_eq!(result, ReadTxStart::Open);
+        assert!(start.elapsed() >= std::time::Duration::from_secs(125));
+        assert_eq!(gauge.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]

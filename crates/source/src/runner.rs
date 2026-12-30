@@ -87,6 +87,8 @@ pub struct WalSourceConfig {
     pub toast_column_filter: HashMap<(String, String), ToastColumnFilter>,
     /// Shared counter exposed as `pg2osync_toast_readbacks_total`.
     pub toast_readbacks: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Shared gauge exposed as `pg2osync_waiting_for_commit`.
+    pub waiting_for_commit: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Replication session identity verified inside every TOAST read-back
     /// transaction against the SQL connection (database, system_identifier,
     /// timeline, and minimum commit LSN).
@@ -355,7 +357,7 @@ impl WalSource {
                     commit_time_micros,
                     ..
                 } => {
-                    flush_toast_pending(
+                    if !flush_toast_pending(
                         &self.cfg,
                         &mut toast_pending,
                         &mut toast_pending_bytes,
@@ -363,13 +365,18 @@ impl WalSource {
                         &tx,
                         &mut toast_cache,
                         txn_xid,
+                        &shutdown,
                     )
-                    .await?;
+                    .await?
+                    {
+                        client.shutdown().await.ok();
+                        return Ok(());
+                    }
                     // Everything held for this transaction resolves here, before
                     // the boundary that flushes the batch — one query per
                     // collection for the whole group rather than two per row.
                     if let Some(admin) = admin_client {
-                        flush_pending(
+                        if !flush_pending(
                             &self.cfg,
                             &mut pending,
                             &mut parent_toast_meta,
@@ -379,10 +386,15 @@ impl WalSource {
                             &mut key_types,
                             &mut toast_cache,
                             txn_xid,
+                            &shutdown,
                         )
-                        .await?;
+                        .await?
+                        {
+                            client.shutdown().await.ok();
+                            return Ok(());
+                        }
                         for parent in std::mem::take(&mut truncated_child_parents) {
-                            refresh_all_parents(
+                            if !refresh_all_parents(
                                 &self.cfg,
                                 &parent,
                                 admin,
@@ -391,8 +403,13 @@ impl WalSource {
                                 &mut key_types,
                                 &mut toast_cache,
                                 txn_xid,
+                                &shutdown,
                             )
-                            .await?;
+                            .await?
+                            {
+                                client.shutdown().await.ok();
+                                return Ok(());
+                            }
                         }
                     } else {
                         parent_toast_meta.clear();
@@ -459,7 +476,7 @@ impl WalSource {
                             relations.insert(rel.rel_id, rel.clone());
                         }
                         crate::pgoutput::Message::Truncate(tr) => {
-                            flush_toast_pending(
+                            if !flush_toast_pending(
                                 &self.cfg,
                                 &mut toast_pending,
                                 &mut toast_pending_bytes,
@@ -467,8 +484,13 @@ impl WalSource {
                                 &tx,
                                 &mut toast_cache,
                                 txn_xid,
+                                &shutdown,
                             )
-                            .await?;
+                            .await?
+                            {
+                                client.shutdown().await.ok();
+                                return Ok(());
+                            }
                             self.handle_truncate(
                                 &tr.rel_ids,
                                 &relations,
@@ -520,10 +542,9 @@ impl WalSource {
                                 }
                                 Classified::Skip => {}
                             }
-                            if toast_pending.len() >= crate::children::MAX_TOAST_CHUNK_ROWS
-                                || toast_pending_bytes >= PENDING_FLUSH_BYTES
-                            {
-                                flush_toast_pending(
+                            if (toast_pending.len() >= crate::children::MAX_TOAST_CHUNK_ROWS
+                                || toast_pending_bytes >= PENDING_FLUSH_BYTES)
+                                && !flush_toast_pending(
                                     &self.cfg,
                                     &mut toast_pending,
                                     &mut toast_pending_bytes,
@@ -531,8 +552,12 @@ impl WalSource {
                                     &tx,
                                     &mut toast_cache,
                                     txn_xid,
+                                    &shutdown,
                                 )
-                                .await?;
+                                .await?
+                            {
+                                client.shutdown().await.ok();
+                                return Ok(());
                             }
                             // A transaction large enough to matter is resolved in
                             // pieces rather than held whole: the engine already
@@ -541,8 +566,7 @@ impl WalSource {
                             if (pending.len() >= PENDING_FLUSH_ROWS
                                 || pending.byte_len() >= PENDING_FLUSH_BYTES)
                                 && let Some(admin) = admin_client
-                            {
-                                flush_pending(
+                                && !flush_pending(
                                     &self.cfg,
                                     &mut pending,
                                     &mut parent_toast_meta,
@@ -552,8 +576,12 @@ impl WalSource {
                                     &mut key_types,
                                     &mut toast_cache,
                                     txn_xid,
+                                    &shutdown,
                                 )
-                                .await?;
+                                .await?
+                            {
+                                client.shutdown().await.ok();
+                                return Ok(());
                             }
                         }
                         _ => {}
@@ -1074,9 +1102,10 @@ async fn flush_toast_pending(
     tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
     toast_cache: &mut crate::children::ToastTableCache,
     txn_xid: Option<u32>,
-) -> Result<()> {
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
     if toast_pending.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let needs_sql = toast_pending.iter().any(|(_, m)| m.is_some());
     if !needs_sql {
@@ -1084,7 +1113,7 @@ async fn flush_toast_pending(
             send_change(tx, change).await?;
         }
         *toast_pending_bytes = 0;
-        return Ok(());
+        return Ok(true);
     }
     let Some(admin) = admin else {
         return Err(SourceError::Config(
@@ -1123,7 +1152,7 @@ async fn flush_toast_pending(
                 })
                 .collect();
             let mut keep = vec![true; requests.len()];
-            let outcome = crate::children::resolve_toast_group(
+            let Some(outcome) = crate::children::resolve_toast_group(
                 admin,
                 rel_oid,
                 &schema,
@@ -1132,12 +1161,17 @@ async fn flush_toast_pending(
                 toast_cache,
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
+                shutdown,
+                cfg.waiting_for_commit.as_deref(),
                 |local_idx, result| {
                     let row_idx = req_offset + local_idx;
                     keep[local_idx] = apply_toast_result(&mut rows[row_idx].0, result);
                 },
             )
-            .await?;
+            .await?
+            else {
+                return Ok(false);
+            };
             if let Some(counter) = cfg.toast_readbacks.as_deref() {
                 counter.fetch_add(outcome.answered_rows, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1165,7 +1199,7 @@ async fn flush_toast_pending(
         }
         start = end;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What a decoded row turned out to be.
@@ -1220,15 +1254,16 @@ async fn flush_pending(
     key_types: &mut crate::children::ColumnTypeCache,
     toast_cache: &mut crate::children::ToastTableCache,
     txn_xid: Option<u32>,
-) -> Result<()> {
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
     if pending.is_empty() {
         parent_toast_meta.clear();
-        return Ok(());
+        return Ok(true);
     }
     // Guard junction/second-level walk-ups with the same transaction-visibility
     // check used for TOAST read-backs so a commit still in `SyncRepWaitForLSN`
     // cannot return empty parent sets.
-    crate::children::begin_verified_read_tx(
+    if crate::children::begin_verified_read_tx(
         admin,
         "pending",
         "through",
@@ -1236,8 +1271,14 @@ async fn flush_pending(
         cfg.expected_read_server.as_ref(),
         txn_xid,
         false,
+        shutdown,
+        cfg.waiting_for_commit.as_deref(),
     )
-    .await?;
+    .await?
+        == crate::children::ReadTxStart::Shutdown
+    {
+        return Ok(false);
+    }
     let through_res = resolve_through(cfg, pending, admin, key_types).await;
     crate::children::finish_read_tx(admin, "pending", "through", through_res).await?;
     for table in pending.tables() {
@@ -1248,7 +1289,7 @@ async fn flush_pending(
 
         if metas.is_empty() {
             let mut emitted = emitted_raw;
-            crate::children::begin_verified_read_tx(
+            if crate::children::begin_verified_read_tx(
                 admin,
                 &table.0,
                 &table.1,
@@ -1256,8 +1297,14 @@ async fn flush_pending(
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
                 false,
+                shutdown,
+                cfg.waiting_for_commit.as_deref(),
             )
-            .await?;
+            .await?
+                == crate::children::ReadTxStart::Shutdown
+            {
+                return Ok(false);
+            }
             let read_res: Result<()> = async {
                 let missing = crate::children::keys_needing_refetch(&emitted, named);
                 if !missing.is_empty() {
@@ -1354,7 +1401,7 @@ async fn flush_pending(
                     })
                     .collect();
                 let mut keep = vec![true; requests.len()];
-                let outcome = crate::children::resolve_toast_group(
+                let Some(outcome) = crate::children::resolve_toast_group(
                     admin,
                     rel_oid,
                     &table.0,
@@ -1363,12 +1410,17 @@ async fn flush_pending(
                     toast_cache,
                     cfg.expected_read_server.as_ref(),
                     txn_xid,
+                    shutdown,
+                    cfg.waiting_for_commit.as_deref(),
                     |local_idx, result| {
                         keep[local_idx] =
                             apply_toast_result(&mut paired[start + local_idx].0, result);
                     },
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(false);
+                };
                 if let Some(counter) = cfg.toast_readbacks.as_deref() {
                     counter.fetch_add(outcome.answered_rows, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1397,7 +1449,7 @@ async fn flush_pending(
             for r in &group {
                 present_keys.push(r.pk().clone());
             }
-            crate::children::begin_verified_read_tx(
+            if crate::children::begin_verified_read_tx(
                 admin,
                 &table.0,
                 &table.1,
@@ -1405,8 +1457,14 @@ async fn flush_pending(
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
                 false,
+                shutdown,
+                cfg.waiting_for_commit.as_deref(),
             )
-            .await?;
+            .await?
+                == crate::children::ReadTxStart::Shutdown
+            {
+                return Ok(false);
+            }
             let attach_res: Result<()> = async {
                 let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = group
                     .iter_mut()
@@ -1438,7 +1496,7 @@ async fn flush_pending(
             .collect();
         if !missing.is_empty() {
             let mut refetched = Vec::new();
-            crate::children::begin_verified_read_tx(
+            if crate::children::begin_verified_read_tx(
                 admin,
                 &table.0,
                 &table.1,
@@ -1446,8 +1504,14 @@ async fn flush_pending(
                 cfg.expected_read_server.as_ref(),
                 txn_xid,
                 false,
+                shutdown,
+                cfg.waiting_for_commit.as_deref(),
             )
-            .await?;
+            .await?
+                == crate::children::ReadTxStart::Shutdown
+            {
+                return Ok(false);
+            }
             let refetch_res: Result<()> = async {
                 let pk_column = cfg.parent_pk_column(&table.0, &table.1);
                 let found = crate::children::refetch_parents(
@@ -1488,7 +1552,7 @@ async fn flush_pending(
         }
     }
     pending.clear_seen();
-    Ok(())
+    Ok(true)
 }
 
 /// Refresh every row of a parent table after one of its child, junction or
@@ -1506,11 +1570,12 @@ async fn refresh_all_parents(
     key_types: &mut crate::children::ColumnTypeCache,
     toast_cache: &mut crate::children::ToastTableCache,
     txn_xid: Option<u32>,
-) -> Result<()> {
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<bool> {
     let specs = cfg.children.get(table).cloned().unwrap_or_default();
     let aggregates = cfg.aggregates.get(table).cloned().unwrap_or_default();
     if specs.is_empty() && aggregates.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let pk_cols = {
         let admitted = cfg.tables.snapshot();
@@ -1582,7 +1647,7 @@ async fn refresh_all_parents(
             "SELECT to_jsonb(t), {key_select} FROM {quoted_table} t{where_clause} \
              ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}"
         );
-        crate::children::begin_verified_read_tx(
+        if crate::children::begin_verified_read_tx(
             admin,
             &table.0,
             &table.1,
@@ -1590,8 +1655,14 @@ async fn refresh_all_parents(
             cfg.expected_read_server.as_ref(),
             txn_xid,
             false,
+            shutdown,
+            cfg.waiting_for_commit.as_deref(),
         )
-        .await?;
+        .await?
+            == crate::children::ReadTxStart::Shutdown
+        {
+            return Ok(false);
+        }
         let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::new();
         let page_res: Result<(usize, Option<Vec<String>>)> = async {
             let rows = admin
@@ -1661,7 +1732,7 @@ async fn refresh_all_parents(
             break;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Turn the group's child keys into the parents they belong to, before
@@ -1751,6 +1822,7 @@ mod tests {
             auto_recover_lost_slot: true,
             toast_column_filter: HashMap::new(),
             toast_readbacks: None,
+            waiting_for_commit: None,
             expected_read_server: None,
             version_base: pg2osync_core::stream_state::VersionBase::ZERO,
         })

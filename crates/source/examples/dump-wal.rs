@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
         auto_recover_lost_slot: true,
         toast_column_filter: Default::default(),
         toast_readbacks: None,
+        waiting_for_commit: None,
         expected_read_server: None,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     };

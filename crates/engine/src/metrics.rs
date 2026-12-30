@@ -18,6 +18,9 @@ pub struct Metrics {
     /// Reads of the source database to complete updates whose unchanged
     /// TOASTed columns arrived as markers.
     pub toast_readbacks_total: std::sync::Arc<AtomicU64>,
+    /// 1 while the source is waiting for a decoded commit's xid to become
+    /// visible in a primary snapshot (e.g. synchronous standby wait), 0 otherwise.
+    pub waiting_for_commit: std::sync::Arc<AtomicU64>,
     pub sink_errors_total: AtomicU64,
     /// HTTP 401/403 failures returned by the target sink.
     pub sink_auth_errors_total: AtomicU64,
@@ -379,6 +382,13 @@ impl Metrics {
             "counter",
             &src,
             self.toast_readbacks_total.load(Ordering::Relaxed),
+        );
+        out.push(
+            "pg2osync_waiting_for_commit",
+            "1 while waiting for a decoded commit to become visible in a primary snapshot, 0 otherwise",
+            "gauge",
+            &src,
+            self.waiting_for_commit.load(Ordering::Relaxed),
         );
         out.push(
             "pg2osync_sink_errors_total",
