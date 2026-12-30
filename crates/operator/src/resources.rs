@@ -314,6 +314,7 @@ pub fn deployment(
         startup_probe: Some(probe("/healthz", 10, 60)),
         liveness_probe: Some(probe("/healthz", 30, 3)),
         readiness_probe: Some(probe("/healthz", 10, 3)),
+        resources: cr.spec.resources.clone(),
         security_context: Some(container_security_context()),
         volume_mounts: Some(volume_mounts),
         ..Default::default()
@@ -372,6 +373,11 @@ pub fn deployment(
                     // Shared by every source in the pod: SIGTERM drains them
                     // in parallel, but the budget is the whole set's.
                     termination_grace_period_seconds: Some(30),
+                    node_selector: (!cr.spec.node_selector.is_empty())
+                        .then(|| cr.spec.node_selector.clone()),
+                    tolerations: (!cr.spec.tolerations.is_empty())
+                        .then(|| cr.spec.tolerations.clone()),
+                    affinity: cr.spec.affinity.clone(),
                     volumes: Some(volumes),
                     ..Default::default()
                 }),
@@ -488,6 +494,65 @@ mod tests {
         let secret = vol.secret.as_ref().expect("secret volume");
         assert_eq!(secret.secret_name.as_deref(), Some("quorix-ca"));
         assert_eq!(secret.items.as_ref().expect("items")[0].key, "ca.crt");
+    }
+
+    #[test]
+    fn scheduling_fields_reach_the_pod_and_stay_absent_by_default() {
+        let images = Images {
+            pipeline: "img".to_string(),
+            reload_sidecar: "busybox:1.37".to_string(),
+        };
+
+        // Without any of the new fields, the rendered Deployment must carry
+        // none of them so existing pods do not roll on operator upgrade.
+        let default_deploy = deployment(&cr(minimal()), &images, "sum", None);
+        let default_json = serde_json::to_value(&default_deploy).expect("serialize");
+        let default_pod = &default_json["spec"]["template"]["spec"];
+        assert!(default_pod["containers"][0].get("resources").is_none());
+        assert!(default_pod.get("nodeSelector").is_none());
+        assert!(default_pod.get("tolerations").is_none());
+        assert!(default_pod.get("affinity").is_none());
+
+        let mut spec = minimal();
+        spec["resources"] = serde_json::json!({
+            "requests": { "cpu": "100m", "memory": "128Mi" },
+            "limits": { "memory": "512Mi" }
+        });
+        spec["nodeSelector"] = serde_json::json!({ "workload": "cdc" });
+        spec["tolerations"] = serde_json::json!([{
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "cdc",
+            "effect": "NoSchedule"
+        }]);
+        spec["affinity"] = serde_json::json!({
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [{
+                        "matchExpressions": [{
+                            "key": "topology.kubernetes.io/zone",
+                            "operator": "In",
+                            "values": ["eu-central-1a"]
+                        }]
+                    }]
+                }
+            }
+        });
+        let configured = deployment(&cr(spec), &images, "sum", None);
+        let configured_json = serde_json::to_value(&configured).expect("serialize");
+        let pod = &configured_json["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["containers"][0]["resources"]["limits"]["memory"],
+            "512Mi"
+        );
+        assert_eq!(pod["containers"][0]["resources"]["requests"]["cpu"], "100m");
+        assert_eq!(pod["nodeSelector"]["workload"], "cdc");
+        assert_eq!(pod["tolerations"][0]["key"], "dedicated");
+        assert_eq!(
+            pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                [0]["matchExpressions"][0]["values"][0],
+            "eu-central-1a"
+        );
     }
 
     #[test]
