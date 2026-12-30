@@ -10,8 +10,8 @@ use pg2osync_core::checkpoint::{Checkpoint, Lease};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::position::Position;
 use pg2osync_core::sink::{
-    BulkLoadSettings, ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec,
-    LeaseToken, LsnOp, ScannedKey, Sink, SinkAck,
+    ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec, LeaseToken, LsnOp,
+    ScannedKey, Sink, SinkAck,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -521,27 +521,6 @@ impl ElasticsearchSink {
         }
         self.clear_scroll(scroll_id.as_deref()).await;
         result
-    }
-
-    async fn put_settings(&self, index: &str, body: serde_json::Value) -> Result<(), CoreError> {
-        crate::run_guarded(&self.write_guard, async {
-            let (status, body) = self
-                .send(
-                    reqwest::Method::PUT,
-                    &format!("/{index}/_settings"),
-                    Some(body.to_string()),
-                )
-                .await?;
-            if !(200..300).contains(&status) {
-                return Err(crate::status_error(
-                    status,
-                    &format!("settings for {index}"),
-                    &body,
-                ));
-            }
-            Ok(())
-        })
-        .await
     }
 
     pub fn new(cfg: ElasticsearchSinkConfig) -> Result<Self, CoreError> {
@@ -1058,6 +1037,16 @@ impl Sink for ElasticsearchSink {
                 crate::report_mapping(&spec.name, mapping, entry)?;
             }
         }
+        let fixed: Vec<String> = tables
+            .iter()
+            .filter(|s| !s.pattern)
+            .map(|s| s.name.clone())
+            .collect();
+        if let Ok(warnings) = self.check_index_settings(&fixed).await {
+            for warning in warnings {
+                tracing::warn!(target: "pg2osync::sink", "{warning}");
+            }
+        }
         Ok(())
     }
 
@@ -1191,9 +1180,9 @@ impl Sink for ElasticsearchSink {
         self.refresh_target(&indices.join(",")).await
     }
 
-    async fn begin_bulk_load(&self, indices: &[String]) -> Result<BulkLoadSettings, CoreError> {
+    async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {
         if indices.is_empty() {
-            return Ok(BulkLoadSettings::default());
+            return Ok(Vec::new());
         }
         let (status, body) = self
             .send(
@@ -1202,55 +1191,20 @@ impl Sink for ElasticsearchSink {
                 None,
             )
             .await?;
+        if status == 404 {
+            return Ok(Vec::new());
+        }
         if !(200..300).contains(&status) {
             return Err(crate::status_error(status, "get settings", &body));
         }
-        if !body.is_object() {
-            return Err(CoreError::Sink(format!(
-                "get settings returned non-object body: {body}"
-            )));
-        }
-        let mut saved = Vec::new();
-        for index in indices {
-            let settings = &body[index]["settings"]["index"];
-            // "-1" means an earlier load never got to put it back; restoring
-            // that value would make the damage permanent
-            let refresh = settings["refresh_interval"]
-                .as_str()
-                .map(str::to_string)
-                .filter(|v| v != "-1");
-            let replicas = settings["number_of_replicas"].as_str().map(str::to_string);
-            saved.push((index.clone(), refresh, replicas));
-        }
-        for (index, _, _) in &saved {
-            self.put_settings(
-                index,
-                json!({"index": {"refresh_interval": "-1", "number_of_replicas": 0}}),
-            )
-            .await?;
-        }
-        tracing::info!(target: "pg2osync::sink",
-            "refresh and replicas suspended on {} index(es) for the initial load",
-            saved.len());
-        Ok(BulkLoadSettings(saved))
-    }
-
-    async fn end_bulk_load(&self, saved: &BulkLoadSettings) -> Result<(), CoreError> {
-        for (index, refresh, replicas) in &saved.0 {
-            self.put_settings(
-                index,
-                json!({"index": {
-                    "refresh_interval": refresh,
-                    "number_of_replicas": replicas
-                }}),
-            )
-            .await?;
-        }
-        if !saved.0.is_empty() {
-            tracing::info!(target: "pg2osync::sink",
-                "refresh and replicas restored on {} index(es)", saved.0.len());
-        }
-        Ok(())
+        let data_nodes = match self
+            .send(reqwest::Method::GET, "/_cluster/health", None)
+            .await
+        {
+            Ok((200..=299, health)) => health["number_of_data_nodes"].as_u64().unwrap_or(1),
+            _ => 1,
+        };
+        Ok(crate::degraded_settings_warnings(&body, data_nodes))
     }
 
     async fn scan_keys(

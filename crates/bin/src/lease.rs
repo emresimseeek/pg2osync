@@ -20,8 +20,8 @@ use anyhow::bail;
 use pg2osync_core::checkpoint::{Lease, StreamId};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::sink::{
-    BulkLoadSettings, ConditionalDelete, ConditionalDeleteOutcome, Health, IndexSpec, LeaseToken,
-    LsnOp, Rejection, ScannedKey, Sink, SinkAck, StoredReject,
+    ConditionalDelete, ConditionalDeleteOutcome, Health, IndexSpec, LeaseToken, LsnOp, Rejection,
+    ScannedKey, Sink, SinkAck, StoredReject,
 };
 use pg2osync_engine::metrics::{LeaseState as MetricLeaseState, Metrics};
 use serde_json::Value;
@@ -632,14 +632,8 @@ impl Sink for FencedSink {
         self.inner.refresh(indices).await
     }
 
-    async fn begin_bulk_load(&self, indices: &[String]) -> Result<BulkLoadSettings, CoreError> {
-        self.state.ensure_valid(self.pinned_gen).await?;
-        self.inner.begin_bulk_load(indices).await
-    }
-
-    async fn end_bulk_load(&self, saved: &BulkLoadSettings) -> Result<(), CoreError> {
-        self.state.ensure_valid(self.pinned_gen).await?;
-        self.inner.end_bulk_load(saved).await
+    async fn check_index_settings(&self, indices: &[String]) -> Result<Vec<String>, CoreError> {
+        self.inner.check_index_settings(indices).await
     }
 
     async fn scan_keys(

@@ -893,3 +893,29 @@ searchable: 1.1 seconds.
 - Past that limit nothing grows without bound. The bounded channels held memory
   at 38 MB through a paused target, and the backlog accumulated as retained WAL
   on the source instead — which is the pressure `max_slot_wal_keep_size` caps.
+
+## Large first load
+
+pg2osync never modifies `number_of_replicas` or `refresh_interval`, so a crash
+during a load or rebuild can never leave an index degraded. On a multi-node
+cluster with a very large initial load, writing replicas and refreshing every
+second adds indexing work that you may choose to pause by hand before starting:
+
+```sh
+curl -X PUT "$OS_URL/my_index/_settings" \
+  -H 'Content-Type: application/json' \
+  -d '{"index":{"number_of_replicas":0,"refresh_interval":"-1"}}'
+```
+
+After the load finishes (`streaming`), restore the index settings:
+
+```sh
+curl -X PUT "$OS_URL/my_index/_settings" \
+  -H 'Content-Type: application/json' \
+  -d '{"index":{"number_of_replicas":1,"refresh_interval":null}}'
+```
+
+Risk: while `number_of_replicas` is `0` a single node loss loses that index's
+data, and while `refresh_interval` is `"-1"` ordinary searches do not see new
+writes. If you forget to restore them, startup logs and `pg2osync validate`
+report the index with the exact `PUT` above.

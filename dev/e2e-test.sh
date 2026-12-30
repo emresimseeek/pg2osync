@@ -4262,6 +4262,90 @@ check "the stream carried on past the cascade" \
   "$(nested 2 "[o['colour'] for o in $(line_of c)['options']]")" "['teal']"
 stop_sync
 
+echo -e "\n\033[1m== 42. a killed load leaves the user's index settings untouched ==\033[0m"
+drop_idle_probe_slots
+LSCONFIG=$(mktemp /tmp/pg2osync-e2e-ls.XXXXXX)
+LSSLOT=pg2osync_e2e_ls
+ls_cleanup() {
+  sync_kill
+  pg "SELECT pg_drop_replication_slot('$LSSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$LSSLOT');" > /dev/null 2>&1 || true
+  pg "DROP PUBLICATION IF EXISTS ${LSSLOT}_pub; DROP TABLE IF EXISTS ls_probe;" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/e2e_ls_probe,e2e_ls_legacy?ignore_unavailable=true" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$LSSLOT" > /dev/null 2>&1 || true
+  rm -f "$LSCONFIG"
+}
+ls_setting() {
+  curl -s "$OS/$1/_settings" | jqf "d.get('$1',{}).get('settings',{}).get('index',{}).get('$2','')"
+}
+trap 'cleanup; resume_cleanup; reject_cleanup; conc_cleanup; rename_cleanup; workers_cleanup; init_cleanup; fan_cleanup; bid_cleanup; shape_cleanup; where_cleanup; join_cleanup; union_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; reindex_cleanup; rate_cleanup; through_cleanup; ra_cleanup; pseudo_cleanup; rl_cleanup; otel_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; ls_cleanup' EXIT
+
+pg "DROP TABLE IF EXISTS ls_probe;" > /dev/null 2>&1
+pg "CREATE TABLE ls_probe(id bigint primary key, payload text);
+    INSERT INTO ls_probe SELECT g, repeat('x', 64) FROM generate_series(1, 20000) g;" > /dev/null
+curl -s -XDELETE "$OS/e2e_ls_probe,e2e_ls_legacy?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$LSSLOT" > /dev/null
+curl -s -XPUT "$OS/e2e_ls_probe" -H 'Content-Type: application/json' \
+  -d '{"settings":{"number_of_shards":1,"number_of_replicas":2,"refresh_interval":"5s"}}' > /dev/null
+
+cat > "$LSCONFIG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$LSSLOT"
+publication = "${LSSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 42))"
+
+[engine]
+load_max_rows_per_sec = 4000
+
+[sync.ls_probe]
+table = "public.ls_probe"
+index = "e2e_ls_probe"
+TOML
+
+sync_spawn "$LSCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_ls_probe)" -ge 1000 ] 2>/dev/null && break
+  sleep 0.5
+done
+check "settings stayed unchanged during load (refresh_interval)" "$(ls_setting e2e_ls_probe refresh_interval)" "5s"
+check "settings stayed unchanged during load (number_of_replicas)" "$(ls_setting e2e_ls_probe number_of_replicas)" "2"
+sync_kill
+check "settings stayed unchanged after kill -9 (refresh_interval)" "$(ls_setting e2e_ls_probe refresh_interval)" "5s"
+check "settings stayed unchanged after kill -9 (number_of_replicas)" "$(ls_setting e2e_ls_probe number_of_replicas)" "2"
+
+# Restart unthrottled and verify all rows arrive with settings still intact.
+sed -i.bak '/^load_max_rows_per_sec/d' "$LSCONFIG" && rm -f "${LSCONFIG}.bak"
+sync_spawn "$LSCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_ls_probe)" = "20000" ] && break
+  sleep 1
+done
+check "restart loaded all rows after kill -9" "$(os_count e2e_ls_probe)" "20000"
+check "settings stayed unchanged after restart (refresh_interval)" "$(ls_setting e2e_ls_probe refresh_interval)" "5s"
+check "settings stayed unchanged after restart (number_of_replicas)" "$(ls_setting e2e_ls_probe number_of_replicas)" "2"
+stop_sync
+
+# Index left with refresh_interval = -1 by 2.0.1 is reported by validate (read-only).
+curl -s -XPUT "$OS/e2e_ls_legacy" -H 'Content-Type: application/json' \
+  -d '{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"-1"}}' > /dev/null
+sed 's/e2e_ls_probe/e2e_ls_legacy/' "$LSCONFIG" > "${LSCONFIG}.legacy"
+val_out=$($BIN validate -c "${LSCONFIG}.legacy" 2>&1 || true)
+rm -f "${LSCONFIG}.legacy"
+if grep -q "e2e_ls_legacy has refresh_interval = -1" <<< "$val_out"; then
+  ok "validate reports an index stuck at refresh_interval = -1"
+else
+  bad "validate missed degraded index e2e_ls_legacy: $val_out"
+fi
+check "validate does not alter refresh_interval" "$(ls_setting e2e_ls_legacy refresh_interval)" "-1"
+
 
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

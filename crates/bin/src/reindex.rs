@@ -435,22 +435,14 @@ pub async fn run_for(
                 "rebuilding {index_for_run} as {fresh_for_run} from {qualified_owned} ({before} row(s))"
             );
             let started = std::time::Instant::now();
-            // Unlike a re-snapshot's, refresh is suspended for the duration: no alias
-            // points at this index yet, so there is no search to keep serving and
-            // nothing to trade away.
-            let saved = guarded
-                .begin_bulk_load(std::slice::from_ref(&fresh_for_run))
-                .await?;
-            let read = resnapshot::load_one(
+            resnapshot::load_one(
                 &rebuilt,
                 &source_url_owned,
                 &admin_url_owned,
                 guarded.clone(),
                 &scope,
             )
-            .await;
-            guarded.end_bulk_load(&saved).await?;
-            read?;
+            .await?;
             guarded
                 .refresh(std::slice::from_ref(&fresh_for_run))
                 .await?;
