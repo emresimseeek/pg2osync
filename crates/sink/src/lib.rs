@@ -3068,12 +3068,10 @@ impl Sink for OpenSearchSink {
         }
         self.ensure_batch_indexes(&batch).await?;
         let claimer = lock(&self.index_claimer).clone();
-        if let Some(claimer) = claimer {
-            claimer(collect_batch_indices(&batch)).await?;
-        }
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
-        // written in the runs between cascades, in order.
+        // written in the runs between cascades, in order. Claim right before
+        // each run/cascade so a halting rejection never claims later indices.
         let halt_on_rejection = self
             .halt_on_rejection
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -3091,6 +3089,9 @@ impl Sink for OpenSearchSink {
                 continue;
             };
             if nth > start {
+                if let Some(claimer) = &claimer {
+                    claimer(collect_batch_indices(&batch[start..nth])).await?;
+                }
                 let (_, perm) = self
                     .bulk_with_retry(&batch[start..nth], &self.retry)
                     .await?;
@@ -3104,6 +3105,9 @@ impl Sink for OpenSearchSink {
                     });
                 }
             }
+            if let Some(claimer) = &claimer {
+                claimer(vec![index.clone()]).await?;
+            }
             self.delete_children(
                 index,
                 field,
@@ -3115,6 +3119,9 @@ impl Sink for OpenSearchSink {
             start = nth + 1;
         }
         if start < batch.len() {
+            if let Some(claimer) = &claimer {
+                claimer(collect_batch_indices(&batch[start..])).await?;
+            }
             let (_, perm) = self.bulk_with_retry(&batch[start..], &self.retry).await?;
             permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
         }

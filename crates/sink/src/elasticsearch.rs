@@ -1087,12 +1087,10 @@ impl Sink for ElasticsearchSink {
         }
         self.ensure_batch_indexes(&batch).await?;
         let claimer = crate::lock(&self.index_claimer).clone();
-        if let Some(claimer) = claimer {
-            claimer(crate::collect_batch_indices(&batch)).await?;
-        }
         // A cascade is not a bulk action, and it has to run after the parent's
         // own delete and before anything that follows it, so the batch is
-        // written in the runs between cascades, in order.
+        // written in the runs between cascades, in order. Claim right before
+        // each run/cascade so a halting rejection never claims later indices.
         let halt_on_rejection = self
             .halt_on_rejection
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1110,6 +1108,9 @@ impl Sink for ElasticsearchSink {
                 continue;
             };
             if nth > start {
+                if let Some(claimer) = &claimer {
+                    claimer(crate::collect_batch_indices(&batch[start..nth])).await?;
+                }
                 let (_, perm) = self.bulk_with_retry(&batch[start..nth]).await?;
                 // a rejection is paired with its operation by position, so a
                 // run's positions have to be put back where the batch has them
@@ -1121,11 +1122,17 @@ impl Sink for ElasticsearchSink {
                     });
                 }
             }
+            if let Some(claimer) = &claimer {
+                claimer(vec![index.clone()]).await?;
+            }
             self.delete_children(index, field, parent_name, parent_id, *version)
                 .await?;
             start = nth + 1;
         }
         if start < batch.len() {
+            if let Some(claimer) = &claimer {
+                claimer(crate::collect_batch_indices(&batch[start..])).await?;
+            }
             let (_, perm) = self.bulk_with_retry(&batch[start..]).await?;
             permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
         }
@@ -3866,9 +3873,13 @@ mod tests {
             .expect("first half rejection must return without sending second half");
         assert_eq!(ack2.rejected.len(), 1);
         assert_eq!(ack2.rejected[0].doc_id, "1");
-        assert_eq!(seen2.lock().unwrap().len(), 2, "second half must not be sent");
+        assert_eq!(
+            seen2.lock().unwrap().len(),
+            2,
+            "second half must not be sent"
+        );
 
-        // Cascade after a rejected run must not execute in halt mode.
+        // Cascade and later run for another index must not execute or be claimed in halt mode.
         let (url3, seen3) = queued_target(vec![(
             200,
             r#"{"errors":true,"items":[{"index":{"_id":"1","status":400,"error":{"type":"mapper_parsing_exception","reason":"bad doc"}}}]}"#
@@ -3876,6 +3887,15 @@ mod tests {
         )])
         .await;
         let sink3 = es_sink(url3);
+        let claimed3 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let c3 = claimed3.clone();
+        sink3.set_index_claimer(std::sync::Arc::new(move |names| {
+            let c3 = c3.clone();
+            Box::pin(async move {
+                c3.lock().unwrap().push(names);
+                Ok(())
+            })
+        }));
         let ack3 = sink3
             .write(vec![
                 op("1"),
@@ -3889,11 +3909,27 @@ mod tests {
                         version: Some(11),
                     },
                 },
-                op("3"),
+                LsnOp {
+                    position: Some(pg2osync_core::position::Position::from_bytes(b"3")),
+                    op: DocumentOp::Upsert {
+                        index: "index-b".into(),
+                        id: "3".into(),
+                        alias: None,
+                        routing: None,
+                        doc: json!({"id": "3"}),
+                        version: Some(12),
+                        pipeline: None,
+                    },
+                },
             ])
             .await
             .expect("must return rejection before running cascade");
         assert_eq!(ack3.rejected.len(), 1);
         assert_eq!(seen3.lock().unwrap().len(), 1, "cascade must not run");
+        assert_eq!(
+            *claimed3.lock().unwrap(),
+            vec![vec!["orders-alias".to_string()]],
+            "must claim only the run before the cascade, never index-b"
+        );
     }
 }
