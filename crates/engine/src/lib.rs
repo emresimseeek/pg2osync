@@ -1473,11 +1473,11 @@ async fn sink_loop(
         }
     }
     if let Some(err) = halt_err {
-        // The requests still open were already sent, so nothing is lost by
-        // dropping them — but leaving them running would let a write land after
-        // the pipeline decided to stop.
-        for (handle, _) in &inflight {
+        // Abort open requests and wait for their tasks to exit so nothing keeps
+        // writing to the target after the pipeline has stopped.
+        while let Some((handle, _)) = inflight.pop_front() {
             handle.abort();
+            let _ = handle.await;
         }
         return Err(err);
     }

@@ -1841,7 +1841,7 @@ Defaults are production-sane; tune only against measurements.
 |---|---|---|
 | `batch_size` | `500` | Rows per sink request |
 | `batch_max_bytes` | `10485760` | Approximate byte ceiling per request; whichever limit hits first splits the batch |
-| `write_concurrency` | `1` | Write requests open against the target at once. One at a time is what the initial load is limited by, not the source read; raising it multiplies the load on the target |
+| `write_concurrency` | `1` | Write requests open against the target at once. One at a time is what the initial load is limited by, not the source read; raising it multiplies the load on the target. On a halt, up to `write_concurrency` batches already in flight may still finish writing (the checkpoint does not advance past the rejected batch, so replay is idempotent) |
 | `load_max_rows_per_sec` | unset | Ceiling on how many rows a second the initial load, a re-snapshot and a rebuild take in. Unset means unlimited; `0` is refused. Load rows only — the stream is never held back |
 | `txn_buffer_cap_mb` | `256` | Warning threshold for one open transaction |
 | `retry_max` | `10` | Attempts per request before the pipeline stops |
