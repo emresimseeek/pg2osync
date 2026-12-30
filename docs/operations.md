@@ -797,24 +797,34 @@ pipelines reload every configured table once on the first `2.1.0` start
 
 ## Performance
 
-First load, latency and one large transaction, measured with the schema and the
-workload of `dev/benchmark.sh` and 1,000,000 rows on an Apple M4 (10 cores,
-32 GB). PostgreSQL 17 and the target ran in Docker with 2 CPUs and 2 GB each,
-OpenSearch with a heap of 512 MB; the median of three runs in turn. In every run
-the number of documents equalled the number of rows before a time was taken:
+First load, latency and one large transaction of pg2osync 2.1.0, measured with
+the schema and the workload of `dev/benchmark.sh` and 1,000,000 rows on an
+Apple M4 (10 cores, 32 GB) with macOS 27.3. pg2osync was a release build of
+commit `9222ac4` and ran natively; PostgreSQL 17 and the target ran in Docker
+29.10 with 2 CPUs and 2 GB each, OpenSearch with a heap of 512 MB. Nothing else
+ran on the machine. Each figure is the median of three runs, the two targets in
+turn, and in every run the number of documents equalled the number of rows
+before a time was taken:
 
 | Metric | Quorix 1.2.1 | OpenSearch 3.10.1 |
 |---|---|---|
-| Initial load | **9.3 s** (~108,000 docs/s) | **22.7 s** (~44,000 docs/s) |
-| One 50K-row transaction | 0.71 s | 0.98 s |
+| Initial load | **8.8 s** (~113,000 docs/s) | **21.7 s** (~46,000 docs/s) |
+| One 50K-row transaction | 0.71 s | 1.24 s |
 | Pipeline latency, commit to indexed | p50 1 ms, p99 2 ms | p50 1 ms, p99 2 ms |
-| Commit to searchable, single row, with a forced refresh | p50 49 ms, p99 75 ms | p50 56 ms, p99 93 ms |
-| Peak memory of pg2osync during the load | 94 MB | 120 MB |
-| Peak memory of the target during the load | 311 MB | 912 MB |
+| Commit to searchable, single row, with a forced refresh | p50 47 ms, p99 74 ms | p50 55 ms, p99 73 ms |
+| Peak memory of pg2osync during the load | 94 MB | 108 MB |
+| Peak memory of the target during the load | 308 MB | 910 MB |
 
 In 30 minutes of `dev/soak.sh` against Quorix 1.2.1 with faults in between,
-3,892,096 rows arrived as 3,892,096 documents, and the memory of pg2osync stayed
-at 45 MB over the last quarter of an hour.
+3,949,151 rows arrived as 3,949,151 documents, and the memory of pg2osync stayed
+at about 84 MB over the last quarter of an hour.
+
+The initial load leaves `number_of_replicas` and `refresh_interval` as they are.
+On two OpenSearch 3.10.1 nodes (2 CPUs and 2 GB each) with one replica, loading
+1,000,000 rows of about 1 KB took 33 s that way and 26 s with both switched off
+for the load, as 2.0.1 did, but the index was green with its replica after 33 s
+against 35 s, at about the same CPU time of the cluster (two runs of each,
+`dev/measure-bulk-settings.sh`).
 
 The figures below are older. They were measured with `dev/benchmark.sh` on an
 Apple M2 laptop (8 cores, 16 GB) against dockerized PostgreSQL 17.11 and

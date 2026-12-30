@@ -26,8 +26,9 @@ export PG2OSYNC_SOURCE_URL="postgres://postgres:postgres@localhost:15432/sourced
 pg()      { docker exec "$PG_CONTAINER" psql -U postgres -d sourcedb -qtAc "$1"; }
 refresh() { curl -s -XPOST "$OS/bench_docs/_refresh" > /dev/null; }
 count()   { curl -s "$OS/bench_docs/_count" | python3 -c "import sys,json;print(json.load(sys.stdin).get('count',0))"; }
-# exact series match: a substring match would also pick up the HELP/TYPE lines
-metric()  { curl -s http://127.0.0.1:9113/metrics | awk -v k="$1" '$1 == k {print $2}'; }
+# every series carries a source label: match the name up to the brace, so that
+# the HELP and TYPE lines stay out, and add up what the optional label leaves
+metric()  { curl -s http://127.0.0.1:9113/metrics | awk -v k="$1{" -v label="${2:-}" 'index($1, k) == 1 && index($1, label) {s += $2; n++} END {if (n) print s}'; }
 now()     { python3 -c "import time;print(time.time())"; }
 
 stop_sync() { pkill -f "pg2osync run" 2> /dev/null || true; }
@@ -122,7 +123,7 @@ print(f"   commit to searchable ms (incl. client + refresh): "
 PY
 echo -n "   pipeline commit-to-indexed ms (from /metrics): "
 for q in 0.5 0.9 0.99; do
-  printf "p%s=%s " "$(python3 -c "print(int(float('$q')*100))")" "$(metric "pg2osync_latency_ms{quantile=\"$q\"}")"
+  printf "p%s=%s " "$(python3 -c "print(int(float('$q')*100))")" "$(metric pg2osync_latency_ms "quantile=\"$q\"")"
 done
 echo
 
@@ -140,7 +141,7 @@ done
 python3 -c "print(f'   {$BIG_TXN} rows propagated in {$(now) - $start:.1f}s')"
 
 echo "== 4. steady state =="
-echo "   events: $(metric 'pg2osync_events_total{type="row"}')"
+echo "   events: $(metric pg2osync_events_total)"
 echo "   batches: $(metric pg2osync_batches_flushed)"
 # sampled after a checkpoint interval: between an ack and the next checkpoint
 # write there is always a gap, and reading it immediately measures that gap

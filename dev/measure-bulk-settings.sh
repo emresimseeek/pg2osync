@@ -22,6 +22,8 @@ OS_CPUS=${OS_CPUS:-2}
 OS_MEM=${OS_MEM:-2g}
 PG_CPUS=${PG_CPUS:-2}
 PG_MEM=${PG_MEM:-1g}
+# half seconds one load may take
+LOAD_LIMIT=${LOAD_LIMIT:-3600}
 
 STAMP="$(date +%Y%m%d-%H%M%S)-$$"
 NET="pg2osync-mbs-${STAMP}"
@@ -40,7 +42,7 @@ cleanup() {
     kill -9 "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   fi
-  docker rm -f "$OS1_C" "$OS2_C" "$PG_C" > /dev/null 2>&1 || true
+  docker rm -fv "$OS1_C" "$OS2_C" "$PG_C" > /dev/null 2>&1 || true
   docker network rm "$NET" > /dev/null 2>&1 || true
   rm -f "$CFG" "$LOG"
 }
@@ -94,7 +96,7 @@ done
 
 echo "waiting for PostgreSQL and seeding $ROWS rows (~1 KB each)"
 for _ in $(seq 1 60); do
-  docker exec "$PG_C" pg_isready -U postgres -d bench > /dev/null 2>&1 && break
+  docker exec "$PG_C" pg_isready -h 127.0.0.1 -U postgres -d bench > /dev/null 2>&1 && break
   sleep 1
 done
 docker exec "$PG_C" psql -U postgres -d bench -c \
@@ -163,17 +165,31 @@ TOML
   PG2OSYNC_SOURCE_URL="$PG_URL" "$BIN" run -c "$CFG" > "$LOG" 2>&1 &
   PID=$!
 
-  for _ in $(seq 1 900); do
+  local ready=0
+  for _ in $(seq 1 "$LOAD_LIMIT"); do
     if ! kill -0 "$PID" 2>/dev/null; then
       echo "pg2osync exited early during $mode #$iter:" >&2
       tail -n 30 "$LOG" >&2
       return 1
     fi
     if curl -sf "http://127.0.0.1:${METRICS_PORT}/readyz" > /dev/null 2>&1; then
+      ready=1
       break
     fi
     sleep 0.5
   done
+  if [ "$ready" != 1 ]; then
+    echo "$mode #$iter: the load was not ready after $((LOAD_LIMIT / 2))s:" >&2
+    tail -n 30 "$LOG" >&2
+    return 1
+  fi
+  local indexed
+  curl -sf -XPOST "$OS_URL/${idx}/_refresh" > /dev/null
+  indexed=$(curl -sf "$OS_URL/${idx}/_count" | python3 -c "import sys,json; print(json.load(sys.stdin)['count'])")
+  if [ "$indexed" != "$ROWS" ]; then
+    echo "$mode #$iter: $indexed documents for $ROWS rows" >&2
+    return 1
+  fi
   t_loaded=$(date +%s.%N)
 
   if [ "$mode" = "old" ]; then
@@ -191,6 +207,18 @@ TOML
   kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
   PID=""
+  # every run has a slot of its own and the server has a fixed number of them;
+  # the server releases one a moment after its reader is gone
+  local dropped=0
+  for _ in $(seq 1 30); do
+    if docker exec "$PG_C" psql -U postgres -d bench -qc \
+      "SELECT pg_drop_replication_slot('${slot}'); DROP PUBLICATION ${slot}_pub;" > /dev/null 2>&1; then
+      dropped=1
+      break
+    fi
+    sleep 1
+  done
+  [ "$dropped" = 1 ] || { echo "cannot drop replication slot ${slot}" >&2; return 1; }
 
   read -r load_s green_s rows_s cpu_s < <(python3 -c "
 t0=$t0; tl=$t_loaded; tg=$t_green; r=$ROWS
