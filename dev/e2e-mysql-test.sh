@@ -391,11 +391,20 @@ my "INSERT INTO composite_probe SELECT IF(id%2=0,'acme','globex'), id, CONCAT('c
       FROM resume_probe WHERE id <= 5000;"
 curl -s -XDELETE "$OS/e2e_mysql_resume,e2e_mysql_composite?ignore_unavailable=true" > /dev/null
 PROG=load-mysql-$RSID-sourcedb_resume_probe
+MANIFEST_R=load-manifest-mysql-$RSID
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$PROG" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/${PROG}-g1" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$MANIFEST_R" > /dev/null
 big_rows=$(my 'SELECT count(*) FROM resume_probe;')
 composite_rows=$(my 'SELECT count(*) FROM composite_probe;')
 
-cursor_len() { curl -s "$OS/.pg2osync_meta/_doc/$PROG" | jqf "len((d.get('_source') or {}).get('after') or [])"; }
+cursor_len() {
+  local g
+  g=$(curl -s "$OS/.pg2osync_meta/_doc/$MANIFEST_R" | jqf "(d.get('_source',{}).get('manifest_table_states') or {}).get('sourcedb.resume_probe',{}).get('generation','')")
+  local key="$PROG"
+  [ -n "$g" ] && [ "$g" != "0" ] && key="${PROG}-g${g}"
+  curl -s "$OS/.pg2osync_meta/_doc/$key" | jqf "len((d.get('_source') or {}).get('after') or [])"
+}
 sync_spawn "$RCONFIG"
 for _ in $(seq 1 120); do
   [ "$(cursor_len)" -ge 1 ] 2> /dev/null && break
@@ -463,10 +472,11 @@ stop_sync
 curl -s -XPUT "$OS/.pg2osync_meta/_doc/mysql-$RSID?refresh=true" -H 'Content-Type: application/json' \
   -d "{\"source\":\"mysql\",\"stream\":\"$RSID\",\"slot_name\":\"$RSID\",\"publication\":\"\",
        \"position\":\"binlog.000001:4\",\"token\":4,\"schema_version\":2}" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/$MANIFEST_R" > /dev/null
 curl -s -XPUT "$OS/.pg2osync_meta/_doc/$PROG?refresh=true" -H 'Content-Type: application/json' \
   -d '{"after":["999999"],"finished":true}' > /dev/null
 my "UPDATE resume_probe SET v='changed-before-the-upgrade' WHERE id = 78;"
-skips_before=$(grep -c "sourcedb.resume_probe was fully loaded by an earlier run" "$LOG" || true)
+skips_before=$(grep -c "sourcedb.resume_probe is marked loaded in the manifest; skipping" "$LOG" || true)
 # The load only upserts and the stream starts from now, so a row deleted while
 # 1.x was stopped is in neither: the run has to say so, and name the rebuild.
 gap_warnings_before=$(grep -c "WARN.*last checkpointed by 1.x" "$LOG" || true)
@@ -479,7 +489,7 @@ done
 check "a refused checkpoint loads again, past finished load records" \
   "$(os_field e2e_mysql_resume 78 v)" "changed-before-the-upgrade"
 check "no table is skipped as already loaded" \
-  "$(grep -c "sourcedb.resume_probe was fully loaded by an earlier run" "$LOG" || true)" "$skips_before"
+  "$(grep -c "sourcedb.resume_probe is marked loaded in the manifest; skipping" "$LOG" || true)" "$skips_before"
 gap_warnings=$(grep "WARN.*last checkpointed by 1.x" "$LOG" || true)
 if [ "$(grep -c . <<< "$gap_warnings")" -gt "$gap_warnings_before" ] \
   && tail -n 1 <<< "$gap_warnings" | grep -qF "pg2osync reindex --table sourcedb.resume_probe"; then
@@ -2577,6 +2587,125 @@ curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null
 check "MySQL quarantine store is empty after replay" \
   "$(curl -s "$OS/.pg2osync_rejects/_count" | jqf "d.get('count', 0)")" "0"
 replay_cleanup
+
+say "MySQL initial load halt in chunk 0 of second table resumes remaining tables"
+MLCONFIG=$(mktemp /tmp/pg2osync-mysql-load-resume.XXXXXX)
+MLSID=990021
+cat > "$MLCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $MLSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[engine]
+on_permanent_rejection = "halt"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 32))"
+
+[sync.a]
+table = "sourcedb.ml_a"
+index = "e2e_ml_a"
+
+[sync.b]
+table = "sourcedb.ml_b"
+index = "e2e_ml_b"
+
+[sync.c]
+table = "sourcedb.ml_c"
+index = "e2e_ml_c"
+TOML
+ml_cleanup() {
+  sync_kill
+  my "DROP TABLE IF EXISTS ml_a, ml_b, ml_c;" > /dev/null 2>&1 || true
+  for idx in e2e_ml_a e2e_ml_b e2e_ml_c; do
+    curl -s -XDELETE "$OS/$idx?ignore_unavailable=true" > /dev/null 2>&1 || true
+  done
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$MLSID" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$MLSID" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" > /dev/null 2>&1 || true
+  for tbl in sourcedb_ml_a sourcedb_ml_b sourcedb_ml_c; do
+    curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-mysql-$MLSID-$tbl" > /dev/null 2>&1 || true
+  done
+  rm -f "$MLCONFIG"
+}
+trap 'cleanup; resume_cleanup; types_cleanup; child_cleanup; where_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; through_cleanup; pseudo_cleanup; rl_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; lease_cleanup; replay_cleanup; ml_cleanup' EXIT
+
+my "DROP TABLE IF EXISTS ml_a, ml_b, ml_c;
+  CREATE TABLE ml_a(id bigint primary key, v varchar(40));
+  CREATE TABLE ml_b(id bigint primary key, amount varchar(40));
+  CREATE TABLE ml_c(id bigint primary key, v varchar(40));
+  INSERT INTO ml_a VALUES (1,'a1'),(2,'a2'),(3,'a3');
+  INSERT INTO ml_b VALUES (1,'not-a-number'),(2,'200'),(3,'300');
+  INSERT INTO ml_c VALUES (1,'c1'),(2,'c2'),(3,'c3');"
+for idx in e2e_ml_a e2e_ml_b e2e_ml_c; do
+  curl -s -XDELETE "$OS/$idx?ignore_unavailable=true" > /dev/null
+done
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$MLSID" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/lease-mysql-$MLSID" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" > /dev/null
+for tbl in sourcedb_ml_a sourcedb_ml_b sourcedb_ml_c; do
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-mysql-$MLSID-$tbl" > /dev/null
+done
+curl -s -XPUT "$OS/e2e_ml_b" -H 'Content-Type: application/json' \
+  -d '{"mappings":{"properties":{"amount":{"type":"integer"}}}}' > /dev/null
+
+ml_log_start=$(wc -l < "$LOG" | tr -d ' ')
+sync_spawn "$MLCONFIG"
+ml_pid=$SYNC_PID
+ml_exit=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$ml_pid" 2>/dev/null; then
+    wait "$ml_pid" || ml_exit=$?
+    break
+  fi
+  sleep 0.5
+done
+if kill -0 "$ml_pid" 2>/dev/null; then
+  bad "MySQL initial load halt did not stop on permanent rejection in ml_b chunk 0"
+  sync_kill
+elif [ "$ml_exit" -ne 0 ]; then
+  ok "MySQL initial load halted on permanent rejection in ml_b chunk 0 (exit $ml_exit)"
+else
+  bad "MySQL initial load exited 0 on permanent rejection in ml_b chunk 0"
+fi
+refresh
+check "ml_a finished before ml_b halted" "$(os_count e2e_ml_a)" "3"
+check "refused row 1 in ml_b is not indexed after chunk 0 halt" "$(os_status e2e_ml_b 1)" "404"
+check "ml_b wrote no progress document before chunk 0 halt" \
+  "$(curl -s -o /dev/null -w '%{http_code}' "$OS/.pg2osync_meta/_doc/load-mysql-$MLSID-sourcedb_ml_b")" "404"
+check "ml_c has not started yet" "$(os_count e2e_ml_c)" "0"
+check "manifest stays unfinished after chunk 0 halt" \
+  "$(curl -s "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" | jqf "d.get('_source',{}).get('finished')")" "False"
+
+my "UPDATE ml_b SET amount='100' WHERE id=1;"
+sync_spawn "$MLCONFIG"
+await_count e2e_ml_b 3
+await_count e2e_ml_c 3
+refresh
+check "after restart ml_a still has all rows" "$(os_count e2e_ml_a)" "3"
+check "after restart ml_b has all rows including fixed row 1" "$(os_count e2e_ml_b)" "3"
+check "after restart ml_c has all rows" "$(os_count e2e_ml_c)" "3"
+manifest_finished="missing"
+for _ in $(seq 1 30); do
+  manifest_finished=$(curl -s "$OS/.pg2osync_meta/_doc/load-manifest-mysql-$MLSID" | jqf "d.get('_source',{}).get('finished')")
+  [ "$manifest_finished" = "True" ] && break
+  sleep 0.5
+done
+check "manifest is marked finished after restart completes" "$manifest_finished" "True"
+ml_log=$(tail -n +"$((ml_log_start + 1))" "$LOG")
+check "restart skipped already-finished ml_a (loaded once total)" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_a' <<< "$ml_log" || true)" "1"
+check "restart loaded ml_b once" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_b' <<< "$ml_log" || true)" "1"
+check "restart loaded ml_c once" \
+  "$(grep -c 'loaded .* from sourcedb\.ml_c' <<< "$ml_log" || true)" "1"
+stop_sync
+ml_cleanup
 
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

@@ -499,6 +499,7 @@ async fn mysql(
         version_base,
         &admitted.append_only,
         cfg.engine.load_max_rows_per_sec,
+        None,
         &on_start,
         &on_done,
     )

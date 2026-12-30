@@ -473,35 +473,31 @@ pub(crate) async fn run_guarded(
     let marks = &scope.marks;
     let is_initial_load = scope.resumable && scope.only.is_none();
     let write_manifest = is_initial_load && stream_state.is_none();
-    let covered_tables: Vec<String> = cfg
-        .sync
-        .values()
-        .filter(|t| scope.covers(&t.table))
-        .map(|t| t.table.clone())
-        .collect();
     let manifest_key = load_manifest_key(stream);
-    let mut manifest_tables = if write_manifest {
-        let mut prior = Vec::new();
-        if let Some(raw) = sink.read_state(&manifest_key).await?
-            && let Some(existing) = LoadManifest::from_doc(&raw)
-            && existing.generation == scope.generation
-        {
-            prior = existing.tables;
-        }
-        for t in &covered_tables {
-            if !prior.contains(t) {
-                prior.push(t.clone());
+    let mut manifest = if write_manifest {
+        let existing = sink
+            .read_state(&manifest_key)
+            .await?
+            .as_ref()
+            .and_then(LoadManifest::from_doc);
+        let configured_names: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
+        let (next, changed) = match existing {
+            Some(prev) => {
+                let (m, _, changed) = prev.reconcile(&configured_names, None);
+                (m, changed)
             }
-        }
-        let manifest = LoadManifest {
-            tables: prior.clone(),
-            finished: false,
-            generation: scope.generation,
+            None => {
+                let mut m = LoadManifest::new_for_tables(&configured_names, None);
+                m.generation = scope.generation;
+                (m, true)
+            }
         };
-        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
-        prior
+        if changed {
+            sink.write_state(&manifest_key, &next.to_doc()).await?;
+        }
+        Some(next)
     } else {
-        covered_tables.clone()
+        None
     };
     let version_base = match &stream_state {
         Some(st_mu) => st_mu.lock().await.version_base()?,
@@ -595,6 +591,7 @@ pub(crate) async fn run_guarded(
                         done: 0,
                     },
                     finished: false,
+                    anchor: None,
                 };
                 if scope.resumable {
                     sink.write_state(&progress_key, &progress.to_doc()).await?;
@@ -704,6 +701,9 @@ pub(crate) async fn run_guarded(
             sink.write_state(&pg2osync_core::stream_state::stream_state_key(stream), &doc)
                 .await?;
             *st = next;
+        } else if let Some(m) = manifest.as_mut() {
+            m.mark_table_loaded(&tbl.table, m.table_generation(&tbl.table));
+            sink.write_state(&manifest_key, &m.to_doc()).await?;
         } else if is_initial_load {
             progress.finished = true;
             sink.write_state(&progress_key, &progress.to_doc()).await?;
@@ -713,23 +713,6 @@ pub(crate) async fn run_guarded(
             "read {} rows from {} in {:.1}s (~{:.0} rows/s) over {} range(s){}",
             count, tbl.table, secs, count as f64 / secs.max(f64::EPSILON), ranges.len(),
             pg2osync_core::load::rate_cap_note(cfg.engine.load_max_rows_per_sec));
-    }
-    // Mark the whole load finished before clearing per-table documents so a
-    // failed clear never reads as a half-finished 2.0.1 load on the next start.
-    if write_manifest {
-        for t in &covered_tables {
-            if !manifest_tables.contains(t) {
-                manifest_tables.push(t.clone());
-            }
-        }
-        // Keep the finished manifest permanently so tables added or renamed
-        // later are detected and loaded without reloading existing tables.
-        let manifest = LoadManifest {
-            tables: manifest_tables,
-            finished: true,
-            generation: scope.generation,
-        };
-        sink.write_state(&manifest_key, &manifest.to_doc()).await?;
     }
     // Nothing left to resume in this generation, so clear per-table progress.
     for key in progress_keys {

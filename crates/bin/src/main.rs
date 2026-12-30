@@ -3485,6 +3485,31 @@ async fn status_of(
     }
 
     if cfg.source.flavor == "mysql" {
+        if let Some(raw) = sink
+            .read_state(&pg2osync_core::load::load_manifest_key(&cfg.stream_id()))
+            .await?
+            && let Some(manifest) = pg2osync_core::load::LoadManifest::from_doc(&raw)
+        {
+            let blocked: Vec<_> = manifest
+                .table_states
+                .iter()
+                .filter_map(|(t, st)| {
+                    st.sweep_border.map(|border| {
+                        (
+                            t.as_str(),
+                            border,
+                            st.sweep_blocked.as_deref().unwrap_or("sweep pending"),
+                        )
+                    })
+                })
+                .collect();
+            if !blocked.is_empty() {
+                println!("continuity: recovery INCOMPLETE — operator action needed for:");
+                for (table, border, msg) in blocked {
+                    println!("  - {table} (border={border}): {msg}");
+                }
+            }
+        }
         let source = mysql_source(&cfg, &secrets.source_url)?;
         let mut admin = source.admin_connection().await?;
         let (file, pos) = pg2osync_source_mysql::catalog::master_position(&mut admin).await?;

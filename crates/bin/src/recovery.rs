@@ -453,13 +453,24 @@ pub async fn run_sweeps_due(
             continue;
         }
         if entry.single_table {
+            // Once a single-table sweep is blocked because the index is shared
+            // with another table in this stream, keep it blocked even after the
+            // sibling table is removed: the removed table's documents may still
+            // sit in the index and would be deleted by the sweep.
+            if let Some(prev) = entry.blocked.as_deref()
+                && prev.contains("is shared with another table in this stream")
+            {
+                summary.incomplete.push((table.clone(), prev.to_string()));
+                continue;
+            }
             let sibling_conflict = configured
                 .iter()
                 .any(|(t, idx)| t != table && same_target(idx, cfg_idx));
             if sibling_conflict {
                 let msg = format!(
                     "index {cfg_idx:?} is shared with another table in this stream; \
-                     run `pg2osync reindex --table {table}`"
+                     stays blocked even if the other table is removed — rebuild the index \
+                     anew with `pg2osync reindex --table {table}`"
                 );
                 summary.incomplete.push((table.clone(), msg.clone()));
                 if entry.blocked.as_deref() != Some(msg.as_str()) {
@@ -1346,6 +1357,7 @@ mod tests {
                     done: 0,
                 },
                 finished: false,
+                anchor: None,
             };
             sink.write_state(&cursor_key, &cur0.to_doc()).await?;
             let batch: Vec<LsnOp> = rows
@@ -1372,6 +1384,7 @@ mod tests {
                     done: 2,
                 },
                 finished: false,
+                anchor: None,
             };
             sink.write_state(&cursor_key, &cur1.to_doc()).await?;
             sink.clear_state(&cursor_key).await?;
@@ -2706,6 +2719,16 @@ mod tests {
         assert_eq!(sum_restart.deleted, 0);
         assert!(!sum_restart.incomplete.is_empty());
         assert!(shared.lock().await.sweeps_due["public.b"].blocked.is_some());
+        // Removing sibling public.a afterwards must NOT unblock the sweep and
+        // delete public.a's documents left in the shared index.
+        let cfg_after_remove = vec![("public.b".into(), "shared".into())];
+        let sum_after_remove = run_sweeps_due(&tgt, &src, &sid(), &cfg_after_remove, &shared)
+            .await
+            .unwrap();
+        assert_eq!(sum_after_remove.deleted, 0);
+        assert!(!sum_after_remove.incomplete.is_empty());
+        assert!(tgt.live_rows("shared").contains_key("sibling"));
+        assert!(shared.lock().await.sweeps_due["public.b"].blocked.is_some());
     }
 
     #[tokio::test]
@@ -2822,6 +2845,7 @@ mod tests {
                 done: 1,
             },
             finished: false,
+            anchor: None,
         };
         tgt.write_state(
             &load_progress_key_gen(&sid(), "public.extra", 0),
