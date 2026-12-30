@@ -16,6 +16,63 @@ What a major version promises here: the **configuration file** and the
 make an existing `pg2osync.toml` stop loading, or make a running pipeline
 re-read a table from the start, is a major version.
 
+## [2.1.0](https://github.com/emresimseeek/pg2osync/compare/v2.0.1...v2.1.0) (2026-12-30)
+
+
+### Features
+
+* **helm:** publish the chart to the GitHub Container Registry ([bcfaddf](https://github.com/emresimseeek/pg2osync/commit/bcfaddfd32499e210294483eb5deb544b0cb8901))
+* **lease:** allow only one writer per stream and take over from a holder that is gone ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **operator:** set resources and node selection of the pods ([df41768](https://github.com/emresimseeek/pg2osync/commit/df417680bb852b6fe907861579d0f434bbcb5fb8))
+* **postgres:** recover from a lost slot or a failover without losing or keeping stale documents ([97a4bf5](https://github.com/emresimseeek/pg2osync/commit/97a4bf55b6a1949144dfe04848067830f51b75dc))
+* **postgres:** use failover slots where the server offers them ([97a4bf5](https://github.com/emresimseeek/pg2osync/commit/97a4bf55b6a1949144dfe04848067830f51b75dc))
+* **release:** add checksums, an SBOM and major version image tags ([bcfaddf](https://github.com/emresimseeek/pg2osync/commit/bcfaddfd32499e210294483eb5deb544b0cb8901))
+* **release:** release binaries only for linux ([309d84e](https://github.com/emresimseeek/pg2osync/commit/309d84e1abc334eca0aeb4002b57b457cc192ec8))
+* support only opensearch, quorix and elasticsearch as targets ([6123ec4](https://github.com/emresimseeek/pg2osync/commit/6123ec4f1e50759ecbaca7869f4dfcbf18f9f28d))
+* support Quorix as a target ([bcfaddf](https://github.com/emresimseeek/pg2osync/commit/bcfaddfd32499e210294483eb5deb544b0cb8901))
+* **target:** verify the target with the certificate of a private CA ([7664e02](https://github.com/emresimseeek/pg2osync/commit/7664e021e8f11e6613fc94da93f3fafe6b37b518))
+
+
+### Bug Fixes
+
+* count only reconnects in a row and name the checkpoint that blocks a sweep ([d6768a2](https://github.com/emresimseeek/pg2osync/commit/d6768a2b68b30d80edb44fb2bf1aef9a1e1e1e80))
+* **deps:** resolve known advisories and raise the minimum Rust version to 1.95 ([bcfaddf](https://github.com/emresimseeek/pg2osync/commit/bcfaddfd32499e210294483eb5deb544b0cb8901))
+* **deps:** update rand to 0.10.5 ([68dd443](https://github.com/emresimseeek/pg2osync/commit/68dd443bc2641f36ba37aab57bb28b20bef5b466))
+* **elasticsearch:** refuse redirects of the target ([7664e02](https://github.com/emresimseeek/pg2osync/commit/7664e021e8f11e6613fc94da93f3fafe6b37b518))
+* **engine:** delete the old routing of a row before writing the new one ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **engine:** finish batches in flight before TRUNCATE and cascade deletes ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **engine:** flush committed transactions independently of open transactions ([777335b](https://github.com/emresimseeek/pg2osync/commit/777335b33f9709791f3427135e6dc8815426a955))
+* **engine:** limit connections and times of the HTTP listener ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **engine:** preserve living documents when ids swap within one transaction ([777335b](https://github.com/emresimseeek/pg2osync/commit/777335b33f9709791f3427135e6dc8815426a955))
+* halt at once after a permanent rejection and name the document ([0a5efdc](https://github.com/emresimseeek/pg2osync/commit/0a5efdcb54d96dbd2dbe7e4fce2614810237fada))
+* **load:** finish an interrupted first load and never count a table as loaded by mistake ([00b38a8](https://github.com/emresimseeek/pg2osync/commit/00b38a8e9ca14a1668c9c62c832b6aea2f2b0aee))
+* **load:** leave number_of_replicas and refresh_interval untouched during loads ([755be10](https://github.com/emresimseeek/pg2osync/commit/755be1077b46e93bd9c57460703566bd3314596c))
+* **mysql:** accept child and aggregate tables without a primary key ([45f46ac](https://github.com/emresimseeek/pg2osync/commit/45f46acba7d119c7efdaa572b99f038dc8ed00c9))
+* **mysql:** keep the value of unsigned integers and of negative MEDIUMINT ([45f46ac](https://github.com/emresimseeek/pg2osync/commit/45f46acba7d119c7efdaa572b99f038dc8ed00c9))
+* **mysql:** read parents, children and aggregates only after the change is visible ([45f46ac](https://github.com/emresimseeek/pg2osync/commit/45f46acba7d119c7efdaa572b99f038dc8ed00c9))
+* **mysql:** upgrade rsa to 0.10.0 ([bcfaddf](https://github.com/emresimseeek/pg2osync/commit/bcfaddfd32499e210294483eb5deb544b0cb8901))
+* **operator:** refuse credentials in a URL ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **operator:** see a new resource at once after the first installation ([#294](https://github.com/emresimseeek/pg2osync/issues/294)) ([9d7685f](https://github.com/emresimseeek/pg2osync/commit/9d7685f2787c8597fc7417c1fe08267b9393997d))
+* **reconcile:** check the source again before deleting and report refused deletes ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **recovery:** keep the document versions when the metadata index is lost ([97a4bf5](https://github.com/emresimseeek/pg2osync/commit/97a4bf55b6a1949144dfe04848067830f51b75dc))
+* **recovery:** remove documents of rows that were deleted while a table was not replicated ([97a4bf5](https://github.com/emresimseeek/pg2osync/commit/97a4bf55b6a1949144dfe04848067830f51b75dc))
+* **replay:** read the current row instead of writing the stored copy ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **resnapshot:** stop when a late write could bring back a deleted row ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **sink:** check every item of a bulk answer and repeat incomplete answers ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **sink:** decode the credentials of a target URL and keep them out of error messages ([7664e02](https://github.com/emresimseeek/pg2osync/commit/7664e021e8f11e6613fc94da93f3fafe6b37b518))
+* **sink:** isolate a refused document instead of refusing its whole batch ([5ea35cb](https://github.com/emresimseeek/pg2osync/commit/5ea35cbf66c272a811fa02620db035cb3179c91f))
+* **sink:** wait for a target that is away instead of ending the process ([a255494](https://github.com/emresimseeek/pg2osync/commit/a255494cdbd224e6f42bac4e50a1c8680aae5d75))
+* **source:** connect through a pooler that refuses session settings ([9222ac4](https://github.com/emresimseeek/pg2osync/commit/9222ac45399b8e7350e8e3b2377e6c4ff78cccd5))
+* **source:** never leave out rows hidden by row level security ([9222ac4](https://github.com/emresimseeek/pg2osync/commit/9222ac45399b8e7350e8e3b2377e6c4ff78cccd5))
+* **source:** read the write timeline of the server after a promotion ([a255494](https://github.com/emresimseeek/pg2osync/commit/a255494cdbd224e6f42bac4e50a1c8680aae5d75))
+* **source:** read unchanged large columns from postgresql ([05f1f16](https://github.com/emresimseeek/pg2osync/commit/05f1f167fc7ce72c24c85a4ed3de8ac79a5d7e17))
+* **state:** load tables again whose first load had not finished before an upgrade ([97a4bf5](https://github.com/emresimseeek/pg2osync/commit/97a4bf55b6a1949144dfe04848067830f51b75dc))
+
+
+### Dependencies
+
+* **deps:** update the toolchain, the development stack and the example ([68dd443](https://github.com/emresimseeek/pg2osync/commit/68dd443bc2641f36ba37aab57bb28b20bef5b466))
+
 ## [2.0.1](https://github.com/emresimseeek/pg2osync/compare/v2.0.0...v2.0.1) (2026-12-08)
 
 
