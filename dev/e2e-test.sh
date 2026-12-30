@@ -4520,6 +4520,12 @@ stop_sync
 curl -s -XDELETE "$OS/e2e_promo?ignore_unavailable=true" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e_promo" > /dev/null
 pg_image=$(docker inspect -f '{{.Config.Image}}' "$PG_CONTAINER")
+# The images of other vendors set up roles and paths of their own, and what is
+# tested here is the server: they get the official image of the same version.
+case "$pg_image" in
+  postgres:* | postgres@*) ;;
+  *) pg_image="postgres:$(($(pg "SHOW server_version_num") / 10000))" ;;
+esac
 docker network create "$PROMO_NET" > /dev/null
 docker run -d --name "$PROMO_PRIMARY" --network "$PROMO_NET" -e POSTGRES_HOST_AUTH_METHOD=trust \
   -e POSTGRES_DB=sourcedb "$pg_image" -c wal_level=logical > /dev/null
