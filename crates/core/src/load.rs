@@ -1303,13 +1303,19 @@ mod tests {
             let pos = border.unwrap_or(10);
             let anchor = Some(format!("binlog.000001@{pos}"));
             let (mut manifest, _, changed) = if is_fresh {
+                let sweep_if_manifest = existing.is_some().then_some(border).flatten();
                 let start_gen = block_on(next_fresh_generation(
                     &MemorySink::with(st.state.clone()),
                     &sid,
                 ))
                 .unwrap();
                 (
-                    LoadManifest::new_for_tables_from(&cfg, start_gen, None, anchor.clone()),
+                    LoadManifest::new_for_tables_from(
+                        &cfg,
+                        start_gen,
+                        sweep_if_manifest,
+                        anchor.clone(),
+                    ),
                     cfg.clone(),
                     true,
                 )
@@ -1684,6 +1690,70 @@ mod tests {
             Some(500),
             None,
         );
+
+        // 10. Lost checkpoint WITH existing manifest: gets a sweep_border so
+        //     stale rows deleted while the checkpoint was gone are swept, while
+        //     newer streamed writes survive.
+        let mut lost_with_manifest = ab_done.clone();
+        lost_with_manifest.checkpoint = None;
+        lost_with_manifest
+            .docs
+            .entry("db.b".into())
+            .or_default()
+            .insert("deleted_while_lost".into(), 5);
+        lost_with_manifest
+            .docs
+            .entry("db.b".into())
+            .or_default()
+            .insert("newer_stream".into(), 900);
+        let prev_gen_max =
+            LoadManifest::from_doc(ab_done.state.get(&load_manifest_key(&sid)).unwrap())
+                .unwrap()
+                .next_gen;
+        let fresh_m = LoadManifest::new_for_tables_from(
+            &["db.a".into(), "db.b".into()],
+            prev_gen_max,
+            Some(500),
+            Some("binlog.000001@500".into()),
+        );
+        lost_with_manifest
+            .state
+            .insert(load_manifest_key(&sid), fresh_m.to_doc());
+        let (snaps10, lost_m_done) = run_mysql_scenario(
+            lost_with_manifest,
+            &["db.a", "db.b"],
+            &source,
+            Some(500),
+            None,
+        );
+        assert!(
+            !lost_m_done.docs["db.b"].contains_key("deleted_while_lost"),
+            "stale doc deleted while checkpoint was lost must be swept when manifest existed"
+        );
+        assert_eq!(lost_m_done.docs["db.b"].get("newer_stream"), Some(&900));
+        verify_all_restarts(
+            "lost_checkpoint_with_manifest",
+            &snaps10,
+            &["db.a", "db.b"],
+            Some(500),
+            Some(("db.b", "newer_stream", 900)),
+        );
+
+        // 11. Blocked sweep stays blocked after sibling table is removed:
+        //     the sibling's document is never deleted.
+        let mut blocked_m =
+            LoadManifest::new_for_tables(&["db.a".into(), "db.b".into()], Some(500));
+        let gb_blk = blocked_m.table_generation("db.b");
+        blocked_m.mark_table_loaded_sweep_blocked(
+            "db.b",
+            gb_blk,
+            500,
+            "shared index; stays blocked".into(),
+        );
+        let (after_rm_sib, _, _) = blocked_m.reconcile(&["db.b".into()], None);
+        assert!(after_rm_sib.is_table_loaded("db.b"));
+        assert_eq!(after_rm_sib.table_sweep_border("db.b"), Some(500));
+        assert!(after_rm_sib.table_sweep_blocked("db.b").is_some());
 
         // PostgreSQL StreamState check for the same four table cases:
         // first load, added table, removed table, returned table into non-empty index.

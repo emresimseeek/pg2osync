@@ -32,6 +32,72 @@ use tokio::sync::watch;
 /// buffer entirely in the engine before the first flush.
 const ROWS_PER_BOUNDARY: u64 = 5_000;
 
+/// Serialises all in-process read-modify-write updates to one stream's
+/// `LoadManifest` so a running load can never overwrite a concurrent hot
+/// remove or generation change. Cross-process fencing is provided by the
+/// sink's write guard (lease).
+#[derive(Clone, Debug, Default)]
+pub struct ManifestMutex(std::sync::Arc<tokio::sync::Mutex<()>>);
+
+impl ManifestMutex {
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.lock().await
+    }
+}
+
+/// Apply one table's completion to the freshly read manifest under
+/// `manifest_lock`, refusing stale completions if the table was removed or its
+/// generation or anchor changed while it was loading.
+pub async fn complete_table_in_manifest(
+    sink: &dyn Sink,
+    manifest_key: &str,
+    manifest_lock: &ManifestMutex,
+    qualified: &str,
+    table_gen: u64,
+    initial_anchor: Option<&str>,
+    sweep_blocked: Option<(u64, String)>,
+) -> Result<()> {
+    let _guard = manifest_lock.lock().await;
+    let mut current = sink
+        .read_state(manifest_key)
+        .await?
+        .as_ref()
+        .and_then(LoadManifest::from_doc)
+        .ok_or_else(|| {
+            MySqlError::Config(format!(
+                "refusing load completion for {qualified}: load manifest disappeared while loading"
+            ))
+        })?;
+    let Some(st) = current.table_states.get(qualified) else {
+        tracing::warn!(target: "pg2osync::load",
+            "refusing load completion for {qualified}: table was removed from the manifest while loading");
+        return Err(MySqlError::Config(format!(
+            "refusing load completion for {qualified}: table was removed from the manifest while loading"
+        )));
+    };
+    if st.generation != table_gen || st.anchor.as_deref() != initial_anchor {
+        tracing::warn!(target: "pg2osync::load",
+            "refusing stale load completion for {qualified}: expected gen={table_gen} anchor={initial_anchor:?}, \
+             manifest holds gen={} anchor={:?}",
+            st.generation, st.anchor);
+        return Err(MySqlError::Config(format!(
+            "refusing stale load completion for {qualified}: manifest entry changed while loading \
+             (gen {} -> {}, anchor {:?} -> {:?})",
+            table_gen, st.generation, initial_anchor, st.anchor
+        )));
+    }
+    match sweep_blocked {
+        Some((border, reason)) => {
+            current.mark_table_loaded_sweep_blocked(qualified, table_gen, border, reason);
+        }
+        None => {
+            current.mark_table_loaded(qualified, table_gen);
+        }
+    }
+    sink.write_state(manifest_key, &current.to_doc()).await?;
+    Ok(())
+}
+
 /// Stream every configured table into the engine channel, chunk by chunk.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -51,6 +117,7 @@ pub async fn run(
     version_base: u64,
     append_only: &std::collections::HashSet<(String, String)>,
     rate_cap: Option<u32>,
+    manifest_lock: &ManifestMutex,
 ) -> Result<()> {
     run_with_hooks(
         conn,
@@ -66,6 +133,7 @@ pub async fn run(
         version_base,
         append_only,
         rate_cap,
+        Some(manifest_lock),
         &|_| {},
         &|| {},
     )
@@ -103,6 +171,7 @@ pub async fn run_with_hooks(
     // The engine enforces this; the loader only reports it, so a rate far below
     // what the server could give is explained on the line that shows it.
     rate_cap: Option<u32>,
+    manifest_lock: Option<&ManifestMutex>,
     on_chunk_start: &(dyn Fn(&str) + Sync),
     on_chunk_done: &(dyn Fn() + Sync),
 ) -> Result<()> {
@@ -122,7 +191,10 @@ pub async fn run_with_hooks(
     let use_manifest = scope.resumable;
     let configured_names: Vec<String> = tables.iter().map(|(s, t)| format!("{s}.{t}")).collect();
     let manifest_key = load_manifest_key(stream);
-    let mut manifest = if use_manifest {
+    let local_lock = ManifestMutex::default();
+    let manifest_lock = manifest_lock.unwrap_or(&local_lock);
+    let manifest_snapshot = if use_manifest {
+        let _guard = manifest_lock.lock().await;
         let existing = sink
             .read_state(&manifest_key)
             .await?
@@ -167,10 +239,14 @@ pub async fn run_with_hooks(
         if !scope.covers(&qualified) {
             continue;
         }
-        let sweep_border = manifest
+        let sweep_border = manifest_snapshot
             .as_ref()
             .and_then(|m| m.table_sweep_border(&qualified));
-        let table_loaded = manifest
+        let existing_blocked = manifest_snapshot
+            .as_ref()
+            .and_then(|m| m.table_sweep_blocked(&qualified))
+            .map(str::to_string);
+        let table_loaded = manifest_snapshot
             .as_ref()
             .is_some_and(|m| m.is_table_loaded(&qualified));
         if table_loaded && sweep_border.is_none() {
@@ -178,15 +254,16 @@ pub async fn run_with_hooks(
                 "{qualified} is marked loaded in the manifest; skipping");
             continue;
         }
-        let table_gen = match &manifest {
+        let table_gen = match &manifest_snapshot {
             Some(m) => m.table_generation(&qualified),
             None => scope.generation,
         };
-        let expected_anchor: Option<String> = manifest
+        let initial_anchor = manifest_snapshot
             .as_ref()
             .and_then(|m| m.table_anchor(&qualified))
-            .map(str::to_string)
-            .or_else(|| scope.anchor.clone());
+            .map(str::to_string);
+        let expected_anchor: Option<String> =
+            initial_anchor.clone().or_else(|| scope.anchor.clone());
         let progress_key = load_progress_key_gen(stream, &qualified, table_gen);
         let resolved = catalog::table_schema(
             conn,
@@ -405,7 +482,14 @@ pub async fn run_with_hooks(
         }
         let mut sweep_blocked_reason: Option<(u64, String)> = None;
         if let Some(border) = sweep_border {
-            if let Some(index) = scope.sweep_indices.get(&qualified) {
+            // Once blocked because the index was shared, a sweep must stay
+            // blocked even after the other table is removed: its documents may
+            // still sit in the index and would be deleted by the sweep.
+            if let Some(prev_reason) = existing_blocked {
+                tracing::error!(target: "pg2osync::load",
+                    "sweep remains blocked for {qualified} (border={border}): {prev_reason}");
+                sweep_blocked_reason = Some((border, prev_reason));
+            } else if let Some(index) = scope.sweep_indices.get(&qualified) {
                 let deleted = sweep_stale_below(sink, index, border).await?;
                 if deleted > 0 {
                     tracing::info!(target: "pg2osync::load",
@@ -414,27 +498,29 @@ pub async fn run_with_hooks(
             } else {
                 let reason = format!(
                     "index for {qualified} is shared or templated; cannot sweep stale \
-                     documents below version {border} without risking other tables' documents"
+                     documents below version {border} without risking other tables' documents — \
+                     stays blocked even if the other table is removed; rebuild the index anew \
+                     with `pg2osync reindex`"
                 );
                 tracing::error!(target: "pg2osync::load",
                     "sweep blocked for {qualified} (border={border}): {reason}");
                 sweep_blocked_reason = Some((border, reason));
             }
         }
-        // Single authoritative completion write: mark only this table loaded at
-        // its generation after chunks are durable. If the sweep is blocked by a
-        // shared or templated index, keep the sweep debt recorded instead of
-        // silently clearing it.
-        if let Some(m) = manifest.as_mut() {
-            match sweep_blocked_reason {
-                Some((border, reason)) => {
-                    m.mark_table_loaded_sweep_blocked(&qualified, table_gen, border, reason);
-                }
-                None => {
-                    m.mark_table_loaded(&qualified, table_gen);
-                }
-            }
-            sink.write_state(&manifest_key, &m.to_doc()).await?;
+        // Single authoritative completion write: re-read the current manifest
+        // under the shared mutex so concurrent hot-removes or generation
+        // changes are never overwritten.
+        if use_manifest {
+            complete_table_in_manifest(
+                sink,
+                &manifest_key,
+                manifest_lock,
+                &qualified,
+                table_gen,
+                initial_anchor.as_deref(),
+                sweep_blocked_reason,
+            )
+            .await?;
         }
         if scope.resumable
             && let Err(e) = sink.clear_state(&progress_key).await

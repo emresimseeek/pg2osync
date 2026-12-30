@@ -3245,6 +3245,7 @@ async fn run_mysql(
     // by a reload, which loads outside the retry loop: its rows need versions
     // from the generation the stream is in, not from the one it started in.
     let version_base = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let manifest_lock = pg2osync_source_mysql::load::ManifestMutex::default();
     crate::reload::spawn(
         reload,
         cfg.clone(),
@@ -3258,6 +3259,7 @@ async fn run_mysql(
                 sink: sink.clone(),
                 stream_id: stream_id.clone(),
                 version_base: version_base.clone(),
+                manifest_lock: manifest_lock.clone(),
             }),
         },
     );
@@ -3318,6 +3320,7 @@ async fn run_mysql(
                     durable: durable.clone(),
                     shutdown_rx: shutdown_rx.clone(),
                     version_base: version_base.clone(),
+                    manifest_lock: manifest_lock.clone(),
                     settings: settings_rx.clone(),
                     streaming_since,
                 },
@@ -3346,6 +3349,8 @@ struct AttemptWiring {
     shutdown_rx: watch::Receiver<bool>,
     /// Where a reload's load learns which generation the pipeline is in.
     version_base: Arc<std::sync::atomic::AtomicU64>,
+    /// Single owner lock for all in-process updates to the MySQL load manifest.
+    manifest_lock: pg2osync_source_mysql::load::ManifestMutex,
     /// The `[engine]` settings each batch re-reads, so a reload reaches one
     /// without the attempt being rebuilt.
     settings: watch::Receiver<pg2osync_engine::EngineSettings>,
@@ -3599,7 +3604,10 @@ async fn prepare_fresh_mysql_load(
     stream_id: &StreamId,
     tables: &[String],
     anchor: Option<String>,
-) -> Result<()> {
+    sweep_border_if_manifest: Option<u64>,
+    manifest_lock: &pg2osync_source_mysql::load::ManifestMutex,
+) -> Result<bool> {
+    let _guard = manifest_lock.lock().await;
     // Clearing stale legacy progress must succeed before persisting the new
     // binlog coordinate; otherwise an old cursor would pair with a newer
     // coordinate and silently lose changes written between the two.
@@ -3609,11 +3617,26 @@ async fn prepare_fresh_mysql_load(
             .await
             .with_context(|| format!("could not discard stale load progress {key}"))?;
     }
+    // If a manifest already existed, the checkpoint was lost on a known
+    // pipeline: sweep stale documents deleted while the checkpoint was gone.
+    // Without a manifest (fresh install or 2.0.1 upgrade), keep sweep_border empty.
+    let had_manifest = sink
+        .read_state(&pg2osync_core::load::load_manifest_key(stream_id))
+        .await?
+        .as_ref()
+        .and_then(pg2osync_core::load::LoadManifest::from_doc)
+        .is_some();
+    let sweep_border = if had_manifest {
+        sweep_border_if_manifest
+    } else {
+        None
+    };
     // Pick a generation strictly above every generation recorded in any prior
     // manifest or surviving `-g<N>` progress key so a lost checkpoint never
     // reuses a stale cursor.
     let start_gen = pg2osync_core::load::next_fresh_generation(sink, stream_id).await?;
-    write_mysql_load_manifest(sink, stream_id, tables, start_gen, anchor).await
+    write_mysql_load_manifest(sink, stream_id, tables, start_gen, sweep_border, anchor).await?;
+    Ok(had_manifest)
 }
 
 async fn write_mysql_load_manifest(
@@ -3621,13 +3644,18 @@ async fn write_mysql_load_manifest(
     stream_id: &StreamId,
     tables: &[String],
     start_gen: u64,
+    sweep_border: Option<u64>,
     anchor: Option<String>,
 ) -> Result<()> {
     let mut planned = tables.to_vec();
     planned.sort();
     planned.dedup();
-    let manifest =
-        pg2osync_core::load::LoadManifest::new_for_tables_from(&planned, start_gen, None, anchor);
+    let manifest = pg2osync_core::load::LoadManifest::new_for_tables_from(
+        &planned,
+        start_gen,
+        sweep_border,
+        anchor,
+    );
     sink.write_state(
         &pg2osync_core::load::load_manifest_key(stream_id),
         &manifest.to_doc(),
@@ -3646,7 +3674,9 @@ async fn reconcile_mysql_load_manifest(
     configured: &[String],
     current_border: Option<u64>,
     anchor_for_new: Option<String>,
+    manifest_lock: &pg2osync_source_mysql::load::ManifestMutex,
 ) -> Result<(Vec<String>, bool, bool)> {
+    let _guard = manifest_lock.lock().await;
     let key = pg2osync_core::load::load_manifest_key(stream_id);
     let existing = sink
         .read_state(&key)
@@ -3730,6 +3760,7 @@ async fn attempt_mysql(
         durable,
         shutdown_rx,
         version_base,
+        manifest_lock,
         settings,
         streaming_since,
     } = wiring;
@@ -3798,7 +3829,7 @@ async fn attempt_mysql(
     // The coordinate is read *before* the first chunk, so streaming from it
     // replays anything a chunk missed or read stale onto an idempotent write.
     // That, not a snapshot, is what makes chunked reads correct.
-    let mut reload_on_live_target = false;
+    let reload_on_live_target: bool;
     let load_anchor: Option<String>;
     let (start_file, start_pos) = match &resume {
         Some((file, pos)) => {
@@ -3827,6 +3858,7 @@ async fn attempt_mysql(
                 &synced_tables,
                 sweep_border,
                 anchor.clone(),
+                &manifest_lock,
             )
             .await?;
             reload_on_live_target = keep_searchable;
@@ -3871,13 +3903,22 @@ async fn attempt_mysql(
             gtid_baseline = mysql_catalog::gtid_baseline(&mut admin, gtid_support).await;
             let (file, pos) = mysql_catalog::master_position(&mut admin).await?;
             let anchor = Some(format!("{file}@{pos}"));
+            let sweep_border_if_manifest = Some(mysql_catalog::version(base, &file, pos));
             // Clearing stale per-table progress and writing the unfinished load
             // manifest (with a generation above all prior manifest and progress
             // keys and anchored to this position) must succeed before persisting
             // the new binlog coordinate; otherwise an old cursor would pair with
             // a newer coordinate and silently lose changes written between the two.
-            prepare_fresh_mysql_load(sink.as_ref(), &stream_id, &synced_tables, anchor.clone())
-                .await?;
+            let had_manifest = prepare_fresh_mysql_load(
+                sink.as_ref(),
+                &stream_id,
+                &synced_tables,
+                anchor.clone(),
+                sweep_border_if_manifest,
+                &manifest_lock,
+            )
+            .await?;
+            reload_on_live_target = had_manifest;
             load_anchor = anchor;
             // PostgreSQL keeps this coordinate in the slot, which survives
             // whether or not a checkpoint was ever written. MySQL has nowhere
@@ -4014,6 +4055,7 @@ async fn attempt_mysql(
                     base,
                     &admitted.append_only,
                     cfg.engine.load_max_rows_per_sec,
+                    &manifest_lock,
                 )
                 .await
                 .map_err(anyhow::Error::from)
@@ -4033,6 +4075,7 @@ async fn attempt_mysql(
                         base,
                         &admitted.append_only,
                         cfg.engine.load_max_rows_per_sec,
+                        &manifest_lock,
                     )
                     .await?;
                     Ok(())
@@ -4573,6 +4616,7 @@ struct MySqlSections {
     sink: Arc<dyn Sink>,
     stream_id: StreamId,
     version_base: Arc<std::sync::atomic::AtomicU64>,
+    manifest_lock: pg2osync_source_mysql::load::ManifestMutex,
 }
 
 fn mysql_sections(deps: MySqlSections) -> Option<crate::reload::ApplySection> {
@@ -4594,6 +4638,7 @@ fn mysql_sections(deps: MySqlSections) -> Option<crate::reload::ApplySection> {
                         &configured,
                         None,
                         None,
+                        &deps.manifest_lock,
                     )
                     .await
                     .with_context(|| format!("could not drop {table} from load manifest"))?;
@@ -4651,6 +4696,7 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
         &configured,
         sweep_border,
         anchor.clone(),
+        &deps.manifest_lock,
     )
     .await
     .with_context(|| format!("could not record {} in load manifest", tbl.table))?;
@@ -4692,6 +4738,7 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
         base,
         &append_only,
         file.engine.load_max_rows_per_sec,
+        &deps.manifest_lock,
     )
     .await?;
     tracing::info!(target: "pg2osync::reload", "[sync.{key}] {} is synced", tbl.table);
@@ -6983,6 +7030,7 @@ parent = "{element}"
                     &stream_id,
                     &tables,
                     1,
+                    None,
                     Some("mysql-bin.000001@154".into()),
                 )
                 .await
@@ -7025,6 +7073,7 @@ parent = "{element}"
                     &stream_id,
                     &tables,
                     1,
+                    None,
                     Some("mysql-bin.000001@154".into()),
                 )
                 .await
@@ -7053,7 +7102,7 @@ parent = "{element}"
         let two = vec!["db.a".to_string(), "db.b".to_string()];
         // Crash between writing the manifest and writing first_mysql_checkpoint.
         let between = MemoryStateSink::new();
-        write_mysql_load_manifest(&between, &stream_id, &two, 1, None)
+        write_mysql_load_manifest(&between, &stream_id, &two, 1, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -7117,10 +7166,16 @@ parent = "{element}"
         );
         // After reconcile persists the manifest and the reload finishes, no later
         // restart reloads again. On 2.0.1 upgrades no sweep_border is set.
-        let (pending, from_v201, keep_searchable) =
-            reconcile_mysql_load_manifest(&legacy_clean, &stream_id, &two, None, None)
-                .await
-                .unwrap();
+        let (pending, from_v201, keep_searchable) = reconcile_mysql_load_manifest(
+            &legacy_clean,
+            &stream_id,
+            &two,
+            None,
+            None,
+            &pg2osync_source_mysql::load::ManifestMutex::default(),
+        )
+        .await
+        .unwrap();
         assert!(from_v201);
         assert!(keep_searchable);
         assert_eq!(pending, two);
@@ -7180,9 +7235,16 @@ parent = "{element}"
         let mut sink = MemoryStateSink::new();
         sink.fail_clear = true;
         let tables = vec!["db.a".to_string(), "db.b".to_string()];
-        let err = prepare_fresh_mysql_load(&sink, &stream_id, &tables, None)
-            .await
-            .expect_err("failed clear_state must abort fresh load setup");
+        let err = prepare_fresh_mysql_load(
+            &sink,
+            &stream_id,
+            &tables,
+            None,
+            Some(999),
+            &pg2osync_source_mysql::load::ManifestMutex::default(),
+        )
+        .await
+        .expect_err("failed clear_state must abort fresh load setup");
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
         assert!(
             sink.read_state(&pg2osync_core::load::load_manifest_key(&stream_id))
@@ -7215,14 +7277,20 @@ parent = "{element}"
         .await
         .unwrap();
         let tables = vec!["db.a".to_string(), "db.b".to_string()];
-        prepare_fresh_mysql_load(
+        let had_manifest = prepare_fresh_mysql_load(
             &sink,
             &stream_id,
             &tables,
             Some("mysql-bin.000002@200".into()),
+            Some(500),
+            &pg2osync_source_mysql::load::ManifestMutex::default(),
         )
         .await
         .unwrap();
+        assert!(
+            !had_manifest,
+            "no manifest existed so no sweep border is set"
+        );
         let m = LoadManifest::from_doc(
             &sink
                 .read_state(&load_manifest_key(&stream_id))
@@ -7233,7 +7301,125 @@ parent = "{element}"
         .unwrap();
         assert!(m.table_generation("db.a") > 3);
         assert!(m.table_generation("db.b") > 3);
+        assert_eq!(m.table_sweep_border("db.a"), None);
         assert_eq!(m.table_anchor("db.a"), Some("mysql-bin.000002@200"));
         assert_eq!(m.table_anchor("db.b"), Some("mysql-bin.000002@200"));
+    }
+
+    #[tokio::test]
+    async fn lost_checkpoint_with_existing_manifest_sets_sweep_border() {
+        use pg2osync_core::load::{LoadManifest, load_manifest_key};
+        let stream_id = StreamId {
+            source: "mysql".into(),
+            stream: "srv1".into(),
+            publication: "binlog".into(),
+        };
+        let sink = MemoryStateSink::new();
+        let tables = vec!["db.a".to_string(), "db.b".to_string()];
+        let mut prev = LoadManifest::new_for_tables(&tables, None);
+        for t in &tables {
+            let g = prev.table_generation(t);
+            prev.mark_table_loaded(t, g);
+        }
+        sink.write_state(&load_manifest_key(&stream_id), &prev.to_doc())
+            .await
+            .unwrap();
+        let lock = pg2osync_source_mysql::load::ManifestMutex::default();
+        let had_manifest = prepare_fresh_mysql_load(
+            &sink,
+            &stream_id,
+            &tables,
+            Some("mysql-bin.000005@900".into()),
+            Some(900),
+            &lock,
+        )
+        .await
+        .unwrap();
+        assert!(had_manifest);
+        let next = LoadManifest::from_doc(
+            &sink
+                .read_state(&load_manifest_key(&stream_id))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(next.table_generation("db.a") > prev.table_generation("db.b"));
+        assert_eq!(next.table_sweep_border("db.a"), Some(900));
+        assert_eq!(next.table_sweep_border("db.b"), Some(900));
+        assert_eq!(next.table_anchor("db.a"), Some("mysql-bin.000005@900"));
+    }
+
+    #[tokio::test]
+    async fn complete_table_in_manifest_keeps_concurrent_remove_and_refuses_stale_entry() {
+        use pg2osync_core::load::{LoadManifest, load_manifest_key};
+        use pg2osync_source_mysql::load::{ManifestMutex, complete_table_in_manifest};
+        let sid = StreamId {
+            source: "mysql".into(),
+            stream: "s".into(),
+            publication: "binlog".into(),
+        };
+        let mkey = load_manifest_key(&sid);
+        let lock = ManifestMutex::default();
+        let sink = MemoryStateSink::new();
+
+        let initial = LoadManifest::new_for_tables_from(
+            &["db.a".into(), "db.b".into()],
+            1,
+            None,
+            Some("binlog.000001@10".into()),
+        );
+        let ga = initial.table_generation("db.a");
+        sink.write_state(&mkey, &initial.to_doc()).await.unwrap();
+
+        // While A loads, B is removed from the manifest.
+        let (after_rm, _, _) = initial.reconcile(&["db.a".into()], None);
+        sink.write_state(&mkey, &after_rm.to_doc()).await.unwrap();
+
+        complete_table_in_manifest(
+            &sink,
+            &mkey,
+            &lock,
+            "db.a",
+            ga,
+            Some("binlog.000001@10"),
+            None,
+        )
+        .await
+        .unwrap();
+        let cur = LoadManifest::from_doc(&sink.read_state(&mkey).await.unwrap().unwrap()).unwrap();
+        assert!(cur.is_table_loaded("db.a"));
+        assert!(
+            !cur.table_states.contains_key("db.b"),
+            "concurrent remove of db.b must not be undone by db.a finishing"
+        );
+
+        // If db.a's generation or anchor changes while loading, completion is refused.
+        assert!(
+            complete_table_in_manifest(
+                &sink,
+                &mkey,
+                &lock,
+                "db.a",
+                ga + 1,
+                Some("binlog.000001@10"),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            complete_table_in_manifest(
+                &sink,
+                &mkey,
+                &lock,
+                "db.a",
+                ga,
+                Some("binlog.000001@999"),
+                None,
+            )
+            .await
+            .is_err()
+        );
     }
 }
