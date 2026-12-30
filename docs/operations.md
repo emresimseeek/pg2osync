@@ -97,6 +97,10 @@ otherwise `503` with `slot_lost`, `sink_auth_failed`, `lease_fenced`,
 in `starting` or `loading` (`503`); operator-blocked `sweeps_due` entries allow
 `streaming` (`200`) and remain visible in error logs and `pg2osync status`.
 
+A source whose target does not answer is not halted: it waits, takes its lease
+again and continues, while the other sources run on
+([what retries and what does not](#what-retries-and-what-does-not)).
+
 A halted source is a state, not an exit. A permanent rejection, an exhausted
 quarantine or a `reconnect_max` that ran out is logged as
 `source <name> halted: …`, sets `pg2osync_source_state{state="halted"}` to 1
@@ -549,19 +553,25 @@ refusal, because every attempt would get the same one: a missing table, a
 `REPLICA IDENTITY` the table does not have, a publication that does not match,
 an index the target will not create, or credentials the server rejects. Those
 halt the source immediately with the message that says what to fix.
+A **target** that does not answer at startup, or answers `429`, `502`, `503` or
+`504`, is waited for without limit: it does not count towards `reconnect_max`
+(unless that is `0`), and one warning says so.
 `pg2osync bootstrap` never waits at all — it is a command you are watching.
 
-A target that is down is retried the same way, one request at a time, on
-`[engine] retry_max` attempts with `retry_backoff_ms` doubling between them and
-capped at 30 seconds — nine waits summing to about two minutes on the defaults.
-`[engine] retry_max_elapsed_ms` bounds the same wait by the clock instead,
-measured from the request's first failure and clipping the last backoff so it
-cannot overshoot, which makes the worst case computable:
-`min(attempts × backoff schedule, elapsed ceiling)`. Whichever is reached first
-stops the pipeline, and the error names it — the attempt limit or the elapsed
-ceiling — with how long the request had been retried. Nothing is lost either
-way: the position was never acknowledged, so the source replays the batch after
-a restart.
+A target that is **down while streaming** does not end the process either. A
+request is retried on `[engine] retry_max` attempts with `retry_backoff_ms`
+doubling between them, and when the lease in the target has not been refreshed
+for three intervals (15 s) the pipeline stops writing: it drops what it holds,
+waits for as long as the target is away, takes the lease again and continues
+from the checkpoint. Meanwhile `/healthz` stays `200`, `/readyz` returns `503`
+with `lease_fenced`, `pg2osync_lease_state` is `2`, and the log has one warning
+when it begins and one line with the duration when it is over. None of this
+counts towards `reconnect_max` (unless that is `0`), and neither does a shorter
+interruption in which the target gave no answer, or `429`, `502`, `503` or
+`504`. The pipeline still stops for what waiting
+cannot repair: another process took the lease, the credentials are refused, the
+certificate does not verify, or the target answers with a permanent error.
+Nothing is lost either way, because the position was never acknowledged.
 
 A MySQL **failover** is the case where reconnecting is not enough by itself: the
 address may now point at a server whose binlog file names and offsets mean

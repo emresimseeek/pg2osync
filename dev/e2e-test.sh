@@ -4498,5 +4498,108 @@ check "with BYPASSRLS the change arrives and no child is missing" \
   "['changed', 'second']"
 stop_sync
 
+say "44. a just promoted server is read before its first checkpoint"
+# A promoted standby writes its new timeline into the control file only with its
+# next checkpoint, which checkpoint_timeout can put half an hour away. Its own
+# pair of servers: a promotion cannot be taken back.
+PROMO_NET="pg2osync-e2e-promo-$TAG"
+PROMO_PRIMARY="$PROMO_NET-primary"
+PROMO_STANDBY="$PROMO_NET-standby"
+PROMOCONFIG=$(mktemp /tmp/pg2osync-promo.XXXXXX)
+promo_cleanup() {
+  sync_kill
+  docker rm -fv "$PROMO_STANDBY" "$PROMO_PRIMARY" > /dev/null 2>&1 || true
+  docker network rm "$PROMO_NET" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/e2e_promo?ignore_unavailable=true" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e_promo" > /dev/null 2>&1 || true
+  rm -f "$PROMOCONFIG"
+}
+trap 'cleanup; resume_cleanup; reject_cleanup; conc_cleanup; rename_cleanup; workers_cleanup; init_cleanup; fan_cleanup; bid_cleanup; shape_cleanup; where_cleanup; join_cleanup; union_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; reindex_cleanup; rate_cleanup; through_cleanup; ra_cleanup; pseudo_cleanup; rl_cleanup; otel_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; ls_cleanup; rls_cleanup; promo_cleanup' EXIT
+
+stop_sync
+curl -s -XDELETE "$OS/e2e_promo?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e_promo" > /dev/null
+pg_image=$(docker inspect -f '{{.Config.Image}}' "$PG_CONTAINER")
+# The images of other vendors set up roles and paths of their own, and what is
+# tested here is the server: they get the official image of the same version.
+case "$pg_image" in
+  postgres:* | postgres@*) ;;
+  *) pg_image="postgres:$(($(pg "SHOW server_version_num") / 10000))" ;;
+esac
+docker network create "$PROMO_NET" > /dev/null
+docker run -d --name "$PROMO_PRIMARY" --network "$PROMO_NET" -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -e POSTGRES_DB=sourcedb "$pg_image" -c wal_level=logical > /dev/null
+promo_ready() {
+  for _ in $(seq 1 60); do
+    docker exec "$1" pg_isready -h 127.0.0.1 -U postgres -d sourcedb > /dev/null 2>&1 && return 0
+    sleep 1
+  done
+}
+promo_sql() { docker exec "$1" psql -U postgres -d sourcedb -qtAc "$2"; }
+promo_ready "$PROMO_PRIMARY"
+docker exec "$PROMO_PRIMARY" bash -c 'echo "host replication all all trust" >> "$PGDATA/pg_hba.conf"'
+promo_sql "$PROMO_PRIMARY" "SELECT pg_reload_conf()" > /dev/null
+docker run -d --name "$PROMO_STANDBY" --network "$PROMO_NET" -p 127.0.0.1::5432 --user postgres \
+  --entrypoint bash "$pg_image" -c "pg_basebackup -h $PROMO_PRIMARY -U postgres -D /var/lib/postgresql/standby -R -X stream \
+    && chmod 700 /var/lib/postgresql/standby \
+    && exec postgres -D /var/lib/postgresql/standby -c wal_level=logical -c checkpoint_timeout=30min -c listen_addresses='*'" > /dev/null
+promo_ready "$PROMO_STANDBY"
+# a body that does not compress, so it is stored out of line and an update of
+# another column has to read it back
+promo_sql "$PROMO_PRIMARY" "CREATE TABLE promo(id bigint PRIMARY KEY, n int, body text);
+  INSERT INTO promo SELECT 1, 1, string_agg(md5(i::text), '') FROM generate_series(1, 300) i;
+  CREATE PUBLICATION pg2osync_e2e_promo_pub FOR TABLE promo" > /dev/null
+promo_lsn=$(promo_sql "$PROMO_PRIMARY" "SELECT pg_current_wal_lsn()")
+for _ in $(seq 1 60); do
+  [ "$(promo_sql "$PROMO_STANDBY" "SELECT pg_last_wal_replay_lsn() >= '$promo_lsn'")" = "t" ] && break
+  sleep 1
+done
+docker stop "$PROMO_PRIMARY" > /dev/null
+promo_sql "$PROMO_STANDBY" "SELECT pg_promote()" > /dev/null
+promo_port=$(docker port "$PROMO_STANDBY" 5432/tcp | head -1 | sed 's/.*://')
+check "the control file still names the old timeline" \
+  "$(promo_sql "$PROMO_STANDBY" "SELECT timeline_id FROM pg_control_checkpoint()")" "1"
+
+cat > "$PROMOCONFIG" <<TOML
+[source]
+url = "postgres://postgres@localhost:$promo_port/sourcedb"
+slot_name = "pg2osync_e2e_promo"
+publication = "pg2osync_e2e_promo_pub"
+reconnect_max = 2
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 45))"
+
+[sync.promo]
+table = "public.promo"
+index = "e2e_promo"
+TOML
+
+sync_spawn "$PROMOCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_promo)" = "1" ] && break
+  sync_alive "$SYNC_PID" || break
+  sleep 1
+done
+check "the pipeline starts on the promoted server" "$(os_count e2e_promo)" "1"
+promo_sql "$PROMO_STANDBY" "UPDATE promo SET n = 2 WHERE id = 1" > /dev/null
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_field e2e_promo 1 n)" = "2" ] && break
+  sync_alive "$SYNC_PID" || break
+  sleep 1
+done
+check "a change with an unchanged large column arrives" "$(os_field e2e_promo 1 n)" "2"
+check "with that column whole" \
+  "$(curl -s "$OS/e2e_promo/_doc/1" | jqf "len(d.get('_source',{}).get('body') or '')")" "9600"
+check "and no checkpoint has happened since" \
+  "$(promo_sql "$PROMO_STANDBY" "SELECT timeline_id FROM pg_control_checkpoint()")" "1"
+stop_sync
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

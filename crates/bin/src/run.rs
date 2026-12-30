@@ -1284,6 +1284,7 @@ where
     // only provably Send where its lifetime is written down.
     A: FnMut(StreamingSince) -> futures::future::BoxFuture<'static, Result<AttemptEnd>>,
 {
+    let mut away_rounds = 0u32;
     let mut failures = 0u32;
     loop {
         if let Some(handle) = &lease
@@ -1383,6 +1384,30 @@ where
         if policy.attempt_recovered(streamed_for) {
             failures = 0;
         }
+        // Not counted towards reconnect_max: the next attempt starts from the
+        // checkpoint under the lease that was taken again.
+        if crate::lease::is_lease_interruption(&error) {
+            tracing::info!(target: "pg2osync::run", "restarting from the checkpoint: {error:#}");
+            continue;
+        }
+        // Nor is a target that does not answer: an outage shorter than the
+        // fence must not halt a source, which in a process with several of
+        // them nothing would start again.
+        if policy.max_attempts > 0 && target_is_away(&error) {
+            let delay = policy.delay_for(away_rounds);
+            away_rounds += 1;
+            metrics.reconnects_total.fetch_add(1, Ordering::Relaxed);
+            metrics.set_state(SourceState::Reconnecting);
+            tracing::warn!(target: "pg2osync::run",
+                "the target did not answer ({error:#}); retrying in {:.1}s", delay.as_secs_f64());
+            let mut shutdown = shutdown.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => {}
+            }
+            continue;
+        }
+        away_rounds = 0;
         // The source's own verdict comes first: counting attempts cannot tell
         // a dropped connection from a configuration nothing can satisfy, and
         // the second one fails the same way on every attempt.
@@ -1501,6 +1526,26 @@ fn worth_retrying_setup(error: &anyhow::Error) -> bool {
 /// are the same outage, and an operator who sized `[source] reconnect_max` for
 /// one has sized it for the other. `bootstrap` is a command somebody is waiting
 /// on at a terminal, so it still fails on the spot.
+/// Whether an attempt failed only because the target did not answer, or
+/// answered with one of the statuses that say "not now". Anything else counts
+/// towards `reconnect_max`, so that a target which keeps failing one request is
+/// not asked for ever.
+fn target_is_away(error: &anyhow::Error) -> bool {
+    let Some(pg2osync_core::CoreError::SinkTransient(why)) = error.downcast_ref() else {
+        return false;
+    };
+    const UNANSWERED: [&str; 4] = [
+        "request failed:",
+        "reading response body",
+        "error sending request",
+        "lease not held",
+    ];
+    UNANSWERED.iter().any(|said| why.contains(said))
+        || ["429", "502", "503", "504"].iter().any(|status| {
+            why.contains(&format!("http {status}")) || why.contains(&format!("status {status}"))
+        })
+}
+
 fn setup_policy(cfg: &AppConfig, mode: Mode) -> ReconnectPolicy {
     match mode {
         Mode::Run => cfg.source.reconnect_policy(),
@@ -1528,12 +1573,20 @@ where
 {
     let mut shutdown = shutdown.clone();
     let mut failures = 0u32;
+    // since when the target has not answered, and how often it was asked
+    let mut away: Option<(tokio::time::Instant, u32)> = None;
     loop {
         if *shutdown.borrow() {
             return Ok(None);
         }
         let error = match setup().await {
-            Ok(ready) => return Ok(Some(ready)),
+            Ok(ready) => {
+                if let Some((since, _)) = away {
+                    tracing::info!(target: "pg2osync::run",
+                        "the target answered after {}s; starting", since.elapsed().as_secs());
+                }
+                return Ok(Some(ready));
+            }
             Err(e) => e,
         };
         if *shutdown.borrow() {
@@ -1541,6 +1594,23 @@ where
         }
         if !worth_retrying_setup(&error) {
             return Err(error);
+        }
+        // A target that is away is waited for without limit, as it is while
+        // streaming. `reconnect_max = 0` and `bootstrap` still give up at once.
+        if policy.max_attempts > 0 && target_is_away(&error) {
+            let (_, rounds) = away.get_or_insert_with(|| {
+                tracing::warn!(target: "pg2osync::run",
+                    "the target cannot be reached; waiting for it: {error:#}");
+                (tokio::time::Instant::now(), 0)
+            });
+            let delay = policy.delay_for(*rounds);
+            *rounds += 1;
+            metrics.set_state(SourceState::Reconnecting);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => {}
+            }
+            continue;
         }
         if !policy.should_retry(failures) {
             return Err(error.context(format!(
@@ -1664,7 +1734,10 @@ where
             }
             match fut {
                 Some(f) => f.await,
-                None => Err(anyhow::anyhow!("lease not held; retrying preparation")),
+                None => Err(pg2osync_core::CoreError::SinkTransient(
+                    "lease not held; retrying preparation".into(),
+                )
+                .into()),
             }
         }
     })
@@ -6103,6 +6176,79 @@ parent = "{element}"
             "run loop must not reconnect after another owner took the lease"
         );
         holder.release().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_for_a_missing_target_without_using_up_its_attempts() {
+        let (_tx, shutdown) = watch::channel(false);
+        let policy = ReconnectPolicy {
+            max_attempts: 2,
+            base_backoff_ms: 1000,
+        };
+        let start = |answer: &'static str, fails: usize| {
+            let mut asked = 0;
+            move || {
+                asked += 1;
+                let result = if asked > fails {
+                    Ok(asked)
+                } else {
+                    Err(anyhow::Error::from(
+                        pg2osync_core::CoreError::SinkTransient(answer.into()),
+                    ))
+                };
+                std::future::ready(result)
+            }
+        };
+        let metrics = metrics();
+        let away = start("http request failed: connection refused", 40);
+        let started = setup_with_retry(policy, &metrics, &shutdown, away)
+            .await
+            .expect("waited");
+        assert_eq!(started, Some(41));
+        // an answer that refuses the credentials is not an absent target
+        let refused = start("target is not reachable: status 401 Unauthorized", 40);
+        assert!(
+            setup_with_retry(policy, &metrics, &shutdown, refused)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswering_target_does_not_use_up_the_reconnect_attempts() {
+        let (stop, shutdown) = watch::channel(false);
+        let policy = ReconnectPolicy {
+            max_attempts: 1,
+            base_backoff_ms: 500,
+        };
+        let failing = |why: &'static str, stop: watch::Sender<bool>| {
+            let mut asked = 0;
+            move |_| {
+                asked += 1;
+                if asked > 20 {
+                    stop.send_replace(true);
+                }
+                let error = pg2osync_core::CoreError::SinkTransient(why.into());
+                Box::pin(std::future::ready(Err(anyhow::Error::from(error))))
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            }
+        };
+        let away = failing(
+            "bulk request failed: connection refused",
+            watch::channel(false).0,
+        );
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(3600),
+            stream_with_reconnect(policy, metrics(), &shutdown, None, away),
+        )
+        .await;
+        assert!(waited.is_err(), "still asking after an hour: {waited:?}");
+        let broken = failing("bulk: http 500", stop.clone());
+        assert!(
+            stream_with_reconnect(policy, metrics(), &shutdown, None, broken)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

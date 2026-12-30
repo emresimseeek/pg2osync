@@ -2441,8 +2441,20 @@ fn is_retryable(e: &CoreError) -> bool {
     matches!(e, CoreError::SinkTransient(_) | CoreError::SinkAuth(_))
 }
 
+/// A request that got no answer: the target is away, or restarting, and a later
+/// attempt can do what this one could not.
 fn http_err(e: opensearch::Error) -> CoreError {
-    CoreError::Sink(format!("http request failed: {}", format_error_chain(&e)))
+    unanswered(format!("http request failed: {}", format_error_chain(&e)))
+}
+
+/// A certificate that does not verify is the exception: no waiting repairs it.
+fn unanswered(why: String) -> CoreError {
+    let lower = why.to_ascii_lowercase();
+    if lower.contains("certificate") || lower.contains("unknownissuer") {
+        CoreError::Sink(why)
+    } else {
+        CoreError::SinkTransient(why)
+    }
 }
 
 fn http_transport_err(e: opensearch::Error) -> CoreError {
@@ -4353,9 +4365,7 @@ impl Sink for OpenSearchSink {
     }
 
     async fn health(&self) -> Result<Health, CoreError> {
-        let resp = self.client.ping().send().await.map_err(|e| {
-            CoreError::Sink(format!("health request failed: {}", format_error_chain(&e)))
-        })?;
+        let resp = self.client.ping().send().await.map_err(http_err)?;
         if resp.status_code().is_success() {
             Ok(Health::Up)
         } else {
@@ -4429,6 +4439,14 @@ pub(crate) fn test_position(n: u64) -> Option<Position> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_certificate_that_does_not_verify_is_permanent_without_an_answer() {
+        let away = unanswered("http request failed: connection refused".into());
+        assert!(matches!(away, CoreError::SinkTransient(_)));
+        let wrong = unanswered("http request failed: invalid peer certificate".into());
+        assert!(matches!(wrong, CoreError::Sink(_)));
+    }
+
     #[test]
     fn listed_indices_are_the_ones_the_pattern_claims_sorted() {
         // `events-all` is an alias whose index the wildcard expanded to: the

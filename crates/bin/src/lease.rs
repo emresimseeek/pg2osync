@@ -120,6 +120,7 @@ struct LeaseState {
     status: watch::Sender<LeaseStatus>,
     wake_refresher: Notify,
     metrics: Option<Arc<Metrics>>,
+    fenced_at: Mutex<Option<Instant>>,
 }
 
 impl LeaseState {
@@ -138,6 +139,7 @@ impl LeaseState {
             status,
             wake_refresher: Notify::new(),
             metrics,
+            fenced_at: Mutex::new(None),
         }
     }
 
@@ -211,9 +213,15 @@ impl LeaseState {
         if let Some(m) = &self.metrics {
             m.set_lease_state(MetricLeaseState::Held);
         }
+        let away = self
+            .fenced_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map_or(0, |since| at.saturating_duration_since(since).as_secs());
         tracing::info!(
             target: "pg2osync::lease",
-            "lease reclaimed for {}; resuming from durable checkpoint",
+            "lease reclaimed for {} after {away}s without it; resuming from durable checkpoint",
             self.desc
         );
     }
@@ -233,6 +241,10 @@ impl LeaseState {
             }
         });
         if entered {
+            *self
+                .fenced_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
             if let Some(m) = &self.metrics {
                 m.set_lease_state(MetricLeaseState::Fenced);
             }
@@ -348,10 +360,7 @@ impl LeaseState {
                 if let Some(expected) = pinned_gen
                     && self.generation() != expected
                 {
-                    return Err(CoreError::SinkTransient(format!(
-                        "lease reclaimed for {}; discarding in-flight work to resume from checkpoint",
-                        self.desc
-                    )));
+                    return Err(self.discarded_error());
                 }
                 Ok(left)
             }
@@ -393,6 +402,13 @@ impl LeaseState {
         )
     }
 
+    fn discarded_error(&self) -> CoreError {
+        CoreError::SinkTransient(format!(
+            "lease reclaimed for {}; discarding in-flight work to resume from checkpoint",
+            self.desc
+        ))
+    }
+
     fn fenced_error(&self) -> CoreError {
         CoreError::SinkTransient(format!(
             "lease fenced for {}; waiting to reclaim lease before writing",
@@ -423,10 +439,7 @@ impl LeaseState {
                 if let Some(expected) = pinned_gen
                     && self.generation() != expected
                 {
-                    return Err(CoreError::SinkTransient(format!(
-                        "lease reclaimed for {}; discarding in-flight work to resume from checkpoint",
-                        self.desc
-                    )));
+                    return Err(self.discarded_error());
                 }
                 Ok(())
             }
@@ -466,10 +479,7 @@ impl LeaseState {
                         if let Some(expected) = pinned_gen
                             && self.generation() != expected
                         {
-                            return Err(CoreError::SinkTransient(format!(
-                                "lease reclaimed for {}; discarding in-flight work to resume from checkpoint",
-                                self.desc
-                            )));
+                            return Err(self.discarded_error());
                         }
                         Ok(())
                     }
@@ -1516,6 +1526,16 @@ async fn refresh(
     }
 }
 
+/// Whether an attempt ended only because the lease was fenced or taken again
+/// under it: the target was away, which says nothing about the source.
+pub(crate) fn is_lease_interruption(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<CoreError>(),
+        Some(CoreError::SinkTransient(why))
+            if why.contains("lease fenced for") || why.contains("lease reclaimed for")
+    )
+}
+
 /// Re-establish ownership conditionally after a fence.
 ///
 /// Loops until the lease is reclaimed (still ours or absent) or another owner
@@ -1528,6 +1548,7 @@ async fn reclaim(
     retry: Duration,
     state: &LeaseState,
 ) -> Option<LeaseToken> {
+    let mut absent_since: Option<Instant> = None;
     while !state.released.load(Ordering::Acquire) && state.status() == LeaseStatus::Fenced {
         let read = tokio::time::timeout(attempt, sink.read_lease_guarded(&lease.stream)).await;
         let (existing, token) = match read {
@@ -1560,6 +1581,18 @@ async fn reclaim(
                 state.desc, other.run
             ));
             return None;
+        }
+        // A lease that is gone is not provably ours any more: another writer
+        // may hold this stream without having written it yet, so it gets the
+        // wait a fresh start gives it.
+        if existing.is_none() {
+            let since = *absent_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < wait_for(every) {
+                sleep_or_wake(retry, state).await;
+                continue;
+            }
+        } else {
+            absent_since = None;
         }
         lease.counter = existing
             .as_ref()
@@ -4416,6 +4449,79 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
+mod outage_tests {
+    use super::tests_support::MockLeaseSink;
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn stream() -> StreamId {
+        StreamId {
+            source: pg2osync_core::checkpoint::SOURCE_POSTGRES.into(),
+            stream: "s".into(),
+            publication: "p".into(),
+        }
+    }
+
+    async fn held() -> (Arc<MockLeaseSink>, Holder) {
+        let sink = Arc::new(MockLeaseSink::new());
+        let holder = hold(sink.clone(), stream(), EVERY);
+        holder.handle().wait_held_or_lost().await.expect("lease");
+        (sink, holder)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_is_away_is_waited_for_and_nothing_is_written_behind_the_fence() {
+        for away in [5, 20, 600] {
+            let (sink, holder) = held().await;
+            let writer = holder.wrap(sink.clone());
+            sink.set_down(true);
+            tokio::time::sleep(Duration::from_secs(away)).await;
+            // the fence is at three refresh intervals
+            if away > 15 {
+                let refused = writer.write(Vec::new()).await.expect_err("fenced");
+                assert!(is_lease_interruption(&refused.into()), "after {away}s");
+                assert_eq!(sink.writes.load(Ordering::SeqCst), 0, "after {away}s");
+                assert_eq!(holder.handle().status(), LeaseStatus::Fenced);
+            } else {
+                assert_eq!(holder.handle().status(), LeaseStatus::Held);
+            }
+            sink.set_down(false);
+            tokio::time::sleep(EVERY * 2).await;
+            assert_eq!(holder.handle().status(), LeaseStatus::Held, "after {away}s");
+            holder.release().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_taken_by_somebody_else_during_the_outage_ends_this_pipeline() {
+        let (sink, holder) = held().await;
+        sink.set_down(true);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        sink.take_over("other-pod");
+        sink.set_down(false);
+        tokio::time::sleep(EVERY * 2).await;
+        assert_eq!(holder.handle().status(), LeaseStatus::TakenOver);
+        holder.release().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_is_gone_after_the_outage_is_not_taken_at_once() {
+        let (sink, holder) = held().await;
+        sink.set_down(true);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        sink.forget_lease();
+        sink.set_down(false);
+        tokio::time::sleep(EVERY * 2).await;
+        assert_eq!(holder.handle().status(), LeaseStatus::Fenced);
+        tokio::time::sleep(wait_for(EVERY)).await;
+        assert_eq!(holder.handle().status(), LeaseStatus::Held);
+        holder.release().await;
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
     use pg2osync_core::checkpoint::Checkpoint;
@@ -4425,6 +4531,8 @@ pub(crate) mod tests_support {
         lease: Mutex<Option<Lease>>,
         hang: AtomicBool,
         reads: AtomicU64,
+        down: AtomicBool,
+        pub(crate) writes: AtomicU64,
     }
 
     impl MockLeaseSink {
@@ -4433,6 +4541,21 @@ pub(crate) mod tests_support {
         }
         pub(crate) fn set_hang(&self, hang: bool) {
             self.hang.store(hang, Ordering::SeqCst);
+        }
+        /// Refuse every lease request, as a target that is away does.
+        pub(crate) fn set_down(&self, down: bool) {
+            self.down.store(down, Ordering::SeqCst);
+        }
+        pub(crate) fn forget_lease(&self) {
+            *self.lease.lock().unwrap() = None;
+        }
+        fn answer(&self) -> Result<(), CoreError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(CoreError::SinkTransient(
+                    "http request failed: connection refused".into(),
+                ));
+            }
+            Ok(())
         }
         pub(crate) fn lease_reads(&self) -> u64 {
             self.reads.load(Ordering::SeqCst)
@@ -4460,6 +4583,7 @@ pub(crate) mod tests_support {
             Ok(vec![])
         }
         async fn write(&self, _: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(SinkAck::written(None))
         }
         async fn truncate_index(
@@ -4483,6 +4607,7 @@ pub(crate) mod tests_support {
             if self.hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            self.answer()?;
             *self.lease.lock().unwrap() = Some(lease.clone());
             Ok(())
         }
@@ -4491,6 +4616,7 @@ pub(crate) mod tests_support {
             if self.hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            self.answer()?;
             Ok(self.lease.lock().unwrap().clone())
         }
         async fn clear_lease(&self, _: &StreamId) -> Result<(), CoreError> {

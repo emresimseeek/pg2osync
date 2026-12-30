@@ -167,6 +167,15 @@ back from PostgreSQL inside `BEGIN READ ONLY; SET LOCAL row_security = off;`
 after the transaction is visible — never from the target — so the document is
 never written with a hole or a stale value in it.
 
+## After a failover
+
+The reads that complete unchanged TOAST values, and the children and aggregates
+of a row, go over an ordinary SQL connection, which has to reach the server the
+stream reads: pg2osync compares the database, the system identifier and the
+timeline of both. The timeline is read from the name of the current WAL file,
+which is right from the moment a standby is promoted;
+`pg_control_checkpoint()` would show the old one until the next checkpoint.
+
 ## Row-level security
 
 The stream carries every change whatever the policies say, but the initial load,

@@ -85,8 +85,9 @@ PostgreSQL 17:
   `pg2osync` checks `pg_stat_activity` for walsenders in that wait event and
   logs a warning.
 - When `timeline_id` changes on a versioned target, `pg2osync` reads the live
-  timeline via `IDENTIFY_SYSTEM` (not the lagging
-  `pg_control_checkpoint().timeline_id`), bumps `generation` and
+  timeline via `IDENTIFY_SYSTEM` (and checks its SQL connection against the
+  name of the current WAL file; `pg_control_checkpoint()` lags until the next
+  checkpoint and is not used), bumps `generation` and
   `version_base`, queues every configured table in `sweeps_due`, and reloads
   cleanly — even if the promoted standby has a lower LSN. Only a
   `system_identifier` change or a non-versioned target halts with
@@ -112,7 +113,7 @@ policy would hide rows from it
 
 - `pg_replication_slots`, `pg_publication`, `pg_publication_tables`,
   `pg_publication_rel`, `pg_stats`, `pg_stat_activity`, `pg_control_system()`,
-  `pg_control_checkpoint()`, `pg_advisory_lock()`, and `IDENTIFY_SYSTEM` (over
+  `pg_advisory_lock()`, and `IDENTIFY_SYSTEM` (over
   the `hostssl <dbname>` line) are all permitted under default PostgreSQL 17/18
   privileges (verified live on 17.12 and 18.7). Note that the `REPLICATION`
   attribute also permits `pg_drop_replication_slot()`; `pg2osync` guards slot
