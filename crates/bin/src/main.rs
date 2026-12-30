@@ -3648,6 +3648,7 @@ fn mysql_source(
             gtid: None,
             gtid_resume: None,
             version_base: 0,
+            on_connected: None,
             tls: cfg.tls_settings(source_url)?,
         },
     ))

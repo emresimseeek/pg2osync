@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
         application_name: Some("pg2osync-dump-wal".into()),
         auto_recover_lost_slot: true,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
+        on_connected: None,
     };
 
     let admin = pg2osync_source::tls::connect(&tls, &url).await?;

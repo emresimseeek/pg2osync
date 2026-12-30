@@ -61,6 +61,9 @@ pub struct WalSourceConfig {
     /// Stored version base for the current generation; every streamed write,
     /// delete, truncate, and child update encodes its LSN through this base.
     pub version_base: pg2osync_core::stream_state::VersionBase,
+    /// Signalled once the replication handshake succeeds so callers can measure
+    /// healthy streaming time separately from connection or load time.
+    pub on_connected: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The LSN a standby status may report for a stream that has read to `wal_end`.
@@ -227,6 +230,30 @@ impl WalSource {
                 SourceError::connect("replication connect failed", e)
             }
         })?;
+        // `connect()` only spawns the worker; wait until PostgreSQL accepts
+        // START_REPLICATION before reporting the stream as connected so failed
+        // auth or slot errors never reset the reconnect failure streak.
+        let started = wait_for_replication_start(
+            client.wait_started(),
+            self.cfg.on_connected.as_ref(),
+            &shutdown,
+        )
+        .await
+        .map_err(|e| {
+            if SourceError::is_pg_slot_lost_error(&e) {
+                SourceError::SlotLost(format!(
+                    "replication slot {:?} was invalidated and can no longer be read: {e}",
+                    self.cfg.slot_name
+                ))
+            } else {
+                SourceError::connect("replication start failed", e)
+            }
+        })?;
+        if !started {
+            tracing::info!(target: "pg2osync::source", "shutdown requested");
+            client.shutdown().await.ok();
+            return Ok(());
+        }
 
         // RELATION messages arrive after every relcache invalidation, so the
         // registry is upserted rather than built once at startup.
@@ -829,6 +856,27 @@ enum Classified {
     Skip,
 }
 
+async fn wait_for_replication_start<F, E>(
+    started: F,
+    on_connected: Option<&tokio::sync::watch::Sender<bool>>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> std::result::Result<bool, E>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown) => Ok(false),
+        res = started => {
+            res?;
+            if let Some(tx) = on_connected {
+                let _ = tx.send(true);
+            }
+            Ok(true)
+        }
+    }
+}
+
 async fn wait_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) {
     let mut rx = shutdown.clone();
     while !*rx.borrow() {
@@ -1138,6 +1186,7 @@ mod tests {
             application_name: None,
             auto_recover_lost_slot: true,
             version_base: pg2osync_core::stream_state::VersionBase::ZERO,
+            on_connected: None,
         })
     }
 
@@ -1574,5 +1623,38 @@ mod tests {
         .unwrap();
         assert!(pending.is_empty());
         assert!(child_parents_truncated.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_connected_waits_for_late_handshake_and_stays_false_on_refusal() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<std::result::Result<(), &str>>();
+        let handle = tokio::spawn(async move {
+            wait_for_replication_start(async { start_rx.await.unwrap() }, Some(&tx), &shut_rx).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !*rx.borrow(),
+            "must stay false until START_REPLICATION is accepted"
+        );
+        start_tx.send(Ok(())).unwrap();
+        assert_eq!(handle.await.unwrap(), Ok(true));
+        assert!(*rx.borrow(), "must turn true once accepted");
+
+        // Refused handshake never signals connected.
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let (_shut_tx2, shut_rx2) = tokio::sync::watch::channel(false);
+        let err = wait_for_replication_start(
+            async { Err::<(), _>("authentication failed") },
+            Some(&tx2),
+            &shut_rx2,
+        )
+        .await;
+        assert_eq!(err, Err("authentication failed"));
+        assert!(
+            !*rx2.borrow(),
+            "refused handshake must never signal connected"
+        );
     }
 }
