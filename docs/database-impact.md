@@ -196,6 +196,46 @@ Measured on a table with a 200-byte text column, 5,000 updates:
 The multiplier grows with row width. Set it per table where you need it, not
 database-wide.
 
+## Cost of unchanged TOAST read-backs
+
+Under `REPLICA IDENTITY DEFAULT` (or `INDEX`), an `UPDATE` that leaves a
+TOASTed column unchanged sends only the `u` marker in logical replication.
+pg2osync reads those columns back from PostgreSQL on the existing client
+connection (no extra connection), in one typed query per table per batch (up to
+1,000 keys per statement). Columns excluded by projection are skipped unless a
+table-level rule (`where`, templated `index`, `id`, `routing`, `join`, or
+`fan_out`) inspects raw values.
+
+Measured with both builds in Docker (`--cpus=2 --memory=1g` for PostgreSQL 17
+with `shared_buffers=256MB` and pg2osync; `--cpus=2 --memory=1536m` for
+OpenSearch 3.10.1), 100,000 narrow updates (`small = small + 1`) on rows with a
+10 KB incompressible text column (total relation size 1,193 MB):
+
+| Workload | Build | Wall | PG CPU | pg2osync CPU | OpenSearch CPU | PG heap (read/hit) | PG TOAST (read/hit) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 × 100,000 rows | before (`9d7685f`, target `_mget`) | 75.78 s | 1.78 s | 17.84 s | 131.78 s | 1,229 / 409,448 | 120,683 / 179,366 |
+| 1 × 100,000 rows | after (source read-back) | 65.12 s | 7.23 s | 12.15 s | 56.87 s | 4,171 / 546,756 | 297,918 / 202,131 |
+| 1,000 × 100 rows | before (`9d7685f`, target `_mget`) | 67.28 s | 1.31 s | 16.25 s | 109.49 s | 0 / 343,385 | 0 / 0 |
+| 1,000 × 100 rows | after (source read-back) | 70.02 s | 7.39 s | 12.01 s | 48.00 s | 1,922 / 402,445 | 150,000 / 50,000 |
+
+Moving the read from the target to PostgreSQL cut OpenSearch CPU by more than
+half (131.78 s → 56.87 s; 109.49 s → 48.00 s) and pg2osync CPU by 26–32%, at
+the cost of reading the TOAST pages on PostgreSQL (1.78 s → 7.23 s and
+1.31 s → 7.39 s CPU; +200,000 total TOAST block accesses in both workloads:
+300,049 → 500,049 on `1 × 100,000` and 0 → 200,000 on `1,000 × 100`).
+Every row returned 100,000 answered read-backs (`pg2osync_toast_readbacks_total`
+now counts rows returned by PostgreSQL after each chunk commits, rather than
+requests before the query). Every read-back chunk runs inside `BEGIN READ ONLY; SET LOCAL row_security =
+off;` and verifies the server identity (`current_database()`, plus
+`system_identifier` and `timeline_id` when `pg_control_system()` /
+`pg_control_checkpoint()` are permitted) and that the transaction's `xid` from
+the `Begin` message is visible in `pg_current_snapshot()`
+(`pg_visible_in_snapshot` on PostgreSQL 13+, `txid_visible_in_snapshot` on
+older versions) before reading rows; table names are resolved by OID inside the
+same transaction. If the transaction is not yet visible after short bounded
+waits, or the server identity does not match, a transient error is returned
+without confirming the position.
+
 ## Initial load impact
 
 The load reads a table in primary-key pieces, each its own short statement, so

@@ -24,7 +24,7 @@ for what it does and does not answer for.
 |---|---|---|
 | `pg2osync_events_total{source,type}` | counter | Change events received from the source |
 | `pg2osync_batches_flushed{source}` | counter | Requests the target accepted |
-| `pg2osync_toast_readbacks_total{source}` | counter | Reads of the target to complete unchanged TOASTed columns |
+| `pg2osync_toast_readbacks_total{source}` | counter | Source rows returned to complete unchanged TOASTed columns |
 | `pg2osync_sink_errors_total{source}` | counter | Requests that failed permanently |
 | `pg2osync_schema_drift_total{source,table}` | counter | Times a table changed shape under the running pipeline. The change is never applied, so the index and the table disagree until the index is rebuilt |
 | `pg2osync_reconnects_total{source}` | counter | Source reconnect attempts |
@@ -376,7 +376,6 @@ transaction unless several small ones coalesced or one large one was split:
 
 ```
 pg2osync.batch   rows=120 bytes=48213 position=42
-├─ decode        rows=120     source rows read, TOASTed columns completed
 ├─ transform     rows=120     projections, transforms, renames, ids, fan-out
 └─ write         docs=120 status=ok   the bulk request against the target
 ```

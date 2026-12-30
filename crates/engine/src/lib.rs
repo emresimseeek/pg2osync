@@ -720,26 +720,6 @@ pub async fn run(
                 // what the replication protocol carried, and what it could not —
                 // an unchanged TOASTed column — is read back from the target
                 // here, before anything can be built from the row.
-                let decode = tracing::info_span!(
-                    target: "pg2osync::engine",
-                    parent: &batch,
-                    "decode",
-                    rows = rows.len(),
-                );
-                let completions = match fetch_completions(
-                    &rows,
-                    &active.mapping,
-                    ctx.sink.as_ref(),
-                    &ctx.metrics,
-                    &rules,
-                )
-                .instrument(decode)
-                .await
-                {
-                    Ok(map) => map,
-                    Err(e) => break Err(e),
-                };
-
                 // Entered around each row rather than held across the loop: the
                 // loop awaits when an oversized transaction has to be split, and
                 // a span guard may not cross an await point.
@@ -760,14 +740,6 @@ pub async fn run(
                             row.schema, row.table);
                         continue;
                     };
-                    let previous = completion_key(
-                        &row.kind,
-                        &rules,
-                        &active.mapping,
-                        (&row.schema, &row.table),
-                    )
-                    .and_then(|(key, _)| completions.get(&key))
-                    .and_then(Option::as_ref);
                     let mut left_as_is = Vec::new();
                     let ops = match transform.in_scope(|| {
                         materialize(
@@ -775,7 +747,6 @@ pub async fn run(
                             (&row.schema, &row.table),
                             &row.kind,
                             &rules,
-                            previous,
                             row.version,
                             &mut left_as_is,
                         )
@@ -1774,41 +1745,6 @@ fn estimate_json(value: &Value) -> usize {
     }
 }
 
-/// Read the stored documents a group of rows needs to complete unchanged
-/// TOASTed columns, one request per index rather than one per row.
-async fn fetch_completions(
-    rows: &[pg2osync_core::event::RowChange],
-    mapping: &crate::mapping::TableMapping,
-    sink: &dyn Sink,
-    metrics: &crate::metrics::Metrics,
-    rules: &Rules<'_>,
-) -> Result<HashMap<(String, String), Option<Value>>, CoreError> {
-    let mut wanted: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-    for row in rows {
-        let Some(((index, id), routing)) =
-            completion_key(&row.kind, rules, mapping, (&row.schema, &row.table))
-        else {
-            continue;
-        };
-        let ids = wanted.entry(index).or_default();
-        // the same row updated twice in one group needs one read, not two
-        if !ids.iter().any(|(wanted, _)| *wanted == id) {
-            ids.push((id, routing));
-        }
-    }
-    let mut out = HashMap::new();
-    for (index, ids) in wanted {
-        metrics
-            .toast_readbacks_total
-            .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let docs = sink.get_documents(&index, &ids).await?;
-        for ((id, _), doc) in ids.into_iter().zip(docs) {
-            out.insert((index.clone(), id), doc);
-        }
-    }
-    Ok(out)
-}
-
 /// How long a committed transaction may wait for company before its batch is
 /// written anyway.
 ///
@@ -1834,39 +1770,6 @@ pub struct Rules<'a> {
     pub pipelines: &'a crate::mapping::Pipelines,
     pub routings: &'a crate::mapping::Routings,
     pub append_only: &'a crate::mapping::AppendOnly,
-}
-
-/// Fill unchanged TOASTed columns from the document already in the target.
-///
-/// Hoisted out of the write path because the row filter has to read them: an
-/// unchanged TOASTed column arrives as null with its name listed, and a filter
-/// judging the row on that null would delete a document over a value the
-/// source never resent. Returns the completed document and the columns that
-/// came from the stored copy, which have already been through the transforms
-/// once and must not go through them again.
-fn complete_toast(
-    doc: &Value,
-    unchanged: &[String],
-    previous: Option<&Value>,
-    rules: &Rules<'_>,
-    table: (&str, &str),
-) -> (Value, Vec<String>) {
-    let mut doc = doc.clone();
-    let mut completed = Vec::new();
-    if let Some(Value::Object(prev_map)) = previous
-        && let Value::Object(doc_map) = &mut doc
-    {
-        for col in unchanged {
-            // the stored document carries the target name; the one being
-            // built is still in source names, renames run last
-            let stored = rules.renames.target_name(table.0, table.1, col);
-            if let Some(v) = prev_map.get(stored) {
-                doc_map.insert(col.clone(), v.clone());
-                completed.push(col.clone());
-            }
-        }
-    }
-    (doc, completed)
 }
 
 /// What the row really is once the table's filter has judged its new state.
@@ -2045,89 +1948,6 @@ fn rendered_alias(
     .flatten()
 }
 
-/// The `(index, id)` whose stored copy completes this change, and the routing
-/// it is stored under, if one is needed.
-///
-/// Every part describes the row's *previous* state: a row whose id or index
-/// moved is still filed where it was, so completing from the new one would
-/// write the unchanged columns as null. The old name is what the template
-/// rendered for that state: for a key-only template the previous key,
-/// otherwise the before-image. The routing follows the same rule: a
-/// re-parented child is still on its old parent's shard, which is where the
-/// read has to go.
-fn completion_key(
-    kind: &RowKind,
-    rules: &Rules<'_>,
-    mapping: &TableMapping,
-    table: (&str, &str),
-) -> Option<((String, String), Option<String>)> {
-    let RowKind::Update {
-        pk,
-        previous_pk,
-        doc,
-        unchanged_toast_columns,
-        before,
-    } = kind
-    else {
-        return None;
-    };
-    if unchanged_toast_columns.is_empty() {
-        return None;
-    }
-    // no update ever reaches an append-only table's documents: the write path
-    // halts on it, so there is nothing to complete against
-    if rules.append_only.contains(table.0, table.1) {
-        return None;
-    }
-    let old_pk = previous_pk.as_ref().unwrap_or(pk);
-    // a name or routing that cannot be derived is left to the write path,
-    // which halts naming the table and the column
-    let target = mapping.target_for(table.0, table.1)?;
-    let index = match before {
-        Some(before) => target.render(before).ok()?,
-        None if target.is_pk_only() => target.render_from_pk(old_pk).ok()?,
-        None => target.render(doc).ok()?,
-    };
-    // a section is routed by a join or by a column, never by both, so the
-    // second lookup only runs where the first found nothing
-    let routing = rules
-        .joins
-        .for_table(table.0, table.1)
-        .map(|join| join.routing_for_key(before.as_ref(), old_pk))
-        .transpose()
-        .ok()?
-        .flatten()
-        .or_else(|| {
-            rules
-                .routings
-                .for_table(table.0, table.1)
-                .and_then(|rule| rule.render_from_key(before.as_ref(), old_pk).ok())
-        });
-    let template = rules.id_templates.for_table(table.0, table.1);
-    let Some(template) = template else {
-        let id = pk_to_id(pk);
-        let id = match previous_pk.as_ref().map(pk_to_id) {
-            Some(previous) if previous != id => previous,
-            _ => id,
-        };
-        return Some(((index, id), routing));
-    };
-    if template.is_pk_only() {
-        return template
-            .render_from_pk(old_pk)
-            .ok()
-            .map(|id| ((index, id), routing));
-    }
-    // the row's previous document carries the before-image's id, when there
-    // is one; without it there is nothing to complete against and the write
-    // path halts on its own terms
-    before
-        .as_ref()
-        .and_then(|b| template.render(b).ok())
-        .or_else(|| template.render_from_pk(pk).ok())
-        .map(|id| ((index, id), routing))
-}
-
 /// One document a row expands to, before the projections and transforms:
 /// where it is filed and, when the section joins, what its join field holds.
 struct Placed {
@@ -2138,20 +1958,16 @@ struct Placed {
     routing: Option<String>,
 }
 
-/// Convert one row change into document operations, completing unchanged-TOAST
-/// columns from the previously indexed document when needed.
+/// Convert one row change into document operations.
 ///
-/// `previous` is the document already in the target, which the caller fetches
-/// when `completion_key` asked for one. Doing it here would mean one round-trip
-/// per row in the middle of the pipeline; measured on 20k updates to a table
-/// with an 8 kB TOASTed column, that was the difference between 1,800 and
-/// 4,400 rows per second.
+/// Unchanged TOASTed columns must be resolved by the source before reaching
+/// the engine; halting on any remaining marker guarantees null is never
+/// written and a stale target copy is never read.
 fn materialize(
     target: &IndexTarget,
     table: (&str, &str),
     kind: &RowKind,
     rules: &Rules<'_>,
-    previous: Option<&Value>,
     version: Option<u64>,
     // Columns whose transform could not convert the value; appended to, so
     // the caller sees one list for however many documents the row became.
@@ -2300,27 +2116,22 @@ fn materialize(
             })
             .collect()
     };
-    // Completion first, then the filter: both read the row as it really is,
-    // and the filter's answer decides what kind of row this is at all.
-    let completion = match kind {
-        RowKind::Update {
-            doc,
-            unchanged_toast_columns,
-            ..
-        } if !unchanged_toast_columns.is_empty() => Some(complete_toast(
-            doc,
-            unchanged_toast_columns,
-            previous,
-            rules,
-            table,
-        )),
-        _ => None,
-    };
-    let filtered = filter_out(
-        kind,
-        completion.as_ref().map(|(doc, _)| doc),
-        rules.filters.for_table(table.0, table.1),
-    );
+    // Unchanged TOASTed columns must be resolved by the source before reaching
+    // the engine. Halting here guarantees null is never silently written.
+    if let RowKind::Update {
+        pk,
+        unchanged_toast_columns,
+        ..
+    } = kind
+        && !unchanged_toast_columns.is_empty()
+    {
+        return Err(halt(format!(
+            "unresolved unchanged TOAST column(s) [{}] for key {pk}; the source must resolve \
+             them before emission or use REPLICA IDENTITY FULL",
+            unchanged_toast_columns.join(", ")
+        )));
+    }
+    let filtered = filter_out(kind, None, rules.filters.for_table(table.0, table.1));
     let kind = filtered.as_ref();
     match kind {
         RowKind::Insert { pk, doc } => {
@@ -2342,19 +2153,12 @@ fn materialize(
             before,
             ..
         } => {
-            let (doc, completed) = match completion {
-                Some(pair) => pair,
-                None => (doc.clone(), Vec::new()),
-            };
             let before = before.as_ref();
             let old_pk = previous_pk.as_ref().unwrap_or(pk);
-            // the completed document is what identity renders from, so the
-            // index sees the same row and the two cannot disagree
-            let base = derived_id(table, pk, Some(&doc), before, rules)?;
-            let index = rendered_index(target, table, pk, Some(&doc), before)?;
-            // from the same completed row as the index, so the two agree
-            let alias = target.render_alias(&doc).map_err(halt)?;
-            let new_docs = place(&base, &doc)?;
+            let base = derived_id(table, pk, Some(doc), before, rules)?;
+            let index = rendered_index(target, table, pk, Some(doc), before)?;
+            let alias = target.render_alias(doc).map_err(halt)?;
+            let new_docs = place(&base, doc)?;
             // Where the row's new state lives: one (id, shard) per document,
             // which the diff below subtracts the before-image from. Only a
             // fanned row can hold more than one, and only it needs the set.
@@ -2373,7 +2177,7 @@ fn materialize(
             // a row that is not fanned is one document, and its shard is what
             // the move below compares the old one against
             let routing = new_docs.first().and_then(|placed| placed.routing.clone());
-            let mut ops = finish(&index, alias.as_ref(), new_docs, &completed, left_as_is);
+            let mut ops = finish(&index, alias.as_ref(), new_docs, &[], left_as_is);
             // Moves that change index or id write first and delete second so a
             // crash between them leaves a duplicate rather than a gap. Moves
             // that keep the same (index, id) and only change routing must
@@ -2666,9 +2470,6 @@ mod pipeline_tests {
         /// Every upserted document, so a test can look at what was written
         /// and not only at which ids the event log names.
         docs: Mutex<Vec<(String, Value)>>,
-        /// What a read-back returns beyond the id; unset keeps the fixed
-        /// `bio: stored` shape the older tests rely on.
-        stored: Mutex<Option<Value>>,
         /// Render every document as `index/id` — opted into by the tests
         /// about which index a row landed in, so the expectations of every
         /// other test stay byte-identical.
@@ -2690,9 +2491,6 @@ mod pipeline_tests {
                 .rev()
                 .find(|(written, _)| written == id)
                 .map(|(_, doc)| doc.clone())
-        }
-        fn store(&self, doc: Value) {
-            *self.stored.lock().expect("not poisoned") = Some(doc);
         }
         fn placed(&self, index: &str, id: &str) -> String {
             if self.show_index {
@@ -2737,11 +2535,10 @@ mod pipeline_tests {
                 .lock()
                 .expect("not poisoned")
                 .push(format!("read({})", asked.join(",")));
-            let stored = self.stored.lock().expect("not poisoned").clone();
             Ok(ids
                 .iter()
                 .map(|(id, _)| {
-                    let mut doc = stored.clone().unwrap_or_else(|| json!({"bio": "stored"}));
+                    let mut doc = json!({"bio": "stored"});
                     doc["id"] = json!(id);
                     Some(doc)
                 })
@@ -3672,15 +3469,136 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
-    async fn a_moved_row_completes_toast_from_the_document_it_left_behind() {
-        // the stored document is still under the old id; reading the new one
-        // would find nothing and write the unchanged column as null
-        let sink = run_script(500, vec![moved(1, 2, &["bio"]), commit(0x900)]).await;
-        assert_eq!(
-            sink.events(),
-            vec!["read(1)", "write[upsert:2 delete:1]"],
-            "completion must read where the document actually is"
+    async fn unresolved_toast_columns_halt_without_reading_target() {
+        let sink = Arc::new(RecordingSink::default());
+        let (events_tx, events_rx) = mpsc::channel(4);
+        let (copy_tx, copy_rx) = mpsc::channel(4);
+        drop(copy_tx);
+        let (ack_tx, _ack_rx) = watch::channel(None);
+        let (load_done_tx, _load_done_rx) = watch::channel(0u64);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx = Arc::new(PipelineCtx {
+            sink: sink.clone(),
+            rules: fixed_rules(RuleSet {
+                mapping: TableMapping::from_pairs([(
+                    ("public".to_string(), "users".to_string()),
+                    "users".to_string(),
+                )]),
+                ..Default::default()
+            }),
+            settings: fixed_settings(&EngineConfig::default()),
+            cfg: EngineConfig::default(),
+            ack_tx,
+            load_done_tx,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            project_position: project(),
+            generation: None,
+        });
+        for event in [moved(1, 2, &["bio"]), commit(0x900)] {
+            events_tx.send(event).await.unwrap();
+        }
+        drop(events_tx);
+        let err = run(
+            events_rx,
+            copy_rx,
+            ctx,
+            StreamId {
+                source: SOURCE_POSTGRES.into(),
+                stream: "slot".into(),
+                publication: "pub".into(),
+            },
+            render_lsn(),
+            render_lsn(),
+            crate::mapping::DurablePosition::default(),
+            shutdown_rx,
+        )
+        .await
+        .expect_err("engine must halt on unresolved TOAST columns");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bio") && msg.contains("REPLICA IDENTITY FULL"),
+            "{msg}"
         );
+        assert!(
+            sink.events().is_empty(),
+            "must never read target or write null"
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_reads_raw_value_with_hash_transform() {
+        // Source-side TOAST resolution supplies raw values, so a row filter
+        // matching the raw text keeps the document and the hash transform runs
+        // once (never comparing a stored digest against the filter predicate).
+        let (events_tx, events_rx) = mpsc::channel(4);
+        let (copy_tx, copy_rx) = mpsc::channel(4);
+        drop(copy_tx);
+        let (ack_tx, _ack_rx) = watch::channel(None);
+        let (load_done_tx, _load_done_rx) = watch::channel(0u64);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sink = Arc::new(RecordingSink::default());
+        let ctx = Arc::new(PipelineCtx {
+            sink: sink.clone(),
+            rules: fixed_rules(RuleSet {
+                mapping: TableMapping::from_pairs([(
+                    ("public".to_string(), "users".to_string()),
+                    "users".to_string(),
+                )]),
+                filters: users_filter("bio = 'keep-me'"),
+                transforms: crate::mapping::Transforms::from_pairs([(
+                    ("public".to_string(), "users".to_string()),
+                    std::collections::HashMap::from([(
+                        "bio".to_string(),
+                        crate::mapping::TransformOp::Hash,
+                    )]),
+                )]),
+                ..Default::default()
+            }),
+            settings: fixed_settings(&EngineConfig::default()),
+            cfg: EngineConfig::default(),
+            ack_tx,
+            load_done_tx,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            project_position: project(),
+            generation: None,
+        });
+        events_tx
+            .send(ChangeEvent::Row(RowChange {
+                schema: "public".into(),
+                table: "users".into(),
+                kind: RowKind::Update {
+                    pk: json!(1),
+                    previous_pk: None,
+                    doc: json!({"id": 1, "views": 2, "bio": "keep-me"}),
+                    unchanged_toast_columns: vec![],
+                    before: None,
+                },
+                version: Some(0x900),
+            }))
+            .await
+            .unwrap();
+        events_tx.send(commit(0x900)).await.unwrap();
+        drop(events_tx);
+        run(
+            events_rx,
+            copy_rx,
+            ctx,
+            StreamId {
+                source: SOURCE_POSTGRES.into(),
+                stream: "slot".into(),
+                publication: "pub".into(),
+            },
+            render_lsn(),
+            render_lsn(),
+            crate::mapping::DurablePosition::default(),
+            shutdown_rx,
+        )
+        .await
+        .expect("engine ran");
+        let doc = sink.doc("1").expect("document must survive filter");
+        let hashed = doc["bio"].as_str().expect("hash string");
+        assert_eq!(hashed.len(), 16);
+        assert_ne!(hashed, "keep-me");
     }
 
     fn deleted_at(id: i64, version: u64) -> ChangeEvent {
@@ -5256,69 +5174,6 @@ mod pipeline_tests {
         );
     }
 
-    #[tokio::test]
-    async fn toast_completion_does_not_transform_the_stored_value_again() {
-        // the stored value is already a digest; hashing it once more would
-        // make the completed row disagree with a fresh write of the same row
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
-        drop(copy_tx);
-        let (ack_tx, _ack_rx) = watch::channel(None);
-        let (load_done_tx, _load_done_rx) = watch::channel(0u64);
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sink = Arc::new(RecordingSink::default());
-        sink.store(json!({"bio": "already-a-digest"}));
-        let ctx = Arc::new(PipelineCtx {
-            sink: sink.clone(),
-            rules: fixed_rules(RuleSet {
-                mapping: TableMapping::from_pairs([(
-                    ("public".to_string(), "users".to_string()),
-                    "users".to_string(),
-                )]),
-                transforms: crate::mapping::Transforms::from_pairs([(
-                    ("public".to_string(), "users".to_string()),
-                    std::collections::HashMap::from([(
-                        "bio".to_string(),
-                        crate::mapping::TransformOp::Hash,
-                    )]),
-                )]),
-                ..Default::default()
-            }),
-            settings: fixed_settings(&EngineConfig::default()),
-            cfg: EngineConfig::default(),
-            ack_tx,
-            load_done_tx,
-            metrics: Arc::new(crate::metrics::Metrics::default()),
-            project_position: project(),
-            generation: None,
-        });
-        for event in [moved(1, 2, &["bio"]), commit(0x900)] {
-            events_tx.send(event).await.unwrap();
-        }
-        drop(events_tx);
-        run(
-            events_rx,
-            copy_rx,
-            ctx,
-            StreamId {
-                source: SOURCE_POSTGRES.into(),
-                stream: "slot".into(),
-                publication: "pub".into(),
-            },
-            render_lsn(),
-            render_lsn(),
-            crate::mapping::DurablePosition::default(),
-            shutdown_rx,
-        )
-        .await
-        .expect("engine ran");
-        assert_eq!(
-            sink.doc("2"),
-            Some(json!({"id": 2, "bio": "already-a-digest"})),
-            "a completed column keeps the digest it was stored with"
-        );
-    }
-
     fn users_filter(spec: &str) -> crate::mapping::Filters {
         crate::mapping::Filters::from_pairs([(
             ("public".to_string(), "users".to_string()),
@@ -5471,23 +5326,6 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
-    async fn a_filter_reads_a_toasted_column_only_after_it_is_completed() {
-        // the source did not resend `status`; the stored document says it is
-        // active, and that — not the null marker — is what the filter sees
-        let sink = Arc::new(RecordingSink::default());
-        sink.store(json!({"status": "active"}));
-        let sink = drive_rules_filtered(
-            users_filter("status = 'active'"),
-            Default::default(),
-            Default::default(),
-            sink,
-            vec![moved(1, 2, &["status"]), commit(0x900)],
-        )
-        .await;
-        assert_eq!(sink.events(), vec!["read(1)", "write[upsert:2 delete:1]"]);
-    }
-
-    #[tokio::test]
     async fn a_renamed_field_is_written_under_its_target_name() {
         let sink = drive_rules_with(
             users_ids("user-{id}", &["id"]),
@@ -5508,32 +5346,6 @@ mod pipeline_tests {
             sink.doc("user-7"),
             Some(json!({"id": 7, "contact": "a@x.io"})),
             "the document carries the target name and not the source one"
-        );
-    }
-
-    #[tokio::test]
-    async fn toast_completion_reads_the_stored_document_by_its_target_name() {
-        // the target holds the column under its renamed key; a completion that
-        // looked it up by the source name would find nothing and write null
-        let sink = Arc::new(RecordingSink::default());
-        sink.store(json!({"about": "stored"}));
-        let sink = drive_rules_at(
-            500,
-            crate::mapping::IdTemplates::default(),
-            crate::mapping::FanOuts::default(),
-            users_renames(&[("bio", "about")]),
-            crate::mapping::Constants::default(),
-            crate::mapping::Filters::default(),
-            crate::mapping::Pipelines::default(),
-            sink,
-            vec![moved(1, 2, &["bio"]), commit(0x900)],
-        )
-        .await;
-        assert_eq!(sink.events(), vec!["read(1)", "write[upsert:2 delete:1]"]);
-        assert_eq!(
-            sink.doc("2"),
-            Some(json!({"id": 2, "about": "stored"})),
-            "the unchanged column is completed and stored under its target name again"
         );
     }
 
@@ -6421,50 +6233,6 @@ mod pipeline_tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_toast_completion_reads_the_index_the_document_was_in() {
-        // the stored document is in the old index until this update moves
-        // it, so that is where the read has to go
-        let sink = placing_sink();
-        sink.store(json!({"bio": "stored"}));
-        drive_indexed(
-            "events-{tenant}",
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            sink.clone(),
-            vec![
-                ChangeEvent::Row(RowChange {
-                    schema: "public".into(),
-                    table: "users".into(),
-                    kind: RowKind::Update {
-                        pk: json!(1),
-                        previous_pk: None,
-                        doc: json!({"id": 1, "tenant": "globex", "bio": null}),
-                        unchanged_toast_columns: vec!["bio".into()],
-                        before: Some(json!({"id": 1, "tenant": "acme"})),
-                    },
-                    version: Some(0x200),
-                }),
-                commit(0x200),
-            ],
-        )
-        .await
-        .expect("engine ran");
-        assert_eq!(
-            sink.events(),
-            vec![
-                "read(events-acme/1)",
-                "write[upsert:events-globex/1@512 delete:events-acme/1]"
-            ]
-        );
-        assert_eq!(
-            sink.doc("1").and_then(|d| d.get("bio").cloned()),
-            Some(json!("stored")),
-            "the unchanged column was completed from the old index's copy"
-        );
-    }
-
     /// A customer/order pair sharing the `shop` index under the `relation`
     /// join field. `orders.customer_id` is not part of the orders key, so a
     /// key-only event on a child has nothing to route by.
@@ -6870,49 +6638,6 @@ mod pipeline_tests {
         );
     }
 
-    #[tokio::test]
-    async fn toast_completion_of_a_child_reads_back_at_its_old_parent() {
-        // the stored document is on the old parent's shard until this update
-        // moves it, so that is where the read has to go
-        let sink = Arc::new(RecordingSink::default());
-        sink.store(json!({"note": "stored"}));
-        let (_, outcome) = drive_join_result(
-            vec![
-                shop_row(
-                    "orders",
-                    RowKind::Update {
-                        pk: json!(7),
-                        previous_pk: None,
-                        doc: json!({"id": 7, "customer_id": 2, "note": null}),
-                        unchanged_toast_columns: vec!["note".into()],
-                        before: Some(json!({"id": 7, "customer_id": 1})),
-                    },
-                    0x200,
-                ),
-                commit(0x200),
-            ],
-            sink.clone(),
-        )
-        .await;
-        outcome.expect("engine ran");
-        assert_eq!(
-            sink.events(),
-            vec![
-                "read(order-7->customer-1)",
-                "write[delete:order-7->customer-1 upsert:order-7->customer-2@512]"
-            ]
-        );
-        assert_eq!(
-            sink.doc("order-7"),
-            Some(json!({
-                "id": 7,
-                "customer_id": 2,
-                "note": "stored",
-                "relation": {"name": "order", "parent": "customer-2"}
-            }))
-        );
-    }
-
     /// `public.docs` routed by its `tenant` column and filed under
     /// `doc-{id}`. `tenant` is not part of the key, so a key-only event has
     /// nothing to route by — the shape the startup check demands
@@ -7127,44 +6852,6 @@ mod pipeline_tests {
             sink.events(),
             vec!["write[delete:doc-7-a->acme upsert:doc-7-a->globex@512 delete:doc-7-b->acme]"],
             "same-id routing move deletes before upsert; removed element deletes after"
-        );
-    }
-
-    #[tokio::test]
-    async fn toast_completion_of_a_routed_row_reads_back_at_its_old_routing() {
-        // the stored document is on the old tenant's shard until this update
-        // moves it, so that is where the read has to go
-        let sink = Arc::new(RecordingSink::default());
-        sink.store(json!({"note": "stored"}));
-        drive_routed_result(
-            Default::default(),
-            vec![
-                routed_row(
-                    RowKind::Update {
-                        pk: json!(7),
-                        previous_pk: None,
-                        doc: json!({"id": 7, "tenant": "globex", "note": null}),
-                        unchanged_toast_columns: vec!["note".into()],
-                        before: Some(json!({"id": 7, "tenant": "acme"})),
-                    },
-                    0x200,
-                ),
-                commit(0x200),
-            ],
-            sink.clone(),
-        )
-        .await
-        .expect("engine ran");
-        assert_eq!(
-            sink.events(),
-            vec![
-                "read(doc-7->acme)",
-                "write[delete:doc-7->acme upsert:doc-7->globex@512]"
-            ]
-        );
-        assert_eq!(
-            sink.doc("doc-7"),
-            Some(json!({"id": 7, "tenant": "globex", "note": "stored"}))
         );
     }
 

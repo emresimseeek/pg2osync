@@ -59,6 +59,9 @@ async fn main() -> Result<()> {
         parent_pk_columns: Default::default(),
         application_name: Some("pg2osync-dump-wal".into()),
         auto_recover_lost_slot: true,
+        toast_column_filter: Default::default(),
+        toast_readbacks: None,
+        expected_read_server: None,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     };
 

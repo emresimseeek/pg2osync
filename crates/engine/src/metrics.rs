@@ -15,10 +15,9 @@ use std::sync::{Arc, Mutex};
 pub struct Metrics {
     pub events_total: Mutex<HashMap<String, AtomicU64>>,
     pub batches_flushed: AtomicU64,
-    /// Reads of the target to complete an update whose unchanged TOASTed
-    /// columns arrived as markers. Each one is a round-trip in the middle of
-    /// the pipeline, so it is worth being able to see how many there are.
-    pub toast_readbacks_total: AtomicU64,
+    /// Reads of the source database to complete updates whose unchanged
+    /// TOASTed columns arrived as markers.
+    pub toast_readbacks_total: std::sync::Arc<AtomicU64>,
     pub sink_errors_total: AtomicU64,
     /// HTTP 401/403 failures returned by the target sink.
     pub sink_auth_errors_total: AtomicU64,
@@ -376,7 +375,7 @@ impl Metrics {
         );
         out.push(
             "pg2osync_toast_readbacks_total",
-            "Reads of the target to complete unchanged TOASTed columns",
+            "Reads of the source to complete unchanged TOASTed columns",
             "counter",
             &src,
             self.toast_readbacks_total.load(Ordering::Relaxed),

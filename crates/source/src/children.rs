@@ -548,6 +548,812 @@ pub async fn parents_through(
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
 }
 
+/// Cached metadata for TOAST read-backs, keyed by PostgreSQL relation OID so
+/// table renames never collide.
+#[derive(Debug, Default)]
+pub struct ToastTableCache {
+    pk_array_types: HashMap<(u32, String), String>,
+    pg13_plus: Option<bool>,
+    can_read_control_fns: Option<bool>,
+    warned_dropped_cols: std::collections::HashSet<(u32, String)>,
+    warned_dropped_tables: std::collections::HashSet<u32>,
+}
+
+impl ToastTableCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn is_pg13_plus(&mut self, client: &Client) -> Result<bool> {
+        if let Some(cached) = self.pg13_plus {
+            return Ok(cached);
+        }
+        let val: String = client
+            .query_one("SHOW server_version_num", &[])
+            .await
+            .map_err(|e| SourceError::connect("cannot read PostgreSQL server_version_num", e))?
+            .get(0);
+        let num = val.trim().parse::<i32>().unwrap_or(130000);
+        let pg13 = num >= 130000;
+        self.pg13_plus = Some(pg13);
+        Ok(pg13)
+    }
+
+    async fn pk_array_type(
+        &mut self,
+        client: &Client,
+        rel_oid: u32,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Result<String> {
+        let key = (rel_oid, column.to_string());
+        if let Some(cached) = self.pk_array_types.get(&key) {
+            return Ok(cached.clone());
+        }
+        let oid_i64 = i64::from(rel_oid);
+        let row = client
+            .query_opt(
+                "SELECT quote_ident(ans.nspname) || '.' || quote_ident(at.typname) \
+                 FROM pg_attribute a \
+                 JOIN pg_type t ON t.oid = a.atttypid \
+                 JOIN pg_type at ON at.oid = t.typarray \
+                 JOIN pg_namespace ans ON ans.oid = at.typnamespace \
+                 WHERE a.attrelid = $1::bigint::oid \
+                   AND a.attname = $2 \
+                   AND a.attnum > 0 AND NOT a.attisdropped",
+                &[&oid_i64, &column],
+            )
+            .await
+            .map_err(|e| classify_toast_query_error(schema, table, e))?;
+        let Some(row) = row else {
+            return Err(SourceError::Config(format!(
+                "{schema}.{table}.{column}: key column not found during TOAST read-back"
+            )));
+        };
+        let arr: String = row.get(0);
+        self.pk_array_types.insert(key, arr.clone());
+        Ok(arr)
+    }
+
+    fn warn_dropped_col(&mut self, rel_oid: u32, schema: &str, table: &str, col: &str) {
+        if self.warned_dropped_cols.insert((rel_oid, col.to_string())) {
+            tracing::warn!(
+                target: "pg2osync::source",
+                "{schema}.{table}.{col}: column disappeared before TOAST read-back; omitting it \
+                 until the table is resnapshotted"
+            );
+        }
+    }
+
+    fn warn_dropped_table(&mut self, rel_oid: u32, schema: &str, table: &str) {
+        if self.warned_dropped_tables.insert(rel_oid) {
+            tracing::warn!(
+                target: "pg2osync::source",
+                "{schema}.{table} (oid {rel_oid}): table disappeared before TOAST read-back; \
+                 skipping pending updates"
+            );
+        }
+    }
+}
+
+/// One row whose unchanged TOASTed columns must be read back from PostgreSQL.
+///
+/// `raw_pk` carries `(col_name, pgoutput_text_literal, type_oid)` directly from
+/// the replication tuple so `bytea`, `numeric`, `uuid`, `char(n)`,
+/// `timestamptz`, and composite keys are passed as exact typed parameters.
+#[derive(Debug, Clone)]
+pub struct ToastRequest {
+    pub raw_pk: Vec<(String, String, u32)>,
+    /// `(column_name, type_oid)` pairs from the relation message, avoiding an
+    /// extra catalog query per batch.
+    pub columns: Vec<(String, u32)>,
+}
+
+/// Outcome of resolving one byte-bounded group of TOAST read-back requests.
+#[derive(Debug, Clone)]
+pub struct ToastGroupOutcome {
+    /// Number of leading requests resolved (and safe for the caller to emit
+    /// and drop before requesting the next group).
+    pub processed_len: usize,
+    /// Columns that disappeared (`42703`) before the read-back and were omitted.
+    pub dropped_cols: Vec<String>,
+    /// Rows actually answered by PostgreSQL in this group.
+    pub answered_rows: u64,
+}
+
+/// Upper bounds for one TOAST read-back group.
+pub const MAX_TOAST_CHUNK_ROWS: usize = 1000;
+pub const MAX_TOAST_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+const VISIBILITY_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100, 100, 150];
+
+/// Partition row byte estimates into contiguous groups bounded by `max_bytes`
+/// and `max_rows`. A single row larger than `max_bytes` gets a group of its own.
+pub fn partition_toast_groups(
+    sizes: &[usize],
+    max_bytes: usize,
+    max_rows: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let max_rows = max_rows.max(1);
+    let mut start = 0;
+    while start < sizes.len() {
+        let mut end = start;
+        let mut bytes: usize = 0;
+        while end < sizes.len() && (end - start) < max_rows {
+            let row_bytes = sizes[end];
+            if end > start && bytes.saturating_add(row_bytes) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(row_bytes);
+            end += 1;
+        }
+        groups.push(start..end);
+        start = end;
+    }
+    groups
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastErrorClass {
+    PermanentAuth,
+    Permanent,
+    Transient,
+}
+
+fn classify_toast_sqlstate(code: &str) -> ToastErrorClass {
+    if code.starts_with("28") || code == "42501" {
+        return ToastErrorClass::PermanentAuth;
+    }
+    if code.starts_with("42") || code.starts_with("22") || code == "0A000" {
+        return ToastErrorClass::Permanent;
+    }
+    if code.starts_with("08")
+        || code.starts_with("53")
+        || code == "55P03"
+        || code == "57014"
+        || code.starts_with("57P0")
+        || code.starts_with("40")
+    {
+        return ToastErrorClass::Transient;
+    }
+    ToastErrorClass::Transient
+}
+
+/// Classify a TOAST read-back SQL error as permanent schema/auth/permission
+/// drift (halt clearly) vs transient connection/timeout/contention (retry).
+fn classify_toast_query_error(
+    schema: &str,
+    table: &str,
+    err: tokio_postgres::Error,
+) -> SourceError {
+    if let Some(db) = err.as_db_error() {
+        let code = db.code().code();
+        match classify_toast_sqlstate(code) {
+            ToastErrorClass::PermanentAuth => {
+                return SourceError::Config(format!(
+                    "{schema}.{table}: TOAST source read-back authentication/permission error \
+                     ({code}): {}. Check role credentials, SELECT privileges, BYPASSRLS (or \
+                     REPLICA IDENTITY FULL if row-level security is enabled)",
+                    db.message()
+                ));
+            }
+            ToastErrorClass::Permanent => {
+                return SourceError::Config(format!(
+                    "{schema}.{table}: TOAST source read-back failed permanently ({code}): {}",
+                    db.message()
+                ));
+            }
+            ToastErrorClass::Transient => {}
+        }
+    }
+    SourceError::connect(
+        format!("{schema}.{table}: TOAST source read-back failed"),
+        err,
+    )
+}
+
+fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
+    err.as_db_error()
+        .is_some_and(|db| db.code().code() == "42703")
+}
+
+type ResolvedRelation = (String, String, bool);
+
+async fn resolve_relation_by_oid(
+    client: &Client,
+    rel_oid: u32,
+    fallback_schema: &str,
+    fallback_table: &str,
+) -> Result<Option<ResolvedRelation>> {
+    let oid_i64 = i64::from(rel_oid);
+    let row = client
+        .query_opt(
+            "SELECT n.nspname, c.relname, c.relkind::text \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.oid = $1::bigint::oid",
+            &[&oid_i64],
+        )
+        .await
+        .map_err(|e| classify_toast_query_error(fallback_schema, fallback_table, e))?;
+    Ok(row.map(|r| {
+        let schema: String = r.get(0);
+        let table: String = r.get(1);
+        let relkind: String = r.get(2);
+        (schema, table, relkind == "p")
+    }))
+}
+
+async fn live_columns_by_oid(
+    client: &Client,
+    rel_oid: u32,
+    schema: &str,
+    table: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let oid_i64 = i64::from(rel_oid);
+    let rows = client
+        .query(
+            "SELECT a.attname::text \
+             FROM pg_attribute a \
+             WHERE a.attrelid = $1::bigint::oid \
+               AND a.attnum > 0 AND NOT a.attisdropped",
+            &[&oid_i64],
+        )
+        .await
+        .map_err(|e| classify_toast_query_error(schema, table, e))?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+/// Begin a `BEGIN READ ONLY` transaction verified against `expected_server` and
+/// transaction visibility of `txn_xid`. When `disable_rls` is true, sets
+/// `LOCAL row_security = off` so hidden rows error (`42501`) instead of looking
+/// absent. Leaves the transaction open; caller must close it via
+/// [`finish_read_tx`].
+pub(crate) async fn begin_verified_read_tx(
+    client: &Client,
+    fallback_schema: &str,
+    fallback_table: &str,
+    cache: &mut ToastTableCache,
+    expected_server: Option<&crate::catalog::ExpectedReadServer>,
+    txn_xid: Option<u32>,
+    disable_rls: bool,
+) -> Result<()> {
+    let pg13_plus = match txn_xid {
+        Some(xid) if xid >= 3 => cache.is_pg13_plus(client).await?,
+        _ => true,
+    };
+    let begin_sql = if disable_rls {
+        "BEGIN READ ONLY; SET LOCAL row_security = off;"
+    } else {
+        "BEGIN READ ONLY;"
+    };
+    let mut attempt = 0usize;
+    loop {
+        let include_control = cache.can_read_control_fns.unwrap_or(true);
+        client
+            .batch_execute(begin_sql)
+            .await
+            .map_err(|e| classify_toast_query_error(fallback_schema, fallback_table, e))?;
+        let step: Result<bool> = async {
+            if let Some(expected) = expected_server {
+                let actual = crate::catalog::query_read_guard(client, include_control).await?;
+                crate::catalog::verify_read_guard(&actual, expected)?;
+            }
+            match txn_xid {
+                Some(xid) if xid >= 3 => {
+                    crate::catalog::is_xid_visible(client, xid, pg13_plus).await
+                }
+                _ => Ok(true),
+            }
+        }
+        .await;
+        match step {
+            Ok(true) => {
+                if expected_server.is_some() && cache.can_read_control_fns.is_none() {
+                    cache.can_read_control_fns = Some(include_control);
+                }
+                return Ok(());
+            }
+            Ok(false) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                if let Some(&delay_ms) = VISIBILITY_BACKOFF_MS.get(attempt) {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(SourceError::connect(
+                    format!(
+                        "{fallback_schema}.{fallback_table}: transaction xid {:?} is not yet \
+                         visible in snapshot after bounded wait; retrying without confirming \
+                         position",
+                        txn_xid
+                    ),
+                    std::io::Error::other("xid not yet visible in snapshot"),
+                ));
+            }
+            Err(SourceError::Refused { .. }) if include_control => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                cache.can_read_control_fns = Some(false);
+                continue;
+            }
+            Err(e) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                return Err(e);
+            }
+        }
+    }
+}
+
+pub(crate) async fn finish_read_tx<T>(
+    client: &Client,
+    fallback_schema: &str,
+    fallback_table: &str,
+    res: Result<T>,
+) -> Result<T> {
+    match res {
+        Ok(val) => {
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|e| classify_toast_query_error(fallback_schema, fallback_table, e))?;
+            Ok(val)
+        }
+        Err(e) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(e)
+        }
+    }
+}
+
+async fn begin_verified_toast_tx(
+    client: &Client,
+    rel_oid: u32,
+    fallback_schema: &str,
+    fallback_table: &str,
+    cache: &mut ToastTableCache,
+    expected_server: Option<&crate::catalog::ExpectedReadServer>,
+    txn_xid: Option<u32>,
+) -> Result<Option<ResolvedRelation>> {
+    begin_verified_read_tx(
+        client,
+        fallback_schema,
+        fallback_table,
+        cache,
+        expected_server,
+        txn_xid,
+        true,
+    )
+    .await?;
+    match resolve_relation_by_oid(client, rel_oid, fallback_schema, fallback_table).await {
+        Ok(rel) => Ok(rel),
+        Err(e) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(e)
+        }
+    }
+}
+
+fn build_toast_unnest_sql(
+    schema: &str,
+    table: &str,
+    is_partitioned: bool,
+    pk_cols: &[(String, u32)],
+    pk_array_types: &[String],
+    select_exprs: &[String],
+) -> String {
+    let unnest_args = pk_array_types
+        .iter()
+        .enumerate()
+        .map(|(i, arr_ty)| format!("${}::text[]::{arr_ty}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ord_cols = (0..pk_cols.len())
+        .map(|i| format!("k{i}"))
+        .chain(std::iter::once("ord".to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let join_cond = pk_cols
+        .iter()
+        .enumerate()
+        .map(|(i, (c, _))| format!("t.{} = u.k{i}", pg_quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let select_list = std::iter::once("u.ord".to_string())
+        .chain(select_exprs.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let only_kw = if is_partitioned { "" } else { "ONLY " };
+    format!(
+        "SELECT {select_list} \
+         FROM unnest({unnest_args}) WITH ORDINALITY AS u({ord_cols}) \
+         JOIN {only_kw}{}.{} t ON {join_cond} \
+         ORDER BY u.ord",
+        pg_quote_ident(schema),
+        pg_quote_ident(table),
+    )
+}
+
+/// Stream unchanged TOASTed columns from PostgreSQL for a contiguous run of
+/// requests on one relation OID.
+///
+/// Inside `BEGIN READ ONLY; SET LOCAL row_security = off;`, verifies server
+/// identity and `xid` snapshot visibility, resolves the table's current name
+/// from `rel_oid` (never from the configured name), handles dropped/renamed
+/// columns (`42703`) by re-reading `pg_attribute` once and omitting them with a
+/// single warning, pre-sizes rows with `pg_column_size` so groups stay within
+/// `MAX_TOAST_CHUNK_BYTES` (32 MiB; a single larger row goes alone), and
+/// streams rows strictly by `unnest(...) WITH ORDINALITY` with `ORDER BY u.ord`.
+/// Returns the count of rows actually answered by PostgreSQL.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_toast_group<F>(
+    client: &Client,
+    rel_oid: u32,
+    fallback_schema: &str,
+    fallback_table: &str,
+    requests: &[ToastRequest],
+    cache: &mut ToastTableCache,
+    expected_server: Option<&crate::catalog::ExpectedReadServer>,
+    txn_xid: Option<u32>,
+    mut on_row: F,
+) -> Result<ToastGroupOutcome>
+where
+    F: FnMut(usize, Option<serde_json::Map<String, Value>>),
+{
+    use futures::TryStreamExt;
+
+    if requests.is_empty() {
+        return Ok(ToastGroupOutcome {
+            processed_len: 0,
+            dropped_cols: Vec::new(),
+            answered_rows: 0,
+        });
+    }
+    let pk_cols: Vec<(String, u32)> = requests[0]
+        .raw_pk
+        .iter()
+        .map(|(name, _, oid)| (name.clone(), *oid))
+        .collect();
+    if pk_cols.is_empty() {
+        return Err(SourceError::Config(format!(
+            "{fallback_schema}.{fallback_table}: cannot read TOAST columns without a primary key"
+        )));
+    }
+    for req in requests {
+        if req.raw_pk.len() != pk_cols.len()
+            || req
+                .raw_pk
+                .iter()
+                .zip(&pk_cols)
+                .any(|((name, _, _), (expected, _))| name != expected)
+        {
+            return Err(SourceError::protocol(format!(
+                "{fallback_schema}.{fallback_table}: inconsistent key shape across TOAST batch"
+            )));
+        }
+    }
+
+    let mut wanted_cols: Vec<(String, u32)> = Vec::new();
+    for req in requests {
+        for (col, oid) in &req.columns {
+            if !wanted_cols.iter().any(|(existing, _)| existing == col) {
+                wanted_cols.push((col.clone(), *oid));
+            }
+        }
+    }
+    let mut dropped_cols: Vec<String> = Vec::new();
+    let mut retried_42703 = false;
+
+    loop {
+        if wanted_cols.is_empty() {
+            for i in 0..requests.len() {
+                on_row(i, Some(serde_json::Map::new()));
+            }
+            return Ok(ToastGroupOutcome {
+                processed_len: requests.len(),
+                dropped_cols,
+                answered_rows: 0,
+            });
+        }
+
+        let Some((schema, table, is_partitioned)) = begin_verified_toast_tx(
+            client,
+            rel_oid,
+            fallback_schema,
+            fallback_table,
+            cache,
+            expected_server,
+            txn_xid,
+        )
+        .await?
+        else {
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|e| classify_toast_query_error(fallback_schema, fallback_table, e))?;
+            cache.warn_dropped_table(rel_oid, fallback_schema, fallback_table);
+            for i in 0..requests.len() {
+                on_row(i, None);
+            }
+            return Ok(ToastGroupOutcome {
+                processed_len: requests.len(),
+                dropped_cols,
+                answered_rows: 0,
+            });
+        };
+
+        let mut pk_array_types = Vec::with_capacity(pk_cols.len());
+        for (pk_name, _) in &pk_cols {
+            pk_array_types.push(
+                match cache
+                    .pk_array_type(client, rel_oid, &schema, &table, pk_name)
+                    .await
+                {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(e);
+                    }
+                },
+            );
+        }
+
+        // Pre-size rows inside this verified transaction with `pg_column_size`
+        // (reads datum header metadata without detoasting) so groups stay
+        // within MAX_TOAST_CHUNK_BYTES.
+        let probe_len = requests.len().min(MAX_TOAST_CHUNK_ROWS);
+        let group_len = if probe_len == 1 {
+            1
+        } else {
+            let probe = &requests[..probe_len];
+            let mut probe_params: Vec<Vec<String>> =
+                vec![Vec::with_capacity(probe.len()); pk_cols.len()];
+            for req in probe {
+                for (i, (_, raw, _)) in req.raw_pk.iter().enumerate() {
+                    probe_params[i].push(raw.clone());
+                }
+            }
+            let size_sum = wanted_cols
+                .iter()
+                .map(|(c, _)| format!("coalesce(pg_column_size(t.{}), 0)", pg_quote_ident(c)))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let size_sql = build_toast_unnest_sql(
+                &schema,
+                &table,
+                is_partitioned,
+                &pk_cols,
+                &pk_array_types,
+                &[format!("({size_sum})::bigint")],
+            );
+            let params_ref = probe_params
+                .iter()
+                .map(|v| v as &(dyn tokio_postgres::types::ToSql + Sync));
+            let size_rows = match client.query_raw(&size_sql, params_ref).await {
+                Ok(stream) => {
+                    futures::pin_mut!(stream);
+                    let mut sizes = vec![0usize; probe.len()];
+                    let mut err = None;
+                    loop {
+                        match stream.try_next().await {
+                            Ok(Some(row)) => {
+                                let ord: i64 = row.get(0);
+                                if let Ok(idx) = usize::try_from(ord - 1)
+                                    && idx < sizes.len()
+                                {
+                                    let b: i64 = row.get(1);
+                                    sizes[idx] = b.max(0) as usize;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        None => Ok(sizes),
+                        Some(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match size_rows {
+                Ok(sizes) => {
+                    partition_toast_groups(&sizes, MAX_TOAST_CHUNK_BYTES, MAX_TOAST_CHUNK_ROWS)
+                        .first()
+                        .map_or(1, |r| r.len().max(1))
+                }
+                Err(e) if is_undefined_column(&e) && !retried_42703 => {
+                    retried_42703 = true;
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    let live = live_columns_by_oid(client, rel_oid, &schema, &table).await?;
+                    if let Some((missing_pk, _)) = pk_cols.iter().find(|(c, _)| !live.contains(c)) {
+                        return Err(SourceError::Config(format!(
+                            "{schema}.{table}.{missing_pk}: key column dropped during TOAST \
+                             read-back"
+                        )));
+                    }
+                    wanted_cols.retain(|(c, _)| {
+                        if live.contains(c) {
+                            true
+                        } else {
+                            cache.warn_dropped_col(rel_oid, &schema, &table, c);
+                            if !dropped_cols.contains(c) {
+                                dropped_cols.push(c.clone());
+                            }
+                            false
+                        }
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    return Err(classify_toast_query_error(&schema, &table, e));
+                }
+            }
+        };
+
+        let chunk = &requests[..group_len];
+        let mut col_params: Vec<Vec<String>> = vec![Vec::with_capacity(chunk.len()); pk_cols.len()];
+        for req in chunk {
+            for (i, (_, raw, _)) in req.raw_pk.iter().enumerate() {
+                col_params[i].push(raw.clone());
+            }
+        }
+        let select_exprs: Vec<String> = wanted_cols
+            .iter()
+            .map(|(c, _)| format!("t.{}::text", pg_quote_ident(c)))
+            .collect();
+        let sql = build_toast_unnest_sql(
+            &schema,
+            &table,
+            is_partitioned,
+            &pk_cols,
+            &pk_array_types,
+            &select_exprs,
+        );
+
+        let mut seen = vec![false; chunk.len()];
+        let mut chunk_bytes: usize = 0;
+        let mut chunk_answered: u64 = 0;
+        let mut processed_len = chunk.len();
+        let mut hit_42703 = false;
+
+        let tx_res: Result<()> = async {
+            let params = col_params
+                .iter()
+                .map(|v| v as &(dyn tokio_postgres::types::ToSql + Sync));
+            let stream = match client.query_raw(&sql, params).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if is_undefined_column(&e) && !retried_42703 {
+                        hit_42703 = true;
+                        return Ok(());
+                    }
+                    return Err(classify_toast_query_error(&schema, &table, e));
+                }
+            };
+            futures::pin_mut!(stream);
+            loop {
+                let next = match stream.try_next().await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if is_undefined_column(&e) && !retried_42703 {
+                            hit_42703 = true;
+                            return Ok(());
+                        }
+                        return Err(classify_toast_query_error(&schema, &table, e));
+                    }
+                };
+                let Some(row) = next else {
+                    break;
+                };
+                let ord: i64 = row.get(0);
+                let local_idx = usize::try_from(ord - 1).map_err(|_| {
+                    SourceError::protocol(format!(
+                        "{schema}.{table}: invalid ordinal {ord} from TOAST read-back"
+                    ))
+                })?;
+                if local_idx >= chunk.len() {
+                    return Err(SourceError::protocol(format!(
+                        "{schema}.{table}: out-of-range ordinal {ord} (chunk len {})",
+                        chunk.len()
+                    )));
+                }
+                if seen[local_idx] {
+                    return Err(SourceError::Config(format!(
+                        "{schema}.{table}: TOAST source read-back matched more than one row for \
+                         ordinal {ord}; refusing ambiguous primary-key read"
+                    )));
+                }
+                let req = &chunk[local_idx];
+                let mut row_bytes: usize = 0;
+                let mut values = serde_json::Map::with_capacity(req.columns.len());
+                for (i, (col, col_oid)) in wanted_cols.iter().enumerate() {
+                    let raw: Option<String> = row.get(1 + i);
+                    if let Some(s) = &raw {
+                        row_bytes = row_bytes.saturating_add(s.len());
+                    }
+                    if req.columns.iter().any(|(c, _)| c == col) {
+                        let val =
+                            crate::typemap::convert(*col_oid, raw.as_deref().map(str::as_bytes))
+                                .map_err(|e| {
+                                    SourceError::Config(format!(
+                                        "{schema}.{table}.{col}: value conversion failed during \
+                                         TOAST read-back: {e}"
+                                    ))
+                                })?;
+                        values.insert(col.clone(), val);
+                    }
+                }
+                // Guard against compressed columns expanding past the budget:
+                // stop before accepting this row and resume from `local_idx`
+                // on the next call (`ORDER BY u.ord` keeps the prefix intact).
+                if chunk_answered > 0
+                    && chunk_bytes.saturating_add(row_bytes) > MAX_TOAST_CHUNK_BYTES
+                {
+                    processed_len = local_idx;
+                    break;
+                }
+                seen[local_idx] = true;
+                chunk_bytes = chunk_bytes.saturating_add(row_bytes);
+                chunk_answered += 1;
+                on_row(local_idx, Some(values));
+            }
+            Ok(())
+        }
+        .await;
+
+        if hit_42703 {
+            retried_42703 = true;
+            let _ = client.batch_execute("ROLLBACK").await;
+            let live = live_columns_by_oid(client, rel_oid, &schema, &table).await?;
+            if let Some((missing_pk, _)) = pk_cols.iter().find(|(c, _)| !live.contains(c)) {
+                return Err(SourceError::Config(format!(
+                    "{schema}.{table}.{missing_pk}: key column dropped during TOAST read-back"
+                )));
+            }
+            wanted_cols.retain(|(c, _)| {
+                if live.contains(c) {
+                    true
+                } else {
+                    cache.warn_dropped_col(rel_oid, &schema, &table, c);
+                    if !dropped_cols.contains(c) {
+                        dropped_cols.push(c.clone());
+                    }
+                    false
+                }
+            });
+            continue;
+        }
+        if tx_res.is_err() {
+            let _ = client.batch_execute("ROLLBACK").await;
+            return tx_res.map(|()| ToastGroupOutcome {
+                processed_len: 0,
+                dropped_cols: Vec::new(),
+                answered_rows: 0,
+            });
+        }
+        client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(|e| classify_toast_query_error(&schema, &table, e))?;
+
+        for (local_idx, was_seen) in seen.into_iter().take(processed_len).enumerate() {
+            if !was_seen {
+                on_row(local_idx, None);
+            }
+        }
+        return Ok(ToastGroupOutcome {
+            processed_len,
+            dropped_cols,
+            answered_rows: chunk_answered,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,5 +1578,54 @@ mod tests {
         let spec = ChildSpec::new("we\"ird.ch\"ild", "kids", "fk", "id").expect("qualified");
         assert_eq!(spec.schema, "we\"ird");
         assert_eq!(spec.table, "ch\"ild");
+    }
+
+    #[test]
+    fn toast_sqlstate_classes_match_policy() {
+        for code in ["28000", "28P01", "42501"] {
+            assert_eq!(
+                classify_toast_sqlstate(code),
+                ToastErrorClass::PermanentAuth
+            );
+        }
+        for code in [
+            "42703", "42P01", "42883", "42846", "22P02", "22003", "0A000",
+        ] {
+            assert_eq!(classify_toast_sqlstate(code), ToastErrorClass::Permanent);
+        }
+        for code in [
+            "08006", "08003", "53100", "53300", "55P03", "57014", "57P01", "57P02", "57P03",
+            "40001", "40P01", "99999",
+        ] {
+            assert_eq!(classify_toast_sqlstate(code), ToastErrorClass::Transient);
+        }
+    }
+
+    #[test]
+    fn partition_toast_groups_keeps_every_group_under_byte_limit() {
+        // 32 rows of 10 MiB each: groups must never exceed 32 MiB (3 rows max).
+        let ten_mib = 10 * 1024 * 1024;
+        let sizes = vec![ten_mib; 32];
+        let groups = partition_toast_groups(&sizes, MAX_TOAST_CHUNK_BYTES, MAX_TOAST_CHUNK_ROWS);
+        assert_eq!(groups.len(), 11);
+        for g in &groups {
+            let total: usize = sizes[g.clone()].iter().sum();
+            assert!(
+                total <= MAX_TOAST_CHUNK_BYTES,
+                "group exceeded limit: {total}"
+            );
+        }
+        // Single row larger than the limit gets its own group.
+        let single_big = vec![1024, 50 * 1024 * 1024, 1024];
+        assert_eq!(
+            partition_toast_groups(&single_big, MAX_TOAST_CHUNK_BYTES, MAX_TOAST_CHUNK_ROWS),
+            vec![0..1, 1..2, 2..3]
+        );
+        // Many small rows are capped by max_rows.
+        let small = vec![10 * 1024; 1500];
+        assert_eq!(
+            partition_toast_groups(&small, MAX_TOAST_CHUNK_BYTES, MAX_TOAST_CHUNK_ROWS),
+            vec![0..1000, 1000..1500]
+        );
     }
 }

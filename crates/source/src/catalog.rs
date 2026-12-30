@@ -295,6 +295,271 @@ pub fn check_table_replica_identity(
     }
 }
 
+/// Refuse to start when a table with toastable columns and non-`FULL` replica
+/// identity is subject to row-level security for the current role.
+///
+/// Unchanged TOASTed columns are read back from the source by primary key, and
+/// zero returned rows are only provably a later committed DELETE or key change
+/// when this role sees every row of the table.
+pub async fn check_toast_visibility(client: &Client, tables: &[(String, String)]) -> Result<()> {
+    for (schema, name) in tables {
+        let row = client
+            .query_opt(
+                "SELECT \
+                    c.relreplident::text, \
+                    c.relrowsecurity, \
+                    c.relforcerowsecurity, \
+                    r.rolsuper, \
+                    r.rolbypassrls, \
+                    pg_has_role(current_user, c.relowner, 'USAGE'), \
+                    EXISTS ( \
+                        SELECT 1 \
+                        FROM pg_attribute a \
+                        JOIN pg_type t ON t.oid = a.atttypid \
+                        WHERE a.attrelid = c.oid \
+                          AND a.attnum > 0 \
+                          AND NOT a.attisdropped \
+                          AND t.typstorage <> 'p' \
+                    ), \
+                    current_user \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_roles r ON r.rolname = current_user \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[schema, name],
+            )
+            .await
+            .catalog_ctx(|| format!("cannot inspect RLS visibility for {schema}.{name}"))?;
+        let Some(row) = row else {
+            continue;
+        };
+        let replident: String = row.get(0);
+        let rls_enabled: bool = row.get(1);
+        let rls_forced: bool = row.get(2);
+        let is_super: bool = row.get(3);
+        let bypass_rls: bool = row.get(4);
+        let is_owner: bool = row.get(5);
+        let has_toastable: bool = row.get(6);
+        let user: String = row.get(7);
+        if replident == "f" || !has_toastable || !rls_enabled {
+            continue;
+        }
+        if is_super || bypass_rls || (!rls_forced && is_owner) {
+            continue;
+        }
+        return Err(SourceError::Config(format!(
+            "table {schema}.{name} has row-level security enabled and toastable columns, and role \
+             {user:?} may not see all rows (forced={rls_forced}, owner={is_owner}, \
+             bypassrls={bypass_rls}). Unchanged TOAST values are read back from the source, and \
+             hidden rows would look deleted. Fix with one of: \
+             ALTER ROLE \"{user}\" BYPASSRLS; \
+             ALTER TABLE \"{schema}\".\"{name}\" REPLICA IDENTITY FULL; \
+             or disable RLS for this table"
+        )));
+    }
+    Ok(())
+}
+
+/// Identity of the replication connection from `IDENTIFY_SYSTEM`, checked
+/// against the SQL connection used for TOAST read-backs on startup and inside
+/// every read-back transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedReadServer {
+    pub database: String,
+    pub system_identifier: String,
+    pub timeline_id: i32,
+}
+
+/// Server identity read inside the TOAST read-back `BEGIN READ ONLY`
+/// transaction. `system_identifier` and `timeline_id` are `None` on managed
+/// PostgreSQL roles that lack permission for `pg_control_system()` /
+/// `pg_control_checkpoint()`; `database` is always verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadGuardRow {
+    pub database: String,
+    pub system_identifier: Option<String>,
+    pub timeline_id: Option<i32>,
+}
+
+/// Query `current_database()` and, when `include_control` is true,
+/// `system_identifier` and `timeline_id` on the current SQL connection.
+///
+/// Managed PostgreSQL services often deny `pg_control_system()` /
+/// `pg_control_checkpoint()` (`42501`); probing once and falling back to
+/// `include_control = false` avoids running another query inside an aborted
+/// transaction.
+pub async fn query_read_guard(client: &Client, include_control: bool) -> Result<ReadGuardRow> {
+    if !include_control {
+        let db_row = client
+            .query_one("SELECT current_database()", &[])
+            .await
+            .map_err(|err| {
+                SourceError::connect("cannot verify current_database() for TOAST read-back", err)
+            })?;
+        return Ok(ReadGuardRow {
+            database: db_row.get(0),
+            system_identifier: None,
+            timeline_id: None,
+        });
+    }
+    let row = client
+        .query_one(
+            "SELECT current_database(), \
+                    (SELECT system_identifier::text FROM pg_control_system()), \
+                    (SELECT timeline_id FROM pg_control_checkpoint())",
+            &[],
+        )
+        .await
+        .map_err(|e| {
+            if e.as_db_error().is_some_and(|db| {
+                db.code() == &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+            }) {
+                SourceError::Refused {
+                    context: "cannot read pg_control_system()/pg_control_checkpoint() (42501)"
+                        .into(),
+                    source: Some(Box::new(e)),
+                }
+            } else {
+                SourceError::connect(
+                    "cannot verify source SQL connection identity for TOAST read-back",
+                    e,
+                )
+            }
+        })?;
+    Ok(ReadGuardRow {
+        database: row.get(0),
+        system_identifier: row.get(1),
+        timeline_id: row.get(2),
+    })
+}
+
+/// Verify a [`ReadGuardRow`] matches the replication session. Any mismatch
+/// returns a transient error so the batch is retried and the position is never
+/// confirmed prematurely.
+pub fn verify_read_guard(actual: &ReadGuardRow, expected: &ExpectedReadServer) -> Result<()> {
+    if actual.database != expected.database {
+        return Err(SourceError::connect(
+            format!(
+                "TOAST read-back SQL connection database {:?} does not match replication stream \
+                 database {:?}; refusing to trust row visibility (check admin_url_env or pooler routing)",
+                actual.database, expected.database,
+            ),
+            std::io::Error::other("read-back database mismatch"),
+        ));
+    }
+    if let Some(sys_id) = &actual.system_identifier
+        && sys_id != &expected.system_identifier
+    {
+        return Err(SourceError::connect(
+            format!(
+                "TOAST read-back SQL connection system_identifier {sys_id} does not match \
+                 replication stream {}; refusing to trust row visibility (check admin_url_env or \
+                 pooler routing)",
+                expected.system_identifier,
+            ),
+            std::io::Error::other("read-back system_identifier mismatch"),
+        ));
+    }
+    if let Some(tl) = actual.timeline_id
+        && tl != expected.timeline_id
+    {
+        return Err(SourceError::connect(
+            format!(
+                "TOAST read-back SQL connection timeline {tl} does not match replication stream \
+                 {}; refusing to trust row visibility (check admin_url_env or pooler routing)",
+                expected.timeline_id,
+            ),
+            std::io::Error::other("read-back timeline mismatch"),
+        ));
+    }
+    Ok(())
+}
+
+/// Confirm the SQL connection used for TOAST read-backs reaches the same
+/// database (and, when `pg_control_system()` / `pg_control_checkpoint()` are
+/// readable, the same cluster and timeline) as the replication stream.
+pub async fn check_same_server(client: &Client, expected: &ExpectedReadServer) -> Result<()> {
+    let actual = match query_read_guard(client, true).await {
+        Ok(row) => row,
+        Err(SourceError::Refused { .. }) => {
+            tracing::warn!(
+                target: "pg2osync::catalog",
+                "cannot read pg_control_system()/pg_control_checkpoint() (42501); verifying \
+                 TOAST read-back server using current_database() and transaction visibility only"
+            );
+            query_read_guard(client, false).await?
+        }
+        Err(e) => return Err(e),
+    };
+    verify_read_guard(&actual, expected)
+}
+
+/// Reconstruct a 64-bit `xid8` from a 32-bit `xid` and the current snapshot's
+/// `xmax` (`xid8`), handling 32-bit wraparound with PostgreSQL's modular
+/// signed-distance rule.
+pub fn reconstruct_xid8(xid: u32, snap_xmax: u64) -> u64 {
+    let xmax_lo = snap_xmax as u32;
+    let epoch = snap_xmax >> 32;
+    let diff = xid.wrapping_sub(xmax_lo) as i32;
+    let adj_epoch = if diff > 0 && xid < xmax_lo {
+        epoch + 1
+    } else if diff < 0 && xid > xmax_lo {
+        epoch.saturating_sub(1)
+    } else {
+        epoch
+    };
+    (adj_epoch << 32) | u64::from(xid)
+}
+
+/// Check whether transaction `xid` is visible in a fresh snapshot on `client`.
+///
+/// Uses `pg_visible_in_snapshot(xid8, pg_current_snapshot())` on PostgreSQL 13+
+/// and `txid_visible_in_snapshot(bigint, txid_current_snapshot())` on older
+/// versions. Must run inside `BEGIN READ ONLY` (READ COMMITTED) *before* the
+/// read-back `SELECT`, so if this returns `true` the subsequent statement's
+/// snapshot is guaranteed to be at least as new.
+pub async fn is_xid_visible(client: &Client, xid: u32, pg13_plus: bool) -> Result<bool> {
+    if xid < 3 {
+        return Ok(true);
+    }
+    let xmax_sql = if pg13_plus {
+        "SELECT pg_snapshot_xmax(pg_current_snapshot())::text"
+    } else {
+        "SELECT txid_snapshot_xmax(txid_current_snapshot())::text"
+    };
+    let xmax_str: String = client
+        .query_one(xmax_sql, &[])
+        .await
+        .map_err(|e| SourceError::connect("cannot read current snapshot xmax", e))?
+        .get(0);
+    let snap_xmax = xmax_str
+        .parse::<u64>()
+        .map_err(|_| SourceError::protocol(format!("invalid snapshot xmax {xmax_str:?}")))?;
+    let full_xid = reconstruct_xid8(xid, snap_xmax);
+    let visible: bool = if pg13_plus {
+        let full_str = full_xid.to_string();
+        client
+            .query_one(
+                "SELECT pg_visible_in_snapshot($1::text::xid8, pg_current_snapshot())",
+                &[&full_str],
+            )
+            .await
+            .map_err(|e| SourceError::connect("cannot check xid8 visibility in snapshot", e))?
+            .get(0)
+    } else {
+        let full_i64 = full_xid as i64;
+        client
+            .query_one(
+                "SELECT txid_visible_in_snapshot($1::bigint, txid_current_snapshot())",
+                &[&full_i64],
+            )
+            .await
+            .map_err(|e| SourceError::connect("cannot check txid visibility in snapshot", e))?
+            .get(0)
+    };
+    Ok(visible)
+}
+
 /// What the current role can and cannot do, so `validate` can report a
 /// privilege problem instead of letting `run` fail halfway through bootstrap.
 #[derive(Debug, Clone)]
@@ -1273,6 +1538,13 @@ pub async fn fetch_live_identity_and_history(
     // Dropping (not shutdown()) closes the gate channel so pgwire-replication
     // 0.5.0's serve_gate sends Terminate and exits instead of deadlocking.
     drop(client);
+    if let Some(ref db) = ident.dbname
+        && db != database
+    {
+        return Err(SourceError::Config(format!(
+            "IDENTIFY_SYSTEM returned database {db:?}, expected {database:?}"
+        )));
+    }
     Ok((
         ServerIdentity {
             system_identifier: ident.system_id,
@@ -2168,5 +2440,67 @@ mod tests {
         let warnings = validate_publication_state("shared_pub", &configured, &state)
             .expect("filters and column lists on unsynced tables must not block startup");
         assert!(warnings.iter().any(|w| w.contains("public.other")));
+    }
+
+    #[test]
+    fn verify_read_guard_checks_identity_and_allows_managed_pg_without_control_fns() {
+        let expected = ExpectedReadServer {
+            database: "app".into(),
+            system_identifier: "12345".into(),
+            timeline_id: 2,
+        };
+        let full_ok = ReadGuardRow {
+            database: "app".into(),
+            system_identifier: Some("12345".into()),
+            timeline_id: Some(2),
+        };
+        assert!(verify_read_guard(&full_ok, &expected).is_ok());
+
+        let managed_ok = ReadGuardRow {
+            database: "app".into(),
+            system_identifier: None,
+            timeline_id: None,
+        };
+        assert!(verify_read_guard(&managed_ok, &expected).is_ok());
+
+        let wrong_db = ReadGuardRow {
+            database: "other".into(),
+            ..full_ok.clone()
+        };
+        assert!(matches!(
+            verify_read_guard(&wrong_db, &expected).unwrap_err(),
+            SourceError::Connect { .. }
+        ));
+
+        let wrong_sys = ReadGuardRow {
+            system_identifier: Some("99999".into()),
+            ..full_ok.clone()
+        };
+        assert!(matches!(
+            verify_read_guard(&wrong_sys, &expected).unwrap_err(),
+            SourceError::Connect { .. }
+        ));
+
+        let wrong_tl = ReadGuardRow {
+            timeline_id: Some(3),
+            ..full_ok
+        };
+        assert!(matches!(
+            verify_read_guard(&wrong_tl, &expected).unwrap_err(),
+            SourceError::Connect { .. }
+        ));
+    }
+
+    #[test]
+    fn reconstruct_xid8_handles_normal_and_wraparound_epochs() {
+        assert_eq!(reconstruct_xid8(999, 1000), 999);
+        assert_eq!(reconstruct_xid8(1005, 1000), 1005);
+        // xmax already wrapped into epoch 1; xid is from epoch 0.
+        assert_eq!(
+            reconstruct_xid8(0xFFFF_FFFE, (1u64 << 32) | 5),
+            0xFFFF_FFFEu64
+        );
+        // xid already wrapped into epoch 1; xmax is just before wrap in epoch 0.
+        assert_eq!(reconstruct_xid8(5, 0xFFFF_FFFEu64), (1u64 << 32) | 5);
     }
 }

@@ -1697,7 +1697,7 @@ async fn run_postgres(
                 })
                 .collect();
             let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns))?;
-            let src_cfg: WalSourceConfig = wal_config(
+            let mut src_cfg: WalSourceConfig = wal_config(
                 &cfg,
                 &source_url,
                 &admin_url,
@@ -1707,12 +1707,14 @@ async fn run_postgres(
                 &durable,
                 &tls,
             )?;
+            src_cfg.toast_readbacks = Some(metrics.toast_readbacks_total.clone());
             if !polling {
                 // Read-only preflight: never create/drop a publication or slot
                 // or write stream state before this instance holds the lease.
                 pg2osync_source::catalog::check_wal_level(&admin).await?;
                 warn_on_child_replica_identity(&cfg, &admin).await?;
                 check_derived_identity_requirements(&cfg, &admin).await?;
+                pg2osync_source::catalog::check_toast_visibility(&admin, &admitted).await?;
             }
             check_target_reachable(sink_for_preflight.as_ref()).await?;
             Ok((children, src_cfg, live))
@@ -2409,7 +2411,15 @@ async fn attempt_postgres(
         )
         .await,
     )?;
-    // S2: re-check publication fingerprint on every reconnect.
+    // Always confirm the SQL connection used for TOAST read-backs reaches the
+    // same database, cluster, and timeline as the replication session (primary
+    // or streaming standby).
+    let expected_read_server = pg2osync_source::catalog::ExpectedReadServer {
+        database: src_cfg.database.clone(),
+        system_identifier: server_identity.system_identifier.clone(),
+        timeline_id: server_identity.timeline_id,
+    };
+    pg2osync_source::catalog::check_same_server(admin, &expected_read_server).await?;
     let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
         admin,
         &cfg.source.publication,
@@ -2624,7 +2634,9 @@ async fn attempt_postgres(
 
     let started = std::time::Instant::now();
     let stream = async {
-        let mut source = WalSource::new(src_cfg.clone());
+        let mut stream_cfg = src_cfg.clone();
+        stream_cfg.expected_read_server = Some(expected_read_server.clone());
+        let mut source = WalSource::new(stream_cfg);
         let stream_closed = events_tx.clone();
         tokio::select! {
             biased;
@@ -2752,6 +2764,29 @@ fn wal_config(
             );
         }
     }
+    let toast_column_filter: HashMap<(String, String), pg2osync_source::runner::ToastColumnFilter> =
+        cfg.sync
+            .values()
+            .map(|t| {
+                let (schema, table) = split_qualified(&t.table);
+                let index_non_pk = t.index.as_deref().is_some_and(|s| s.contains('{'));
+                let id_non_pk = t.id.is_some();
+                let needs_all_raw = t.filter.is_some()
+                    || index_non_pk
+                    || id_non_pk
+                    || t.routing.is_some()
+                    || t.join.is_some()
+                    || t.fan_out.is_some();
+                (
+                    (schema.to_string(), table.to_string()),
+                    pg2osync_source::runner::ToastColumnFilter {
+                        include: t.columns.clone(),
+                        exclude: t.exclude_columns.clone(),
+                        needs_all_raw,
+                    },
+                )
+            })
+            .collect();
     Ok(pg2osync_source::runner::WalSourceConfig {
         host: url.host_str().unwrap_or("localhost").into(),
         port: url.port().unwrap_or(5432),
@@ -2774,6 +2809,9 @@ fn wal_config(
         parent_pk_columns,
         application_name: Some(cfg.source.sql_session_options().application_name),
         auto_recover_lost_slot: cfg.source.auto_recover_lost_slot,
+        toast_column_filter,
+        toast_readbacks: None,
+        expected_read_server: None,
         version_base: pg2osync_core::stream_state::VersionBase::ZERO,
     })
 }
@@ -4104,6 +4142,11 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
     // The same checks a start makes, for exactly this table.
     let key_columns = key_columns_for(&one, &admin).await?;
     check_derived_identity_requirements(&one, &admin).await?;
+    pg2osync_source::catalog::check_toast_visibility(
+        &admin,
+        &[(schema.to_string(), table.to_string())],
+    )
+    .await?;
     deps.sink.ensure_ready(&index_specs(&one)?).await?;
 
     // The filter first, then the rules. A row admitted before the rules know

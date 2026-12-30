@@ -47,6 +47,14 @@ pub enum BuildError {
         name: String,
         what: &'static str,
     },
+
+    #[error("key column '{col}' of {schema}.{name}: {reason}")]
+    BadKey {
+        col: String,
+        schema: String,
+        name: String,
+        reason: &'static str,
+    },
 }
 
 fn convert_column(
@@ -157,6 +165,61 @@ fn extract_pk(
     } else {
         Value::Object(obj)
     })
+}
+
+/// Extract raw pgoutput text-format bytes for each key column of `tuple`,
+/// paired with its column name and type OID.
+///
+/// Unlike [`extract_pk`], this keeps PostgreSQL's own wire literal (e.g.
+/// `\x0102` for `bytea` rather than base64), so typed SQL read-back predicates
+/// compare exact key values.
+pub fn extract_raw_pk(
+    rel: &Relation,
+    tuple: &Tuple,
+    key_columns: Option<&[String]>,
+) -> Result<Vec<(String, String, u32)>, BuildError> {
+    if rel.replica_identity == ReplicaIdentity::Index {
+        check_replica_identity(rel, key_columns, false)?;
+    }
+    let is_key = |col: &crate::pgoutput::RelationColumn| match key_columns {
+        Some(keys)
+            if matches!(
+                rel.replica_identity,
+                ReplicaIdentity::Full | ReplicaIdentity::Index
+            ) && !keys.is_empty() =>
+        {
+            keys.iter().any(|k| k == &col.name)
+        }
+        _ => col.in_replica_identity,
+    };
+    let mut out = Vec::new();
+    for (idx, col) in rel.columns.iter().enumerate() {
+        if !is_key(col) {
+            continue;
+        }
+        let Some(TupleValue::Text(bytes)) = tuple.get(idx) else {
+            return Err(BuildError::BadKey {
+                col: col.name.clone(),
+                schema: rel.schema.clone(),
+                name: rel.name.clone(),
+                reason: "key column is NULL or omitted in tuple",
+            });
+        };
+        let raw = std::str::from_utf8(bytes).map_err(|_| BuildError::BadKey {
+            col: col.name.clone(),
+            schema: rel.schema.clone(),
+            name: rel.name.clone(),
+            reason: "invalid UTF-8 in key literal",
+        })?;
+        out.push((col.name.clone(), raw.to_string(), col.type_oid));
+    }
+    if out.is_empty() {
+        return Err(BuildError::NoReplicaIdentity {
+            schema: rel.schema.clone(),
+            name: rel.name.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// Build the full-row JSON document, applying TOAST rules:
@@ -782,5 +845,48 @@ mod tests {
         let change = build_row_change(&superset, Incoming::Delete(row), Some(&keys), false)
             .expect("uses pk column");
         assert!(matches!(change.kind, RowKind::Delete { pk, .. } if pk == serde_json::json!(42)));
+    }
+
+    #[test]
+    fn extract_raw_pk_preserves_bytea_wire_literal_and_composite_keys() {
+        let rel = Relation {
+            rel_id: 1,
+            schema: "public".into(),
+            name: "blobs".into(),
+            replica_identity: ReplicaIdentity::Default,
+            columns: vec![
+                pgoutput::RelationColumn {
+                    name: "tenant".into(),
+                    type_oid: 25,
+                    typmod: -1,
+                    in_replica_identity: true,
+                },
+                pgoutput::RelationColumn {
+                    name: "id".into(),
+                    type_oid: 17,
+                    typmod: -1,
+                    in_replica_identity: true,
+                },
+                pgoutput::RelationColumn {
+                    name: "body".into(),
+                    type_oid: 25,
+                    typmod: -1,
+                    in_replica_identity: false,
+                },
+            ],
+        };
+        let row = tuple(vec![
+            TupleValue::Text(b"acme".to_vec()),
+            TupleValue::Text(b"\\x0102ff".to_vec()),
+            TupleValue::UnchangedToast,
+        ]);
+        let raw_pk = extract_raw_pk(&rel, &row, None).expect("raw pk extracted");
+        assert_eq!(
+            raw_pk,
+            vec![
+                ("tenant".to_string(), "acme".to_string(), 25),
+                ("id".to_string(), "\\x0102ff".to_string(), 17),
+            ]
+        );
     }
 }

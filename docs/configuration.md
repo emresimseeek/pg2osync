@@ -976,9 +976,9 @@ the value back, `hash` and `redact` remain.
 **Where it does not reach.** `_id` renders from the raw row, before transforms,
 so a pseudonymised column still appears in plaintext in the document id if `id`
 names it — pseudonymise the field and keep the identifier off it, or exclude the
-column. `where` and `fan_out` read the raw row for the same reason. And a
-TOAST-completed column is copied from the stored document rather than
-transformed again, the same rule that keeps `hash` stable.
+column. `where` and `fan_out` read the raw row for the same reason. Unchanged
+TOASTed columns are read raw from PostgreSQL before transforms, so `where`,
+`hash` and `pseudonym` run on the real value just as on an insert.
 
 ### Field names
 
@@ -1010,8 +1010,8 @@ warns when a renamed column does not exist — a stale config, as with
 `exclude_columns` — and refuses a target that equals a live column that is not
 itself renamed away.
 
-- TOAST completion reads the stored document, so it finds the column under its
-  new name.
+- Unchanged TOASTed columns are read from PostgreSQL by their source names
+  before renames run, so the target name is applied once like on any other row.
 - `mapping_file` must declare the **renamed** names: the mapping is compared
   against the index, never against the table.
 
@@ -1977,7 +1977,7 @@ says what that means for an existing query. Omitted below for brevity.
 ```
 pg2osync_events_total{type="row|truncate|join_cascade"}   # join_cascade: a batch that removed a deleted parent's children
 pg2osync_batches_flushed
-pg2osync_toast_readbacks_total                  # reads to complete TOASTed columns
+pg2osync_toast_readbacks_total                  # source rows read to complete TOASTed columns
 pg2osync_sink_errors_total
 pg2osync_rejected_total                         # documents the target refused, quarantined instead of written
 pg2osync_transform_unconverted_total            # values a transform could not convert, indexed as they were

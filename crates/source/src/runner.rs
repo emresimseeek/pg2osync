@@ -13,6 +13,30 @@ use std::collections::HashMap;
 
 /// Everything the source needs to know; mirrors the `[source]` + `[sync]`
 /// config sections already validated by the binary.
+/// Which unchanged TOASTed columns a table actually needs from PostgreSQL.
+///
+/// Columns excluded by projection do not need a read-back unless a table-level
+/// rule (filter, non-PK id/index, routing, join, or fan-out) may inspect raw
+/// values.
+#[derive(Debug, Clone, Default)]
+pub struct ToastColumnFilter {
+    pub include: Option<Vec<String>>,
+    pub exclude: Vec<String>,
+    pub needs_all_raw: bool,
+}
+
+impl ToastColumnFilter {
+    pub fn needs(&self, col: &str) -> bool {
+        if self.needs_all_raw {
+            return true;
+        }
+        if let Some(include) = &self.include {
+            return include.iter().any(|c| c == col);
+        }
+        !self.exclude.iter().any(|c| c == col)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WalSourceConfig {
     pub host: String,
@@ -58,6 +82,15 @@ pub struct WalSourceConfig {
     /// (preserving `failover = true` when set) before running a full reload
     /// and stale-document sweep.
     pub auto_recover_lost_slot: bool,
+    /// Per-table projection/rule filter deciding which `UnchangedToast`
+    /// columns must be read back from PostgreSQL.
+    pub toast_column_filter: HashMap<(String, String), ToastColumnFilter>,
+    /// Shared counter exposed as `pg2osync_toast_readbacks_total`.
+    pub toast_readbacks: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Replication session identity verified inside every TOAST read-back
+    /// transaction against the SQL connection (database, system_identifier,
+    /// timeline, and minimum commit LSN).
+    pub expected_read_server: Option<crate::catalog::ExpectedReadServer>,
     /// Stored version base for the current generation; every streamed write,
     /// delete, truncate, and child update encodes its LSN through this base.
     pub version_base: pg2osync_core::stream_state::VersionBase,
@@ -236,20 +269,30 @@ impl WalSource {
         // have not reached yet.
         let mut in_transaction = false;
         let mut pending = crate::children::Pending::default();
+        let mut parent_toast_meta: HashMap<(String, String), Vec<(usize, ToastRowMeta)>> =
+            HashMap::new();
+        // Standalone rows held once an open transaction produces an unchanged
+        // TOAST marker, so every `u` row in the batch resolves in one typed
+        // query per table while preserving exact intra-transaction order.
+        let mut toast_pending: Vec<(pg2osync_core::event::RowChange, Option<ToastRowMeta>)> =
+            Vec::new();
+        let mut toast_pending_bytes: usize = 0;
         let mut key_types = crate::children::ColumnTypeCache::new();
+        let mut toast_cache = crate::children::ToastTableCache::new();
         // Parent tables whose child/aggregate/junction was truncated in the
         // open transaction without truncating the parent itself.
         let mut truncated_child_parents: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
-        // The commit position of the open transaction, stamped onto each row it
-        // produces so the engine never has to infer it from event order.
+        // The commit position and transaction ID of the open transaction.
         let mut txn_version: Option<u64> = None;
-        // Only child re-fetch needs SQL, so without children the connection the
-        // caller passed is left alone.
+        let mut txn_xid: Option<u32> = None;
+        // Only child re-fetch requires SQL up front; TOAST read-backs also
+        // reuse `admin` when provided (and fail clearly if a `u` marker
+        // arrives without one).
         let needs_admin = !self.cfg.children.is_empty()
             || !self.cfg.aggregates.is_empty()
             || !self.cfg.child_parents.is_empty();
-        let admin_client = needs_admin.then_some(admin).flatten();
+        let admin_client = admin;
         if needs_admin && admin_client.is_none() {
             return Err(SourceError::Config(
                 "nested children are configured but no SQL connection was provided".into(),
@@ -285,13 +328,15 @@ impl WalSource {
             };
             tracing::trace!(target: "pg2osync::source", "raw event");
             match ev {
-                ReplicationEvent::Begin { final_lsn, .. } => {
+                ReplicationEvent::Begin { final_lsn, xid, .. } => {
                     in_transaction = true;
                     truncated_child_parents.clear();
+                    let begin_lsn = to_core_lsn(final_lsn);
+                    txn_xid = (xid != 0).then_some(xid);
                     txn_version = Some(
                         self.cfg
                             .version_base
-                            .encode(to_core_lsn(final_lsn).0)
+                            .encode(begin_lsn.0)
                             .map_err(|e| SourceError::Config(e.to_string()))?,
                     );
                     // pgoutput reports the commit position before the rows, so
@@ -310,6 +355,16 @@ impl WalSource {
                     commit_time_micros,
                     ..
                 } => {
+                    flush_toast_pending(
+                        &self.cfg,
+                        &mut toast_pending,
+                        &mut toast_pending_bytes,
+                        admin_client,
+                        &tx,
+                        &mut toast_cache,
+                        txn_xid,
+                    )
+                    .await?;
                     // Everything held for this transaction resolves here, before
                     // the boundary that flushes the batch — one query per
                     // collection for the whole group rather than two per row.
@@ -317,10 +372,13 @@ impl WalSource {
                         flush_pending(
                             &self.cfg,
                             &mut pending,
+                            &mut parent_toast_meta,
                             admin,
                             &tx,
                             txn_version,
                             &mut key_types,
+                            &mut toast_cache,
+                            txn_xid,
                         )
                         .await?;
                         for parent in std::mem::take(&mut truncated_child_parents) {
@@ -331,14 +389,18 @@ impl WalSource {
                                 &tx,
                                 txn_version,
                                 &mut key_types,
+                                &mut toast_cache,
+                                txn_xid,
                             )
                             .await?;
                         }
                     } else {
+                        parent_toast_meta.clear();
                         truncated_child_parents.clear();
                     }
                     in_transaction = false;
                     txn_version = None;
+                    txn_xid = None;
                     // end_lsn, not the commit record's own position: this is
                     // what pg_current_wal_lsn() reports after the commit, so a
                     // caller waiting for its own write compares like with like.
@@ -397,10 +459,21 @@ impl WalSource {
                             relations.insert(rel.rel_id, rel.clone());
                         }
                         crate::pgoutput::Message::Truncate(tr) => {
+                            flush_toast_pending(
+                                &self.cfg,
+                                &mut toast_pending,
+                                &mut toast_pending_bytes,
+                                admin_client,
+                                &tx,
+                                &mut toast_cache,
+                                txn_xid,
+                            )
+                            .await?;
                             self.handle_truncate(
                                 &tr.rel_ids,
                                 &relations,
                                 &mut pending,
+                                &mut parent_toast_meta,
                                 &mut truncated_child_parents,
                                 &tx,
                                 txn_version,
@@ -411,12 +484,25 @@ impl WalSource {
                         | crate::pgoutput::Message::Update(_)
                         | crate::pgoutput::Message::Delete(_)) => {
                             match self.classify(&msg, &relations)? {
-                                Classified::Row(mut change) => {
+                                Classified::Row(mut change, toast_meta) => {
                                     change.version = txn_version;
-                                    send_change(&tx, change).await?;
+                                    if toast_meta.is_some() || !toast_pending.is_empty() {
+                                        toast_pending_bytes +=
+                                            estimate_toast_row_bytes(&change, toast_meta.as_ref());
+                                        toast_pending.push((change, toast_meta));
+                                    } else {
+                                        send_change(&tx, change).await?;
+                                    }
                                 }
-                                Classified::ParentRow(table, change) => {
-                                    pending.hold_parent(table, change)
+                                Classified::ParentRow(table, change, toast_meta) => {
+                                    let idx = pending.parents.get(&table).map_or(0, Vec::len);
+                                    pending.hold_parent(table.clone(), change);
+                                    if let Some(meta) = toast_meta {
+                                        parent_toast_meta
+                                            .entry(table)
+                                            .or_default()
+                                            .push((idx, meta));
+                                    }
                                 }
                                 Classified::NamesParent { parent, keys } => {
                                     for key in keys {
@@ -434,6 +520,20 @@ impl WalSource {
                                 }
                                 Classified::Skip => {}
                             }
+                            if toast_pending.len() >= crate::children::MAX_TOAST_CHUNK_ROWS
+                                || toast_pending_bytes >= PENDING_FLUSH_BYTES
+                            {
+                                flush_toast_pending(
+                                    &self.cfg,
+                                    &mut toast_pending,
+                                    &mut toast_pending_bytes,
+                                    admin_client,
+                                    &tx,
+                                    &mut toast_cache,
+                                    txn_xid,
+                                )
+                                .await?;
+                            }
                             // A transaction large enough to matter is resolved in
                             // pieces rather than held whole: the engine already
                             // splits an oversized transaction, and holding one
@@ -445,10 +545,13 @@ impl WalSource {
                                 flush_pending(
                                     &self.cfg,
                                     &mut pending,
+                                    &mut parent_toast_meta,
                                     admin,
                                     &tx,
                                     txn_version,
                                     &mut key_types,
+                                    &mut toast_cache,
+                                    txn_xid,
                                 )
                                 .await?;
                             }
@@ -511,11 +614,13 @@ impl WalSource {
     /// only a child/aggregate/junction table is truncated, its parent is marked
     /// for a full refresh at `COMMIT` so embedded arrays and counts do not keep
     /// deleted rows.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_truncate(
         &self,
         rel_ids: &[u32],
         relations: &HashMap<u32, crate::pgoutput::Relation>,
         pending: &mut crate::children::Pending,
+        parent_toast_meta: &mut HashMap<(String, String), Vec<(usize, ToastRowMeta)>>,
         truncated_child_parents: &mut std::collections::BTreeSet<(String, String)>,
         tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
         txn_version: Option<u64>,
@@ -534,6 +639,7 @@ impl WalSource {
         for rel in resolved {
             let table = (rel.schema.clone(), rel.name.clone());
             pending.discard_table(&table);
+            parent_toast_meta.remove(&table);
             truncated_child_parents.remove(&table);
             if let Some(parent) = self.cfg.child_parents.get(&table)
                 && !truncated_tables.contains(parent)
@@ -674,16 +780,52 @@ impl WalSource {
         // could answer for a table with one version and against it with the
         // other.
         let admitted = self.cfg.tables.snapshot();
-        let change = super::docbuild::build_row_change(
+        let key_cols = admitted.key_columns.get(&table).map(Vec::as_slice);
+        let new_tuple_ref = match &incoming {
+            Incoming::Update(_, new) => Some(new.clone()),
+            _ => None,
+        };
+        let mut change = super::docbuild::build_row_change(
             rel,
             incoming,
-            admitted.key_columns.get(&table).map(Vec::as_slice),
+            key_cols,
             admitted.append_only.contains(&table),
         )?;
+        let mut toast_meta = None;
+        if let pg2osync_core::event::RowKind::Update {
+            unchanged_toast_columns,
+            ..
+        } = &mut change.kind
+            && !unchanged_toast_columns.is_empty()
+        {
+            let filter = self.cfg.toast_column_filter.get(&table);
+            let needed: Vec<(String, u32)> = unchanged_toast_columns
+                .iter()
+                .filter(|col| filter.is_none_or(|f| f.needs(col)))
+                .filter_map(|col| {
+                    rel.columns
+                        .iter()
+                        .find(|c| c.name == **col)
+                        .map(|c| (c.name.clone(), c.type_oid))
+                })
+                .collect();
+            if needed.is_empty() {
+                // Every unchanged TOAST column is excluded by projection and
+                // no table rule inspects raw values: skip the SQL read-back.
+                unchanged_toast_columns.clear();
+            } else if let Some(new_tuple) = &new_tuple_ref {
+                let raw_pk = super::docbuild::extract_raw_pk(rel, new_tuple, key_cols)?;
+                toast_meta = Some(ToastRowMeta {
+                    rel_oid: rel.rel_id,
+                    raw_pk,
+                    columns: needed,
+                });
+            }
+        }
         if self.cfg.children.contains_key(&table) || self.cfg.aggregates.contains_key(&table) {
-            Ok(Classified::ParentRow(table, change))
+            Ok(Classified::ParentRow(table, change, toast_meta))
         } else {
-            Ok(Classified::Row(change))
+            Ok(Classified::Row(change, toast_meta))
         }
     }
 
@@ -805,12 +947,237 @@ fn keys_in(
     Ok(keys)
 }
 
+/// Relation OID, raw key, and column metadata carried on an update until its
+/// unchanged TOASTed columns are read from PostgreSQL.
+#[derive(Debug, Clone)]
+struct ToastRowMeta {
+    rel_oid: u32,
+    raw_pk: Vec<(String, String, u32)>,
+    columns: Vec<(String, u32)>,
+}
+
+fn estimate_toast_row_bytes(
+    change: &pg2osync_core::event::RowChange,
+    meta: Option<&ToastRowMeta>,
+) -> usize {
+    let base = 128 + change.schema.len() + change.table.len();
+    let doc_bytes = match &change.kind {
+        pg2osync_core::event::RowKind::Insert { doc, .. }
+        | pg2osync_core::event::RowKind::Update { doc, .. } => doc.to_string().len(),
+        pg2osync_core::event::RowKind::Delete { before, .. } => {
+            before.as_ref().map_or(0, |v| v.to_string().len())
+        }
+    };
+    let meta_bytes = meta.map_or(0, |m| {
+        m.raw_pk
+            .iter()
+            .map(|(k, v, _)| k.len() + v.len())
+            .sum::<usize>()
+            + m.columns.iter().map(|(c, _)| c.len()).sum::<usize>()
+    });
+    base + doc_bytes + meta_bytes
+}
+
+fn apply_toast_result(
+    change: &mut pg2osync_core::event::RowChange,
+    result: Option<serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    match result {
+        Some(cols) => {
+            let pg2osync_core::event::RowKind::Update {
+                doc,
+                unchanged_toast_columns,
+                ..
+            } = &mut change.kind
+            else {
+                return true;
+            };
+            if let serde_json::Value::Object(map) = doc {
+                for (col, val) in cols {
+                    if val.is_null() {
+                        tracing::debug!(
+                            target: "pg2osync::source",
+                            "{}.{}.{col}: read NULL from source for unchanged TOAST marker \
+                             (updated by a newer transaction)",
+                            change.schema,
+                            change.table
+                        );
+                    }
+                    map.insert(col, val);
+                }
+            }
+            unchanged_toast_columns.clear();
+            true
+        }
+        None => {
+            let pg2osync_core::event::RowKind::Update {
+                pk,
+                previous_pk,
+                before,
+                ..
+            } = &mut change.kind
+            else {
+                return true;
+            };
+            // Visibility of `txn_xid` was verified inside `BEGIN READ ONLY`
+            // with `row_security = off` and matching relation OID, so zero rows
+            // prove a later committed DELETE or key move (or dropped table).
+            if let Some(old_pk) = previous_pk.clone().filter(|prev| prev != pk) {
+                tracing::debug!(
+                    target: "pg2osync::source",
+                    "{}.{}: row {pk} absent during TOAST read-back; keeping delete of old key {old_pk}",
+                    change.schema,
+                    change.table
+                );
+                change.kind = pg2osync_core::event::RowKind::Delete {
+                    pk: old_pk,
+                    before: before.clone(),
+                };
+                true
+            } else {
+                tracing::debug!(
+                    target: "pg2osync::source",
+                    "{}.{}: row {pk} absent during TOAST read-back; skipping stale update",
+                    change.schema,
+                    change.table
+                );
+                false
+            }
+        }
+    }
+}
+
+fn strip_dropped_toast_cols(change: &mut pg2osync_core::event::RowChange, dropped_cols: &[String]) {
+    if dropped_cols.is_empty() {
+        return;
+    }
+    if let pg2osync_core::event::RowKind::Update {
+        doc: serde_json::Value::Object(map),
+        ..
+    } = &mut change.kind
+    {
+        for col in dropped_cols {
+            map.remove(col);
+        }
+    }
+}
+
+/// Drain `toast_pending` in contiguous `rel_oid` runs, resolving and emitting
+/// one byte-bounded group (<= 32 MiB) at a time so peak memory stays bounded
+/// even when rows carry multi-megabyte TOAST values.
+#[allow(clippy::too_many_arguments)]
+async fn flush_toast_pending(
+    cfg: &WalSourceConfig,
+    toast_pending: &mut Vec<(pg2osync_core::event::RowChange, Option<ToastRowMeta>)>,
+    toast_pending_bytes: &mut usize,
+    admin: Option<&tokio_postgres::Client>,
+    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    toast_cache: &mut crate::children::ToastTableCache,
+    txn_xid: Option<u32>,
+) -> Result<()> {
+    if toast_pending.is_empty() {
+        return Ok(());
+    }
+    let needs_sql = toast_pending.iter().any(|(_, m)| m.is_some());
+    if !needs_sql {
+        for (change, _) in toast_pending.drain(..) {
+            send_change(tx, change).await?;
+        }
+        *toast_pending_bytes = 0;
+        return Ok(());
+    }
+    let Some(admin) = admin else {
+        return Err(SourceError::Config(
+            "unchanged TOAST columns require a SQL connection to PostgreSQL, but none was provided"
+                .into(),
+        ));
+    };
+
+    let mut rows = std::mem::take(toast_pending);
+    *toast_pending_bytes = 0;
+    let mut start = 0usize;
+    while start < rows.len() {
+        // Emit any leading rows that do not need a TOAST read-back.
+        if rows[start].1.is_none() {
+            send_change(tx, rows[start].0.clone()).await?;
+            start += 1;
+            continue;
+        }
+        let rel_oid = rows[start].1.as_ref().expect("checked Some").rel_oid;
+        let schema = rows[start].0.schema.clone();
+        let table = rows[start].0.table.clone();
+        let mut end = start;
+        while end < rows.len() && rows[end].1.as_ref().is_some_and(|m| m.rel_oid == rel_oid) {
+            end += 1;
+        }
+        let mut req_offset = start;
+        while req_offset < end {
+            let requests: Vec<crate::children::ToastRequest> = rows[req_offset..end]
+                .iter()
+                .map(|(_, m)| {
+                    let meta = m.as_ref().expect("checked Some");
+                    crate::children::ToastRequest {
+                        raw_pk: meta.raw_pk.clone(),
+                        columns: meta.columns.clone(),
+                    }
+                })
+                .collect();
+            let mut keep = vec![true; requests.len()];
+            let outcome = crate::children::resolve_toast_group(
+                admin,
+                rel_oid,
+                &schema,
+                &table,
+                &requests,
+                toast_cache,
+                cfg.expected_read_server.as_ref(),
+                txn_xid,
+                |local_idx, result| {
+                    let row_idx = req_offset + local_idx;
+                    keep[local_idx] = apply_toast_result(&mut rows[row_idx].0, result);
+                },
+            )
+            .await?;
+            if let Some(counter) = cfg.toast_readbacks.as_deref() {
+                counter.fetch_add(outcome.answered_rows, std::sync::atomic::Ordering::Relaxed);
+            }
+            for (i, &kept) in keep.iter().enumerate().take(outcome.processed_len) {
+                let row_idx = req_offset + i;
+                rows[row_idx].1 = None;
+                if kept {
+                    strip_dropped_toast_cols(&mut rows[row_idx].0, &outcome.dropped_cols);
+                    let change = std::mem::replace(
+                        &mut rows[row_idx].0,
+                        pg2osync_core::event::RowChange {
+                            schema: String::new(),
+                            table: String::new(),
+                            kind: pg2osync_core::event::RowKind::Delete {
+                                pk: serde_json::Value::Null,
+                                before: None,
+                            },
+                            version: None,
+                        },
+                    );
+                    send_change(tx, change).await?;
+                }
+            }
+            req_offset += outcome.processed_len;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// What a decoded row turned out to be.
 enum Classified {
-    /// A document, complete as it stands.
-    Row(pg2osync_core::event::RowChange),
-    /// A document missing only its child arrays.
-    ParentRow((String, String), pg2osync_core::event::RowChange),
+    /// A document, complete as it stands (or with `ToastRowMeta` for source read-back).
+    Row(pg2osync_core::event::RowChange, Option<ToastRowMeta>),
+    /// A document missing only its child arrays (and optional TOAST read-back).
+    ParentRow(
+        (String, String),
+        pg2osync_core::event::RowChange,
+        Option<ToastRowMeta>,
+    ),
     /// Not a document: the parents it names have to be re-read. A changed row
     /// names two of them where its `foreign_key` moved — the parent it left
     /// has to be re-counted as much as the one it joined.
@@ -842,61 +1209,282 @@ async fn wait_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) {
 ///
 /// One query per child collection and one per parent table, for the whole group,
 /// rather than two per changed row.
+#[allow(clippy::too_many_arguments)]
 async fn flush_pending(
     cfg: &WalSourceConfig,
     pending: &mut crate::children::Pending,
+    parent_toast_meta: &mut HashMap<(String, String), Vec<(usize, ToastRowMeta)>>,
     admin: &tokio_postgres::Client,
     tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
     version: Option<u64>,
     key_types: &mut crate::children::ColumnTypeCache,
+    toast_cache: &mut crate::children::ToastTableCache,
+    txn_xid: Option<u32>,
 ) -> Result<()> {
     if pending.is_empty() {
+        parent_toast_meta.clear();
         return Ok(());
     }
-    resolve_through(cfg, pending, admin, key_types).await?;
+    // Guard junction/second-level walk-ups with the same transaction-visibility
+    // check used for TOAST read-backs so a commit still in `SyncRepWaitForLSN`
+    // cannot return empty parent sets.
+    crate::children::begin_verified_read_tx(
+        admin,
+        "pending",
+        "through",
+        toast_cache,
+        cfg.expected_read_server.as_ref(),
+        txn_xid,
+        false,
+    )
+    .await?;
+    let through_res = resolve_through(cfg, pending, admin, key_types).await;
+    crate::children::finish_read_tx(admin, "pending", "through", through_res).await?;
     for table in pending.tables() {
-        let (mut emitted, named) = pending.take(&table);
+        let (emitted_raw, named) = pending.take(&table);
+        let metas = parent_toast_meta.remove(&table).unwrap_or_default();
         let specs = cfg.children.get(&table).cloned().unwrap_or_default();
+        let aggregates = cfg.aggregates.get(&table).cloned().unwrap_or_default();
 
-        let missing = crate::children::keys_needing_refetch(&emitted, named);
-        if !missing.is_empty() {
-            let pk_column = cfg.parent_pk_column(&table.0, &table.1);
-            let found = crate::children::refetch_parents(
-                admin, &table.0, &table.1, &pk_column, &missing, key_types,
+        if metas.is_empty() {
+            let mut emitted = emitted_raw;
+            crate::children::begin_verified_read_tx(
+                admin,
+                &table.0,
+                &table.1,
+                toast_cache,
+                cfg.expected_read_server.as_ref(),
+                txn_xid,
+                false,
             )
             .await?;
-            for key in missing {
-                // a parent that no longer exists emits nothing, as before: the
-                // delete of the parent itself is what removes the document
-                if let Some(doc) = found.get(&crate::children::key_lookup(&key)) {
-                    emitted.push(pg2osync_core::event::RowChange {
-                        schema: table.0.clone(),
-                        table: table.1.clone(),
-                        kind: pg2osync_core::event::RowKind::Insert {
-                            pk: key,
-                            doc: doc.clone(),
-                        },
-                        version: None,
-                    });
+            let read_res: Result<()> = async {
+                let missing = crate::children::keys_needing_refetch(&emitted, named);
+                if !missing.is_empty() {
+                    let pk_column = cfg.parent_pk_column(&table.0, &table.1);
+                    let found = crate::children::refetch_parents(
+                        admin, &table.0, &table.1, &pk_column, &missing, key_types,
+                    )
+                    .await?;
+                    for key in missing {
+                        if let Some(doc) = found.get(&crate::children::key_lookup(&key)) {
+                            emitted.push(pg2osync_core::event::RowChange {
+                                schema: table.0.clone(),
+                                table: table.1.clone(),
+                                kind: pg2osync_core::event::RowKind::Insert {
+                                    pk: key,
+                                    doc: doc.clone(),
+                                },
+                                version: None,
+                            });
+                        }
+                    }
                 }
+                let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = emitted
+                    .iter_mut()
+                    .filter_map(|r| {
+                        let pk = r.pk().clone();
+                        r.doc_mut().map(|doc| (pk, doc))
+                    })
+                    .collect();
+                crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+                crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            crate::children::finish_read_tx(admin, &table.0, &table.1, read_res).await?;
+            for mut change in emitted {
+                change.version = version;
+                send_change(tx, change).await?;
+            }
+            continue;
+        }
+
+        // Resolve parent rows with unchanged TOAST columns in <= 32 MiB groups,
+        // attaching children/aggregates and emitting each group immediately so
+        // peak memory never holds 5,000 multi-megabyte parent documents at once.
+        let mut paired: Vec<(pg2osync_core::event::RowChange, Option<ToastRowMeta>)> =
+            emitted_raw.into_iter().map(|r| (r, None)).collect();
+        for (idx, meta) in metas {
+            if let Some(slot) = paired.get_mut(idx) {
+                slot.1 = Some(meta);
+            }
+        }
+        let mut present_keys: Vec<serde_json::Value> = Vec::new();
+        let mut start = 0usize;
+        while start < paired.len() {
+            let mut group: Vec<pg2osync_core::event::RowChange> = Vec::new();
+            if paired[start].1.is_none() {
+                while start < paired.len()
+                    && paired[start].1.is_none()
+                    && group.len() < crate::children::MAX_TOAST_CHUNK_ROWS
+                {
+                    let c = std::mem::replace(
+                        &mut paired[start].0,
+                        pg2osync_core::event::RowChange {
+                            schema: String::new(),
+                            table: String::new(),
+                            kind: pg2osync_core::event::RowKind::Delete {
+                                pk: serde_json::Value::Null,
+                                before: None,
+                            },
+                            version: None,
+                        },
+                    );
+                    group.push(c);
+                    start += 1;
+                }
+            } else {
+                let rel_oid = paired[start].1.as_ref().expect("checked Some").rel_oid;
+                let mut end = start;
+                while end < paired.len()
+                    && paired[end].1.as_ref().is_some_and(|m| m.rel_oid == rel_oid)
+                {
+                    end += 1;
+                }
+                let requests: Vec<crate::children::ToastRequest> = paired[start..end]
+                    .iter()
+                    .map(|(_, m)| {
+                        let meta = m.as_ref().expect("checked Some");
+                        crate::children::ToastRequest {
+                            raw_pk: meta.raw_pk.clone(),
+                            columns: meta.columns.clone(),
+                        }
+                    })
+                    .collect();
+                let mut keep = vec![true; requests.len()];
+                let outcome = crate::children::resolve_toast_group(
+                    admin,
+                    rel_oid,
+                    &table.0,
+                    &table.1,
+                    &requests,
+                    toast_cache,
+                    cfg.expected_read_server.as_ref(),
+                    txn_xid,
+                    |local_idx, result| {
+                        keep[local_idx] =
+                            apply_toast_result(&mut paired[start + local_idx].0, result);
+                    },
+                )
+                .await?;
+                if let Some(counter) = cfg.toast_readbacks.as_deref() {
+                    counter.fetch_add(outcome.answered_rows, std::sync::atomic::Ordering::Relaxed);
+                }
+                for (i, &kept) in keep.iter().enumerate().take(outcome.processed_len) {
+                    let row_idx = start + i;
+                    paired[row_idx].1 = None;
+                    if kept {
+                        strip_dropped_toast_cols(&mut paired[row_idx].0, &outcome.dropped_cols);
+                        let c = std::mem::replace(
+                            &mut paired[row_idx].0,
+                            pg2osync_core::event::RowChange {
+                                schema: String::new(),
+                                table: String::new(),
+                                kind: pg2osync_core::event::RowKind::Delete {
+                                    pk: serde_json::Value::Null,
+                                    before: None,
+                                },
+                                version: None,
+                            },
+                        );
+                        group.push(c);
+                    }
+                }
+                start += outcome.processed_len;
+            }
+            for r in &group {
+                present_keys.push(r.pk().clone());
+            }
+            crate::children::begin_verified_read_tx(
+                admin,
+                &table.0,
+                &table.1,
+                toast_cache,
+                cfg.expected_read_server.as_ref(),
+                txn_xid,
+                false,
+            )
+            .await?;
+            let attach_res: Result<()> = async {
+                let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = group
+                    .iter_mut()
+                    .filter_map(|r| {
+                        let pk = r.pk().clone();
+                        r.doc_mut().map(|doc| (pk, doc))
+                    })
+                    .collect();
+                crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+                crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            crate::children::finish_read_tx(admin, &table.0, &table.1, attach_res).await?;
+            for mut change in group {
+                change.version = version;
+                send_change(tx, change).await?;
             }
         }
 
-        let aggregates = cfg.aggregates.get(&table).cloned().unwrap_or_default();
-        let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = emitted
-            .iter_mut()
-            .filter_map(|r| {
-                let pk = r.pk().clone();
-                r.doc_mut().map(|doc| (pk, doc))
-            })
+        let present_lookup: std::collections::HashSet<String> = present_keys
+            .iter()
+            .map(crate::children::key_lookup)
             .collect();
-        crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
-        crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types).await?;
-        drop(docs);
-
-        for mut change in emitted {
-            change.version = version;
-            send_change(tx, change).await?;
+        let missing: Vec<serde_json::Value> = named
+            .into_iter()
+            .filter(|k| !present_lookup.contains(&crate::children::key_lookup(k)))
+            .collect();
+        if !missing.is_empty() {
+            let mut refetched = Vec::new();
+            crate::children::begin_verified_read_tx(
+                admin,
+                &table.0,
+                &table.1,
+                toast_cache,
+                cfg.expected_read_server.as_ref(),
+                txn_xid,
+                false,
+            )
+            .await?;
+            let refetch_res: Result<()> = async {
+                let pk_column = cfg.parent_pk_column(&table.0, &table.1);
+                let found = crate::children::refetch_parents(
+                    admin, &table.0, &table.1, &pk_column, &missing, key_types,
+                )
+                .await?;
+                for key in missing {
+                    if let Some(doc) = found.get(&crate::children::key_lookup(&key)) {
+                        refetched.push(pg2osync_core::event::RowChange {
+                            schema: table.0.clone(),
+                            table: table.1.clone(),
+                            kind: pg2osync_core::event::RowKind::Insert {
+                                pk: key,
+                                doc: doc.clone(),
+                            },
+                            version: None,
+                        });
+                    }
+                }
+                let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = refetched
+                    .iter_mut()
+                    .filter_map(|r| {
+                        let pk = r.pk().clone();
+                        r.doc_mut().map(|doc| (pk, doc))
+                    })
+                    .collect();
+                crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+                crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            crate::children::finish_read_tx(admin, &table.0, &table.1, refetch_res).await?;
+            for mut change in refetched {
+                change.version = version;
+                send_change(tx, change).await?;
+            }
         }
     }
     pending.clear_seen();
@@ -908,6 +1496,7 @@ async fn flush_pending(
 ///
 /// Paginates by primary key in chunks of `PENDING_FLUSH_ROWS` using the
 /// columns' native types so memory stays bounded and indexes remain usable.
+#[allow(clippy::too_many_arguments)]
 async fn refresh_all_parents(
     cfg: &WalSourceConfig,
     table: &(String, String),
@@ -915,6 +1504,8 @@ async fn refresh_all_parents(
     tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
     version: Option<u64>,
     key_types: &mut crate::children::ColumnTypeCache,
+    toast_cache: &mut crate::children::ToastTableCache,
+    txn_xid: Option<u32>,
 ) -> Result<()> {
     let specs = cfg.children.get(table).cloned().unwrap_or_default();
     let aggregates = cfg.aggregates.get(table).cloned().unwrap_or_default();
@@ -991,57 +1582,78 @@ async fn refresh_all_parents(
             "SELECT to_jsonb(t), {key_select} FROM {quoted_table} t{where_clause} \
              ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}"
         );
-        let rows = admin
-            .query(&sql, &params)
-            .await
-            .catalog_ctx(|| format!("parent refresh failed for {}.{}", table.0, table.1))?;
-        if rows.is_empty() {
+        crate::children::begin_verified_read_tx(
+            admin,
+            &table.0,
+            &table.1,
+            toast_cache,
+            cfg.expected_read_server.as_ref(),
+            txn_xid,
+            false,
+        )
+        .await?;
+        let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::new();
+        let page_res: Result<(usize, Option<Vec<String>>)> = async {
+            let rows = admin
+                .query(&sql, &params)
+                .await
+                .catalog_ctx(|| format!("parent refresh failed for {}.{}", table.0, table.1))?;
+            if rows.is_empty() {
+                return Ok((0, None));
+            }
+            let last = rows.last().expect("checked non-empty above");
+            let next_cursor = Some(
+                (0..pk_cols.len())
+                    .map(|i| last.get::<_, String>(i + 1))
+                    .collect(),
+            );
+            let fetched_len = rows.len();
+            emitted.reserve(fetched_len);
+            for row in rows {
+                let doc: serde_json::Value = row.get(0);
+                let pk = if pk_cols.len() == 1 {
+                    doc.get(&pk_cols[0])
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Object(
+                        pk_cols
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.clone(),
+                                    doc.get(c).cloned().unwrap_or(serde_json::Value::Null),
+                                )
+                            })
+                            .collect(),
+                    )
+                };
+                emitted.push(pg2osync_core::event::RowChange {
+                    schema: table.0.clone(),
+                    table: table.1.clone(),
+                    kind: pg2osync_core::event::RowKind::Insert { pk, doc },
+                    version,
+                });
+            }
+            let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = emitted
+                .iter_mut()
+                .filter_map(|r| {
+                    let pk = r.pk().clone();
+                    r.doc_mut().map(|doc| (pk, doc))
+                })
+                .collect();
+            crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
+            crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types)
+                .await?;
+            Ok((fetched_len, next_cursor))
+        }
+        .await;
+        let (fetched_len, next_cursor) =
+            crate::children::finish_read_tx(admin, &table.0, &table.1, page_res).await?;
+        if fetched_len == 0 {
             break;
         }
-        let last = rows.last().expect("checked non-empty above");
-        cursor = Some(
-            (0..pk_cols.len())
-                .map(|i| last.get::<_, String>(i + 1))
-                .collect(),
-        );
-        let fetched_len = rows.len();
-        let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::with_capacity(fetched_len);
-        for row in rows {
-            let doc: serde_json::Value = row.get(0);
-            let pk = if pk_cols.len() == 1 {
-                doc.get(&pk_cols[0])
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Object(
-                    pk_cols
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.clone(),
-                                doc.get(c).cloned().unwrap_or(serde_json::Value::Null),
-                            )
-                        })
-                        .collect(),
-                )
-            };
-            emitted.push(pg2osync_core::event::RowChange {
-                schema: table.0.clone(),
-                table: table.1.clone(),
-                kind: pg2osync_core::event::RowKind::Insert { pk, doc },
-                version,
-            });
-        }
-        let mut docs: Vec<(serde_json::Value, &mut serde_json::Value)> = emitted
-            .iter_mut()
-            .filter_map(|r| {
-                let pk = r.pk().clone();
-                r.doc_mut().map(|doc| (pk, doc))
-            })
-            .collect();
-        crate::children::attach_children_batch(&mut docs, &specs, admin, key_types).await?;
-        crate::aggregate::attach_aggregates_batch(&mut docs, &aggregates, admin, key_types).await?;
-        drop(docs);
+        cursor = next_cursor;
         for change in emitted {
             send_change(tx, change).await?;
         }
@@ -1137,6 +1749,9 @@ mod tests {
             durable: None,
             application_name: None,
             auto_recover_lost_slot: true,
+            toast_column_filter: HashMap::new(),
+            toast_readbacks: None,
+            expected_read_server: None,
             version_base: pg2osync_core::stream_state::VersionBase::ZERO,
         })
     }
@@ -1498,6 +2113,7 @@ mod tests {
         relations.insert(10, parent_rel);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let mut pending = crate::children::Pending::default();
+        let mut parent_toast_meta = HashMap::new();
         let mut child_parents_truncated = std::collections::BTreeSet::new();
 
         // INSERT parent(1); TRUNCATE parent; -> pending parent is discarded and
@@ -1519,6 +2135,7 @@ mod tests {
             &[10],
             &relations,
             &mut pending,
+            &mut parent_toast_meta,
             &mut child_parents_truncated,
             &tx,
             Some(1),
@@ -1540,6 +2157,7 @@ mod tests {
             &[7],
             &relations,
             &mut pending,
+            &mut parent_toast_meta,
             &mut child_parents_truncated,
             &tx,
             Some(2),
@@ -1566,6 +2184,7 @@ mod tests {
             &[10, 7],
             &relations,
             &mut pending,
+            &mut parent_toast_meta,
             &mut child_parents_truncated,
             &tx,
             Some(3),
@@ -1574,5 +2193,31 @@ mod tests {
         .unwrap();
         assert!(pending.is_empty());
         assert!(child_parents_truncated.is_empty());
+    }
+
+    #[test]
+    fn toast_column_filter_respects_projection_and_raw_rule_flag() {
+        let excluded = ToastColumnFilter {
+            include: None,
+            exclude: vec!["body".into()],
+            needs_all_raw: false,
+        };
+        assert!(!excluded.needs("body"));
+        assert!(excluded.needs("title"));
+
+        let included = ToastColumnFilter {
+            include: Some(vec!["title".into()]),
+            exclude: vec![],
+            needs_all_raw: false,
+        };
+        assert!(!included.needs("body"));
+        assert!(included.needs("title"));
+
+        let raw_rule = ToastColumnFilter {
+            include: Some(vec!["title".into()]),
+            exclude: vec!["body".into()],
+            needs_all_raw: true,
+        };
+        assert!(raw_rule.needs("body"));
     }
 }
