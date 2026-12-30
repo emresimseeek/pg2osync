@@ -11,11 +11,12 @@ use pg2osync_core::Position;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-/// Column names, primary key and declared types of one table.
+/// Column names, primary key, storage engine and declared types of one table.
 #[derive(Debug, Clone, Default)]
 pub struct TableSchema {
     pub columns: Vec<Column>,
     pub pk_columns: Vec<String>,
+    pub engine: String,
 }
 
 #[derive(Debug, Clone)]
@@ -23,11 +24,21 @@ pub struct Column {
     pub name: String,
     /// What the column's bytes mean, decided once so both readers agree.
     pub shape: ValueShape,
+    /// Whether an integer column is declared `UNSIGNED`.
+    ///
+    /// Binlog row events do not carry signedness unless `binlog_row_metadata =
+    /// FULL`, so reading it here keeps the stream decoder aligned with the
+    /// catalog on every server.
+    pub unsigned: bool,
 }
 
 impl TableSchema {
     pub fn column_names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    pub fn is_innodb(&self) -> bool {
+        self.engine.eq_ignore_ascii_case("InnoDB")
     }
 }
 
@@ -159,11 +170,16 @@ pub async fn table_schema(
     };
     let columns: Vec<Column> = rows
         .iter()
-        .map(|r| Column {
-            name: r.first().cloned().flatten().unwrap_or_default(),
-            // column_type carries what data_type leaves out: the declared enum
-            // and set labels
-            shape: typemap::shape_of(&lower(r, 1), &lower(r, 2)),
+        .map(|r| {
+            let data_type = lower(r, 1);
+            let column_type = lower(r, 2);
+            Column {
+                name: r.first().cloned().flatten().unwrap_or_default(),
+                // column_type carries what data_type leaves out: the declared enum
+                // and set labels
+                shape: typemap::shape_of(&data_type, &column_type),
+                unsigned: is_unsigned_int(&data_type, &column_type),
+            }
         })
         .collect();
 
@@ -187,9 +203,23 @@ pub async fn table_schema(
              section to index its rows as they arrive"
         )));
     }
+    let engine = conn
+        .query_text_row(&format!(
+            "SELECT engine FROM information_schema.tables \
+             WHERE table_schema = {} AND table_name = {}",
+            quote_str(schema),
+            quote_str(table)
+        ))
+        .await
+        .catalog_ctx(|| format!("cannot read storage engine of {schema}.{table}"))?
+        .into_iter()
+        .next()
+        .flatten()
+        .unwrap_or_default();
     Ok(TableSchema {
         columns,
         pk_columns,
+        engine,
     })
 }
 
@@ -309,6 +339,51 @@ pub async fn master_position(conn: &mut MySqlConnection) -> Result<(String, u32)
 pub struct GtidSupport {
     pub mariadb: bool,
     pub usable: bool,
+}
+
+fn is_unsigned_int(data_type: &str, column_type: &str) -> bool {
+    matches!(
+        data_type,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
+    ) && column_type.contains("unsigned")
+}
+
+/// Server identity used to verify stream and admin connections hit the same
+/// server (preventing split-brain read-backs during a failover).
+pub async fn server_identity(conn: &mut MySqlConnection, mariadb: bool) -> Result<String> {
+    let sql = if mariadb {
+        "SELECT CONCAT(@@GLOBAL.server_id, ':', @@GLOBAL.hostname)"
+    } else {
+        "SELECT @@GLOBAL.server_uuid"
+    };
+    let id = conn
+        .query_text_row(sql)
+        .await
+        .catalog_ctx(|| "cannot read server identity".into())?
+        .into_iter()
+        .next()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Err(MySqlError::protocol("server returned an empty identity"));
+    }
+    Ok(id)
+}
+
+/// Refuse to continue if stream and admin connections reached different servers.
+pub fn verify_same_server(stream_id: &str, admin_id: &str) -> Result<()> {
+    if stream_id.is_empty() || admin_id.is_empty() || stream_id != admin_id {
+        return Err(MySqlError::connect(
+            format!(
+                "stream and admin connections reached different servers \
+                 (stream={stream_id:?}, admin={admin_id:?}); reconnecting"
+            ),
+            std::io::Error::other("server identity mismatch"),
+        ));
+    }
+    Ok(())
 }
 
 /// Ask the server what it is and whether GTIDs are on.
@@ -727,13 +802,16 @@ mod tests {
                 Column {
                     name: "id".into(),
                     shape: ValueShape::Int,
+                    unsigned: false,
                 },
                 Column {
                     name: "tenant".into(),
                     shape: ValueShape::Text,
+                    unsigned: false,
                 },
             ],
             pk_columns: vec!["id".into()],
+            ..Default::default()
         };
         let row = [Some(b"5".to_vec()), Some(b"acme".to_vec())];
         let (doc, pk) = build_document(&schema, &row);
@@ -756,8 +834,10 @@ mod tests {
             columns: vec![Column {
                 name: "kind".into(),
                 shape: ValueShape::Text,
+                unsigned: false,
             }],
             pk_columns: vec![],
+            ..Default::default()
         };
         let (doc, pk) = build_document(&schema, &[Some(b"click".to_vec())]);
         assert_eq!(pk, Value::Null);
@@ -769,6 +849,7 @@ mod tests {
         let column = |name: &str, shape: ValueShape| Column {
             name: name.into(),
             shape,
+            unsigned: false,
         };
         let before = TableSchema {
             columns: vec![
@@ -777,6 +858,7 @@ mod tests {
                 column("old", ValueShape::Text),
             ],
             pk_columns: vec!["id".into()],
+            ..Default::default()
         };
         let after = TableSchema {
             columns: vec![
@@ -785,6 +867,7 @@ mod tests {
                 column("new", ValueShape::Text),
             ],
             pk_columns: vec!["id".into()],
+            ..Default::default()
         };
         assert_eq!(column_drift(&before, &before), None);
         let drift = column_drift(&before, &after).expect("changed");
@@ -797,5 +880,21 @@ mod tests {
     fn identifiers_and_literals_are_escaped() {
         assert_eq!(quote_ident("we`ird"), "`we``ird`");
         assert_eq!(quote_str("O'Hara"), "'O''Hara'");
+    }
+
+    #[test]
+    fn verify_same_server_rejects_mismatch_or_empty_identity() {
+        assert!(verify_same_server("uuid-a", "uuid-a").is_ok());
+        assert!(verify_same_server("uuid-a", "uuid-b").is_err());
+        assert!(verify_same_server("", "uuid-a").is_err());
+        assert!(verify_same_server("uuid-a", "").is_err());
+    }
+
+    #[test]
+    fn unsigned_int_detection_matches_only_integer_types() {
+        assert!(is_unsigned_int("int", "int unsigned"));
+        assert!(is_unsigned_int("bigint", "bigint(20) unsigned"));
+        assert!(!is_unsigned_int("int", "int"));
+        assert!(!is_unsigned_int("enum", "enum('unsigned')"));
     }
 }

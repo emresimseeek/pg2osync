@@ -3246,6 +3246,15 @@ async fn validate_mysql(cfg: &config::AppConfig, source_url: &str) -> Result<()>
     pg2osync_source_mysql::catalog::check_prerequisites(&mut admin).await?;
     println!("✓ log_bin, binlog_format = ROW, binlog_row_image = FULL");
     source.bootstrap(&mut admin).await?;
+    let run_cfg = crate::run::mysql_config_for(cfg, source_url, None)?;
+    pg2osync_source_mysql::visibility::check_readback_tables_and_privileges(&run_cfg, &mut admin)
+        .await?;
+    let vis_support = pg2osync_source_mysql::catalog::gtid_support(&mut admin).await?;
+    if !vis_support.mariadb && vis_support.usable {
+        println!("✓ commit visibility uses WAIT_FOR_EXECUTED_GTID_SET");
+    } else {
+        println!("✓ commit visibility locking read (InnoDB + PRIMARY KEY + LOCK IN SHARE MODE)");
+    }
     for table in cfg.sync.values() {
         let (schema, name) = table
             .table
@@ -3674,6 +3683,7 @@ fn mysql_source(
             gtid_resume: None,
             version_base: 0,
             on_connected: None,
+            waiting_for_commit: None,
             tls: cfg.tls_settings(source_url)?,
         },
     ))

@@ -4012,6 +4012,7 @@ async fn attempt_mysql(
     src_cfg.gtid = tracker.clone();
     src_cfg.gtid_resume = gtid_resume.clone();
     src_cfg.version_base = base;
+    src_cfg.waiting_for_commit = Some(metrics.waiting_for_commit.clone());
 
     let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
     let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
@@ -4070,6 +4071,23 @@ async fn attempt_mysql(
         };
         if let Some(scope) = scope {
             let admitted = src_cfg.tables.snapshot();
+            // Load only configured [sync.*] tables; child, junction, grandchild
+            // and aggregate tables are embedded while loading their parents and
+            // have no index of their own.
+            let synced_set: std::collections::HashSet<(String, String)> = cfg
+                .sync
+                .values()
+                .map(|t| {
+                    let (s, tbl) = split_qualified(&t.table);
+                    (s.to_string(), tbl.to_string())
+                })
+                .collect();
+            let load_tables: Vec<(String, String)> = admitted
+                .tables
+                .iter()
+                .filter(|t| synced_set.contains(*t))
+                .cloned()
+                .collect();
             let sweep_indices = exclusive_mysql_sweep_indices(cfg);
             let scope = scope
                 .with_marks(marks.clone())
@@ -4082,7 +4100,7 @@ async fn attempt_mysql(
             let copied = if reload_on_live_target {
                 pg2osync_source_mysql::load::run(
                     &mut admin,
-                    &admitted.tables,
+                    &load_tables,
                     cfg.source.load_chunk_rows.max(1) as u64,
                     &copy_tx,
                     load_sink.as_ref(),
@@ -4102,7 +4120,7 @@ async fn attempt_mysql(
                 with_bulk_load_settings(&load_sink, cfg, async {
                     pg2osync_source_mysql::load::run(
                         &mut admin,
-                        &admitted.tables,
+                        &load_tables,
                         cfg.source.load_chunk_rows.max(1) as u64,
                         &copy_tx,
                         load_sink.as_ref(),
@@ -4315,6 +4333,7 @@ pub fn mysql_config_for(
         gtid_resume: None,
         version_base: 0,
         on_connected: None,
+        waiting_for_commit: None,
     })
 }
 

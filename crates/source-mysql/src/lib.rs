@@ -16,5 +16,6 @@ pub mod load;
 pub mod packet;
 pub mod runner;
 pub mod typemap;
+pub mod visibility;
 
 pub use error::MySqlError;

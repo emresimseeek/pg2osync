@@ -33,7 +33,7 @@ use std::collections::HashMap;
 
 /// Fill in what the catalogue knows: the child's key, to order by.
 pub async fn resolve_order(spec: &mut ChildSpec, conn: &mut MySqlConnection) -> Result<()> {
-    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, false).await?;
+    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, true).await?;
     if resolved.pk_columns.is_empty() && spec.single {
         return Err(MySqlError::Config(format!(
             "[[sync.*.children]] single is set on {}, which has no primary key to order \
@@ -100,7 +100,7 @@ pub async fn fetch_many(
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, false).await?;
+    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, true).await?;
     let junction = junction_schema(spec, conn).await?;
     let fk_shape = fk_shape(spec, &resolved, junction.as_ref());
     let element_key = element_key_shape(spec, &resolved);
@@ -264,6 +264,7 @@ fn project(spec: &ChildSpec, resolved: &TableSchema) -> TableSchema {
             .cloned()
             .collect(),
         pk_columns: resolved.pk_columns.clone(),
+        engine: resolved.engine.clone(),
     }
 }
 
@@ -419,7 +420,7 @@ pub async fn parents_of_children(
     if child_keys.is_empty() {
         return Ok(Vec::new());
     }
-    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, false).await?;
+    let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, true).await?;
     let shape = fk_shape(spec, &resolved, None);
     let mut rows = conn
         .text_query(&walk_up_statement(spec, key, child_keys))
@@ -511,13 +512,16 @@ mod tests {
                 Column {
                     name: "id".into(),
                     shape: ValueShape::Int,
+                    unsigned: false,
                 },
                 Column {
                     name: "parent_id".into(),
                     shape: ValueShape::Int,
+                    unsigned: false,
                 },
             ],
             pk_columns: vec!["id".into()],
+            ..Default::default()
         }
     }
 
@@ -611,13 +615,16 @@ mod tests {
                 Column {
                     name: "book_id".into(),
                     shape: ValueShape::Int,
+                    unsigned: false,
                 },
                 Column {
                     name: "author_id".into(),
                     shape: ValueShape::Int,
+                    unsigned: false,
                 },
             ],
             pk_columns: vec!["book_id".into(), "author_id".into()],
+            ..Default::default()
         }
     }
 
@@ -748,21 +755,26 @@ mod tests {
                 Column {
                     name: "b".into(),
                     shape: ValueShape::Bytes,
+                    unsigned: false,
                 },
                 Column {
                     name: "d".into(),
                     shape: ValueShape::Decimal,
+                    unsigned: false,
                 },
                 Column {
                     name: "bt".into(),
                     shape: ValueShape::Bits,
+                    unsigned: false,
                 },
                 Column {
                     name: "s".into(),
                     shape: ValueShape::Set(vec!["a".into(), "b".into()]),
+                    unsigned: false,
                 },
             ],
             pk_columns: vec!["b".into()],
+            ..Default::default()
         };
         let row = [
             Some(vec![0x00, 0xFF, 0x10]),
