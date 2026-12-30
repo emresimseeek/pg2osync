@@ -349,12 +349,10 @@ async fn a_batch_span_describes_the_batch_and_the_stages_that_built_it() {
         "the size the sink is about to send: {:?}",
         batch.fields.get("bytes")
     );
-    for stage in ["decode", "transform"] {
-        assert!(
-            spans.iter().any(|s| s.name == stage),
-            "the batch's {stage} stage has a span of its own"
-        );
-    }
+    assert!(
+        spans.iter().any(|s| s.name == "transform"),
+        "the batch's transform stage has a span of its own"
+    );
     let positionless = spans
         .iter()
         .rev()

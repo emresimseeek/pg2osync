@@ -265,11 +265,48 @@ pg "UPDATE users SET metadata = (SELECT jsonb_build_object('blob', string_agg(md
                                  FROM generate_series(1, 400)) WHERE id = 4;" > /dev/null
 synced
 toast_len=$(curl -s "$OS/e2e_users/_doc/4" | jqf "len(d['_source']['meta']['blob'])")
+toast_md5=$(pg "SELECT md5(metadata->>'blob') FROM users WHERE id = 4;")
 pg "UPDATE users SET name = 'dave-toast' WHERE id = 4;" > /dev/null
 synced
 check "an update that leaves a TOASTed column alone keeps its value" \
+  "$(curl -s "$OS/e2e_users/_doc/4" | jqf "__import__('hashlib').md5(d['_source']['meta']['blob'].encode()).hexdigest()")" "$toast_md5"
+check "an update that leaves a TOASTed column alone keeps its length" \
   "$(curl -s "$OS/e2e_users/_doc/4" | jqf "len(d['_source']['meta']['blob'])")" "$toast_len"
 check "the rest of that update still applied" "$(os_field e2e_users 4 name)" "dave-toast"
+
+# inserting a wide incompressible value and updating another column in the same
+# transaction leaves the target without the document while completion runs;
+# resolving unchanged TOAST columns from PostgreSQL keeps the value intact
+pg "BEGIN;
+    INSERT INTO users (id, name, email, metadata)
+      VALUES (41, 'eve-toast', 'eve@example.com',
+              (SELECT jsonb_build_object('blob', string_agg(md5('e41-' || g::text), ''))
+                 FROM generate_series(1, 400) AS g));
+    UPDATE users SET name = 'eve-toast-updated' WHERE id = 41;
+    COMMIT;" > /dev/null
+synced
+pg_toast_41_md5=$(pg "SELECT md5(metadata->>'blob') FROM users WHERE id = 41;")
+check "same-transaction insert and narrow update keep the TOASTed value" \
+  "$(curl -s "$OS/e2e_users/_doc/41" | jqf "__import__('hashlib').md5(((d.get('_source',{}).get('meta') or {}).get('blob') or '').encode()).hexdigest()")" "$pg_toast_41_md5"
+check "same-transaction narrow update applied" "$(os_field e2e_users 41 name)" "eve-toast-updated"
+
+# delete + re-insert with the same key + narrow update must keep the NEW row's
+# TOASTed value, never the deleted row's old one
+pg "BEGIN;
+    DELETE FROM users WHERE id = 41;
+    INSERT INTO users (id, name, email, metadata)
+      VALUES (41, 'eve-toast-new', 'eve-new@example.com',
+              (SELECT jsonb_build_object('blob', string_agg(md5('e41-new-' || g::text), ''))
+                 FROM generate_series(1, 400) AS g));
+    UPDATE users SET name = 'eve-toast-reused' WHERE id = 41;
+    COMMIT;" > /dev/null
+synced
+pg_toast_41_new_md5=$(pg "SELECT md5(metadata->>'blob') FROM users WHERE id = 41;")
+check "delete and re-insert with narrow update keep the new TOASTed value" \
+  "$(curl -s "$OS/e2e_users/_doc/41" | jqf "__import__('hashlib').md5(((d.get('_source',{}).get('meta') or {}).get('blob') or '').encode()).hexdigest()")" "$pg_toast_41_new_md5"
+check "delete and re-insert narrow update applied" "$(os_field e2e_users 41 name)" "eve-toast-reused"
+pg "DELETE FROM users WHERE id = 41;" > /dev/null
+synced
 
 pg "DELETE FROM users WHERE id=3;" > /dev/null
 synced

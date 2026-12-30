@@ -66,11 +66,10 @@ nothing else. It:
    request each. The batch's highest position stays the last commit in it, so
    an ack can never run past a transaction that was not fully written;
 3. filters rows against the table's `where` predicate on the raw row, then
-   applies column projection, transforms, field renames and constants;
-4. completes unchanged-TOAST columns by reading the previously indexed
-   documents — for a whole group of rows in one request, not one round-trip
-   per row;
-5. maps `(schema, table)` to a target index.
+   applies column projection, transforms, field renames and constants (unchanged
+   TOASTed columns are already resolved from PostgreSQL by the source before
+   events reach the engine);
+4. maps `(schema, table)` to a target index.
 
 ### Sink task
 
@@ -407,23 +406,28 @@ so the load does not write versions below the ones already indexed.
 
 - **Unchanged TOAST** (PostgreSQL): an UPDATE omits large unchanged columns. If
   the table has `REPLICA IDENTITY FULL` the old tuple supplies the value;
-  otherwise the previously indexed document is read back through
-  `Sink::get_documents`.
+  otherwise the source runner reads the needed raw columns back from PostgreSQL
+  in one streamed, byte-bounded `BEGIN READ ONLY; SET LOCAL row_security = off;`
+  query per table per chunk (`unnest(...) WITH ORDINALITY`, matching strictly
+  by ordinal with `ONLY` for ordinary tables and omitting `ONLY` for partitioned
+  roots), on the same SQL connection used for nested children and aggregates,
+  never from the target.
 
-  The engine takes every row already waiting on its channel before doing that,
-  so the read is one request for the group rather than one per row. It waits
-  for nothing, so a row arriving alone is unaffected. `dev/toast-cost.sh`
-  measures it: 20,000 updates to a table with an 8 kB out-of-line column ran at
-  1,800 rows/s when each row read on its own and 4,800 rows/s batched, against
-  4,400 rows/s for the same table at `REPLICA IDENTITY FULL`. The read-back is
-  therefore no longer a reason to pay FULL's 1.5x WAL, and the counter
-  `pg2osync_toast_readbacks_total` says how often it happens.
+  Because the read hits the server that decodes the WAL, the returned value is
+  this change or a later state (whose own WAL event carries a higher version),
+  and filters, transforms and renames always receive raw source values. Rows
+  must be fully visible to the sync role (no restricting RLS on toastable
+  tables without `REPLICA IDENTITY FULL`), verified at startup; `append_only`
+  refuses updates and `soft_delete` is poll-mode only. The counter
+  `pg2osync_toast_readbacks_total` counts source rows read back.
 - **Types.** `numeric` and `decimal` become JSON strings, because a float
   round-trip loses precision. `bytea`, MySQL blobs and geometry become base64.
   `json`/`jsonb` are parsed into real JSON. Unknown types fall back to strings.
 - **Partitioned tables** (PostgreSQL): publications are created with
   `publish_via_partition_root = true`, so events arrive under the parent
-  relation and match the configuration.
+  relation and match the configuration. After `ALTER TABLE ... DETACH
+  PARTITION`, rows from the detached partition remain in the target index until
+  a resnapshot.
 - **MySQL row images** require `binlog_row_image = FULL`. The null bitmap is
   indexed by position among *present* columns, which is what makes partial
   images decode correctly at all.

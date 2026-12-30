@@ -70,9 +70,10 @@ pub enum RowKind {
         doc: Value,
     },
     /// `unchanged_toast_columns` lists columns whose values PG omitted because
-    /// they are large, externally stored and unchanged since the last write
-    /// The engine must complete them from the previously indexed
-    /// document before writing; until then `doc` is partial.
+    /// they are large, externally stored and unchanged since the last write.
+    /// The source resolves them from PostgreSQL in raw form before emitting
+    /// the row; if any remain unresolved when the row reaches the engine, the
+    /// pipeline halts rather than writing null or reading a stale target copy.
     Update {
         pk: Value,
         /// The key this row had before the update, when the source knows it.

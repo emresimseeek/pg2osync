@@ -430,9 +430,10 @@ sits where the operator will read it.
 knows, and the one every other check — projection, `transform`, `id`,
 `primary_key`, `soft_delete`, `poll_column` — is written against, so it stays
 the name those options use. Renaming last, after identity, projection and
-transforms, means none of them has to know a rename exists. The one place the
-target name leaks back in is TOAST completion, which reads the stored document
-and so translates the column through the same map. A rename onto a name
+transforms, means none of them has to know a rename exists. Unchanged TOAST
+columns are now read raw from PostgreSQL before renames run (the earlier target
+read-back path was replaced because it could write `null` or stale values). A
+rename onto a name
 another surviving column already has is refused wherever it can be seen — at
 config load and by `validate` against the live catalogue; at write time the
 renamed value wins.
