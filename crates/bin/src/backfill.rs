@@ -467,6 +467,19 @@ pub(crate) async fn run_guarded(
         tracing::info!(target: "pg2osync::backfill",
             "reading the load with {} connections", readers.len());
     }
+    let nests = children
+        .values()
+        .flatten()
+        .any(|spec| !spec.children.is_empty());
+    let second_level = if nests {
+        Some(tokio::sync::Mutex::new(
+            pg2osync_source::tls::connect_with_options(tls, source_url, &maint_session)
+                .await
+                .context("backfill connection failed")?,
+        ))
+    } else {
+        None
+    };
     // One sequence for the whole load, and for anything else reading down the
     // same channel: a mark only has to be increasing, and a single sequence
     // keeps the wait condition a comparison.
@@ -628,7 +641,8 @@ pub(crate) async fn run_guarded(
             append_only: tbl.append_only,
             filter: scope.filter.as_deref(),
             table_filter: scope.table_filter(&tbl.table),
-            second_level: admin,
+            second_level: second_level.as_ref(),
+            policies_filter_rows: copy_session.policies_filter_rows,
             version_base,
         };
         // Ranges are read in waves, one per reader, with a barrier at the end of
@@ -745,8 +759,10 @@ struct RangePlan<'a> {
     table_filter: Option<&'a pg2osync_core::filter::Filter>,
     /// Where a second level is read for a chunk of loaded rows. Never the
     /// range's own reader: that connection is mid-`COPY` until the range ends,
-    /// and a query behind it would wait on a stream nobody is draining.
-    second_level: &'a tokio_postgres::Client,
+    /// and a query behind it would wait on a stream nobody is draining. Nor the
+    /// stream's, which runs transactions of its own beside the load.
+    second_level: Option<&'a tokio::sync::Mutex<tokio_postgres::Client>>,
+    policies_filter_rows: bool,
     version_base: pg2osync_core::stream_state::VersionBase,
 }
 
@@ -793,6 +809,7 @@ async fn read_range(
         plan.filter,
         plan.table_filter,
     );
+    pg2osync_source::tls::begin_row_read(reader, plan.policies_filter_rows).await?;
     let copy_stream = reader.copy_out(&sql).await?;
     use futures::StreamExt;
     let mut count: u64 = 0;
@@ -859,6 +876,7 @@ async fn read_range(
         // one compaction per network chunk, not one per row
         pending.drain(..consumed);
     }
+    pg2osync_source::tls::end_row_read(reader).await?;
     send_nested(plan, &mut held, tx, &mut key_types).await?;
     for collection in &collections {
         if let Some(message) = collection.duplicates.message(collection.spec) {
@@ -888,13 +906,15 @@ async fn send_nested(
             .filter_map(|r| r.doc_mut())
             .filter_map(|doc| doc.get_mut(&spec.field))
             .collect();
-        pg2osync_source::children::attach_second_level(
-            spec,
-            plan.second_level,
-            &mut collections,
-            key_types,
-        )
-        .await?;
+        let client = plan
+            .second_level
+            .context("no connection for the second level")?
+            .lock()
+            .await;
+        pg2osync_source::tls::begin_row_read(&client, plan.policies_filter_rows).await?;
+        pg2osync_source::children::attach_second_level(spec, &client, &mut collections, key_types)
+            .await?;
+        pg2osync_source::tls::end_row_read(&client).await?;
     }
     for change in held.drain(..) {
         if tx.send(ChangeEvent::Row(change)).await.is_err() {

@@ -295,69 +295,61 @@ pub fn check_table_replica_identity(
     }
 }
 
-/// Refuse to start when a table with toastable columns and non-`FULL` replica
-/// identity is subject to row-level security for the current role.
+/// The tables whose row level security policies filter what `current_user`
+/// reads, as `(schema, table)`, together with that role's name.
 ///
-/// Unchanged TOASTed columns are read back from the source by primary key, and
-/// zero returned rows are only provably a later committed DELETE or key change
-/// when this role sees every row of the table.
-pub async fn check_toast_visibility(client: &Client, tables: &[(String, String)]) -> Result<()> {
+/// `row_security_active` is PostgreSQL's own answer: it already accounts for
+/// superusers, `BYPASSRLS`, ownership and `FORCE ROW LEVEL SECURITY`. A table
+/// that does not exist is left to the checks that report it by name.
+pub async fn tables_filtered_by_row_security(
+    client: &Client,
+    tables: &[(String, String)],
+) -> Result<(String, Vec<(String, String)>)> {
+    let mut role = String::new();
+    let mut filtered = Vec::new();
     for (schema, name) in tables {
         let row = client
             .query_opt(
-                "SELECT \
-                    c.relreplident::text, \
-                    c.relrowsecurity, \
-                    c.relforcerowsecurity, \
-                    r.rolsuper, \
-                    r.rolbypassrls, \
-                    pg_has_role(current_user, c.relowner, 'USAGE'), \
-                    EXISTS ( \
-                        SELECT 1 \
-                        FROM pg_attribute a \
-                        JOIN pg_type t ON t.oid = a.atttypid \
-                        WHERE a.attrelid = c.oid \
-                          AND a.attnum > 0 \
-                          AND NOT a.attisdropped \
-                          AND t.typstorage <> 'p' \
-                    ), \
-                    current_user \
+                "SELECT row_security_active(c.oid), current_user::text \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 JOIN pg_roles r ON r.rolname = current_user \
                  WHERE n.nspname = $1 AND c.relname = $2",
                 &[schema, name],
             )
             .await
-            .catalog_ctx(|| format!("cannot inspect RLS visibility for {schema}.{name}"))?;
-        let Some(row) = row else {
-            continue;
-        };
-        let replident: String = row.get(0);
-        let rls_enabled: bool = row.get(1);
-        let rls_forced: bool = row.get(2);
-        let is_super: bool = row.get(3);
-        let bypass_rls: bool = row.get(4);
-        let is_owner: bool = row.get(5);
-        let has_toastable: bool = row.get(6);
-        let user: String = row.get(7);
-        if replident == "f" || !has_toastable || !rls_enabled {
-            continue;
+            .catalog_ctx(|| format!("cannot inspect row level security of {schema}.{name}"))?;
+        if let Some(row) = row
+            && row.get::<_, bool>(0)
+        {
+            role = row.get(1);
+            filtered.push((schema.clone(), name.clone()));
         }
-        if is_super || bypass_rls || (!rls_forced && is_owner) {
-            continue;
-        }
-        return Err(SourceError::Config(format!(
-            "table {schema}.{name} has row-level security enabled and toastable columns, and role \
-             {user:?} may not see all rows (forced={rls_forced}, owner={is_owner}, \
-             bypassrls={bypass_rls}). Unchanged TOAST values are read back from the source, and \
-             hidden rows would look deleted. Fix with one of: \
-             ALTER ROLE \"{user}\" BYPASSRLS; \
-             ALTER TABLE \"{schema}\".\"{name}\" REPLICA IDENTITY FULL; \
-             or disable RLS for this table"
-        )));
     }
-    Ok(())
+    Ok((role, filtered))
+}
+
+/// Refuse to start logical replication when a policy would hide rows.
+///
+/// The stream carries every change whatever the policies say, while the reads
+/// of the initial load, of children, aggregates and unchanged TOAST values run
+/// under them: the target would hold a mix, with old hidden rows missing.
+pub async fn check_row_security(client: &Client, tables: &[(String, String)]) -> Result<()> {
+    let (role, filtered) = tables_filtered_by_row_security(client, tables).await?;
+    if filtered.is_empty() {
+        return Ok(());
+    }
+    let names = filtered
+        .iter()
+        .map(|(schema, name)| format!("{schema}.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(SourceError::Config(format!(
+        "row level security hides rows of {names} from role {role:?}: the stream delivers every \
+         change, but the initial load and the reads behind it would leave those rows out. Fix \
+         with either: ALTER ROLE {} BYPASSRLS; or take row level security off the table \
+         (ALTER TABLE ... DISABLE ROW LEVEL SECURITY)",
+        quote_ident(&role)
+    )))
 }
 
 /// Identity of the replication connection from `IDENTIFY_SYSTEM`, checked
@@ -665,6 +657,12 @@ pub fn setup_script(user: &str, tables: &[String], publication: &str, slot: &str
     out.push_str("--    the stream; it does not grant any data access on its own.\n");
     out.push_str(&format!(
         "CREATE ROLE {} WITH LOGIN REPLICATION PASSWORD 'change-me';\n\n",
+        quote_ident(user)
+    ));
+    out.push_str("-- Only where a table below uses row level security: pg2osync has to\n");
+    out.push_str("-- read every row, and refuses to start when a policy would hide some.\n");
+    out.push_str(&format!(
+        "-- ALTER ROLE {} BYPASSRLS;\n\n",
         quote_ident(user)
     ));
 
@@ -2147,6 +2145,10 @@ mod tests {
         assert!(script.contains("wal_level = 'logical'"), "{script}");
         assert!(script.contains("RESTART"), "the step people find last");
         assert!(script.contains("CREATE ROLE \"svc\" WITH LOGIN REPLICATION"));
+        assert!(
+            script.contains("\n-- ALTER ROLE \"svc\" BYPASSRLS;\n"),
+            "offered as a comment, not run for everybody: {script}"
+        );
         assert!(script.contains("GRANT SELECT ON public.users TO \"svc\""));
         assert!(script.contains("CREATE PUBLICATION pg2osync_pub FOR TABLE"));
         assert!(script.contains("max_slot_wal_keep_size"));

@@ -21,6 +21,9 @@ use std::sync::Arc;
 const PAGE: usize = 1000;
 
 pub struct Table {
+    /// Whether row level security may filter the rows compared, as it does
+    /// for what is synced by polling.
+    pub policies_filter_rows: bool,
     pub qualified: String,
     /// The fixed index, or the template each row renders one from. A
     /// template's pattern claims every index it matches, so each of those is
@@ -513,8 +516,13 @@ async fn expected_indices(
         "SELECT {key}::text{selected} FROM {tbl} WHERE {key} = ANY($1::text[]::{array_type}){filter}",
         tbl = qualify(&table.qualified),
     );
-    let rows = client
-        .query(&sql, &[&keys])
+    let read = async {
+        pg2osync_source::tls::begin_row_read(client, table.policies_filter_rows).await?;
+        let rows = client.query(&sql, &[&keys]).await?;
+        pg2osync_source::tls::end_row_read(client).await?;
+        Ok::<_, tokio_postgres::Error>(rows)
+    };
+    let rows = read
         .await
         .with_context(|| format!("cannot read keys of {}", table.qualified))?;
     let rendered = rows

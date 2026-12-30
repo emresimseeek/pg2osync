@@ -104,7 +104,11 @@ GRANT SELECT ON TABLE public.users, public.orders TO pg2osync;
 ```
 
 What this role does **not** hold: no `SUPERUSER`, no `CREATEDB`, no `CREATEROLE`,
-no `CREATE` on the database or schema, and no table ownership.
+no `CREATE` on the database or schema, and no table ownership. If a synced,
+child, junction or aggregate table uses row-level security (RLS), also grant
+`BYPASSRLS` (`ALTER ROLE pg2osync BYPASSRLS;`): pg2osync refuses to start when a
+policy would hide rows from it
+([row-level security](../sources/postgresql.md#row-level-security)).
 
 - `pg_replication_slots`, `pg_publication`, `pg_publication_tables`,
   `pg_publication_rel`, `pg_stats`, `pg_stat_activity`, `pg_control_system()`,
@@ -282,8 +286,8 @@ A slot can be invalidated by `max_slot_wal_keep_size`, PostgreSQL 18's
    version_base = old_base + max(checkpoint_lsn, accepted_slot_lsn, current_wal_lsn, highest_handed_lsn) + 2^44
    ```
 
-   Every PostgreSQL writer encodes its external document version through
-   `VersionBase::encode(lsn) = version_base + lsn` (overflow past `i64::MAX` is
+   Every PostgreSQL writer encodes its external document version as
+   `version_base + lsn` (overflow past the signed 64-bit integer limit is
    a hard error, never an unversioned write). Because the new base is strictly
    above every version from the previous generation, a promoted standby or
    restored backup with a **lower LSN** recovers immediately with no WAL wait.
@@ -313,7 +317,7 @@ A slot can be invalidated by `max_slot_wal_keep_size`, PostgreSQL 18's
    the owned `indices` set is rebuilt from the resolved configuration (keeping
    previously recorded concrete names as a union if any non-glob name cannot
    resolve); during a run it only grows. `run`, `resnapshot`, and `reindex` all
-   wire the same claimer via `attach_writing_sink`. Set `auto_recover_lost_slot = false` under `[source]` to
+   claim target indices the same way before writing. Set `auto_recover_lost_slot = false` under `[source]` to
    stop on invalidated slots for manual inspection instead.
 3. If automatic recovery is disabled, blocked, or the role lacks permission to
    drop or recreate the slot, `pg2osync` halts instead of retrying forever. Run
@@ -337,29 +341,34 @@ A slot can be invalidated by `max_slot_wal_keep_size`, PostgreSQL 18's
 
 ### Upgrading from 2.0.1 and rolling back
 
+See [Updating to 2.1](updating-to-2.1.md) for the complete upgrade checklist.
+
 Fresh installs start at `generation = 0` and `version_base = 0`: document
 versions match 2.0.1 bit-for-bit, no count probe runs, and no sweep runs.
 Upgrades from 2.0.1 with a checkpoint but no `load-manifest-*` document cannot
 prove the initial load completed (2.0.1 deletes per-table progress documents on
 completion), so all configured tables reload once at `generation = 0` with
 versioned writes only (no automatic sweep; existing documents are not deleted)
-and `pending_load_tables` keeps later restarts from bumping the generation or
-reloading again. Neither this reload nor `resnapshot` deletes documents whose
-source row is gone; use `reconcile` to remove stale documents. Let the load
-finish before going back to `2.0.1`.
+and the recorded pending-table list keeps later restarts from bumping the
+generation or reloading again. Neither this reload nor `resnapshot` deletes
+documents whose source row is gone; use `reconcile` to remove stale documents.
+Let the load finish before going back to `2.0.1`.
 **If `stream-state-*` is deleted by hand while target indices are non-empty**,
-`load_state` reads `_meta.pg2osync.version_base` from every configured target
-index via `resolve_indices_with_base`. If any index holds a base `> 0`, it
-starts at `generation = 1`, sets `version_base = max_meta_base + 2^44`, and
-queues every configured table in `sweeps_due` so stale documents are swept. Only
-when no target index carries `_meta.pg2osync.version_base` does it fall back to
-`generation = 0` / `version_base = 0`; any existing document whose version is
-above `version_base + current_server_lsn` then raises a hard 409 error directing
-you to restore metadata or run `pg2osync reindex`.
+startup reads `_meta.pg2osync.version_base` from every configured target index.
+If any index holds a base `> 0`, it starts at `generation = 1`, sets
+`version_base = max_meta_base + 2^44`, and queues every configured table in
+`sweeps_due` so stale documents are swept. Only when no target index carries
+`_meta.pg2osync.version_base` does it fall back to `generation = 0` /
+`version_base = 0`; any existing document whose version is above
+`version_base + current_server_lsn` then raises a hard 409 error directing you
+to restore metadata or run `pg2osync reindex`.
 
 - **Rollback at `generation = 0` (before the first recovery):** supported.
   Stop the new binary, remove configuration keys added after 2.0.1
-  (`auto_recover_lost_slot`, `slot_failover`), and start 2.0.1. Existing
+  (`[source]`: `auto_recover_lost_slot`, `slot_failover`, `poll_overlap_secs`,
+  `lock_timeout_ms`, `statement_timeout_ms`,
+  `maintenance_statement_timeout_ms`, `idle_in_transaction_session_timeout_ms`,
+  `application_name`; `[target]`: `sslrootcert`), and start 2.0.1. Existing
   documents carry raw LSN versions, so 2.0.1 continues syncing cleanly.
 - **Rollback at `generation >= 1` (after a recovery):** requires a **new target
   index** (`pg2osync reindex`). `v2.0.1` has no forward-schema check for

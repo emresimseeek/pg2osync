@@ -125,8 +125,14 @@ pub(crate) async fn alias_pairs(
         "SELECT DISTINCT {selected} FROM {}",
         crate::reconcile::qualify(table)
     );
-    let rows = client
-        .query(&sql, &[])
+    let filtered = cfg.source.sql_session_options().policies_filter_rows;
+    let read = async {
+        pg2osync_source::tls::begin_row_read(&client, filtered).await?;
+        let rows = client.query(&sql, &[]).await?;
+        pg2osync_source::tls::end_row_read(&client).await?;
+        Ok::<_, tokio_postgres::Error>(rows)
+    };
+    let rows = read
         .await
         .with_context(|| format!("cannot read the template's values from {table}"))?;
     let docs = rows
@@ -987,8 +993,14 @@ async fn source_count(
             .unwrap_or_default();
         let sql = format!("SELECT count(*) FROM {}{where_clause}", tbl.table);
         let client = crate::connect_pg(cfg, source_url).await?;
-        let count: i64 = client
-            .query_one(&sql, &[])
+        let filtered = cfg.source.sql_session_options().policies_filter_rows;
+        let read = async {
+            pg2osync_source::tls::begin_row_read(&client, filtered).await?;
+            let row = client.query_one(&sql, &[]).await?;
+            pg2osync_source::tls::end_row_read(&client).await?;
+            Ok::<_, tokio_postgres::Error>(row)
+        };
+        let count: i64 = read
             .await
             .with_context(|| format!("counting {} failed", tbl.table))?
             .get(0);

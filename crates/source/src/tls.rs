@@ -20,6 +20,11 @@ pub struct SqlSessionOptions {
     pub lock_timeout_ms: u64,
     pub statement_timeout_ms: u64,
     pub idle_in_transaction_session_timeout_ms: u64,
+    /// Whether row level security policies may filter what the session reads.
+    /// Off, PostgreSQL answers a read that a policy would filter with error
+    /// 42501, so a row that is hidden is never taken for one that is not there.
+    /// Only a source that reads nothing but `SELECT` results can want it on.
+    pub policies_filter_rows: bool,
 }
 
 impl Default for SqlSessionOptions {
@@ -29,6 +34,7 @@ impl Default for SqlSessionOptions {
             lock_timeout_ms: 5_000,
             statement_timeout_ms: 30_000,
             idle_in_transaction_session_timeout_ms: 60_000,
+            policies_filter_rows: false,
         }
     }
 }
@@ -60,12 +66,16 @@ impl SqlSessionOptions {
     /// Startup `options` string sent to PostgreSQL, overriding server defaults
     /// explicitly (including `0` to disable `statement_timeout` on `COPY`).
     pub fn pg_options(&self) -> String {
-        format!(
+        let mut options = format!(
             "-c lock_timeout={} -c statement_timeout={} -c idle_in_transaction_session_timeout={}",
             self.lock_timeout_ms,
             self.statement_timeout_ms,
             self.idle_in_transaction_session_timeout_ms
-        )
+        );
+        if !self.policies_filter_rows {
+            options.push_str(" -c row_security=off");
+        }
+        options
     }
 }
 
@@ -92,16 +102,94 @@ pub async fn connect(tls: &TlsSettings, url: &str) -> Result<Client> {
 
 /// Connect and spawn the connection task with explicit SQL timeouts and
 /// `application_name`.
+///
+/// A pooler may not take session settings at startup: PgBouncer refuses the
+/// ones it does not track, or with `ignore_startup_parameters` drops them
+/// without a word. The connection is then used without them. Every read of
+/// table rows switches row level security off in its own transaction
+/// ([`begin_row_read`]), so only the timeouts are lost.
 pub async fn connect_with_options(
     tls: &TlsSettings,
     url: &str,
     session: &SqlSessionOptions,
 ) -> Result<Client> {
-    let mut config: tokio_postgres::Config = url
+    let config: tokio_postgres::Config = url
         .parse()
         .map_err(|e| SourceError::Config(format!("invalid connection url: {e}")))?;
-    apply_session_options(&mut config, session);
+    let mut with_options = config.clone();
+    apply_session_options(&mut with_options, session);
 
+    let client = match open(tls, with_options).await {
+        Ok(client) => client,
+        Err(e) if refuses_startup_options(&whole_chain(&e)) => {
+            warn_settings_not_applied("refuses them");
+            let mut plain = config;
+            if plain.get_application_name().is_none() {
+                plain.application_name(&session.application_name);
+            }
+            return open(tls, plain).await;
+        }
+        Err(e) => return Err(e),
+    };
+    if !session.policies_filter_rows {
+        let row_security: String = client
+            .query_one("SELECT current_setting('row_security')", &[])
+            .await
+            .map_err(|e| SourceError::connect("cannot read row_security back", e))?
+            .get(0);
+        if row_security != "off" {
+            warn_settings_not_applied("ignored them");
+        }
+    }
+    Ok(client)
+}
+
+fn refuses_startup_options(message: &str) -> bool {
+    message.contains("unsupported startup parameter")
+}
+
+/// Once per process: a pipeline opens connections all the time.
+fn warn_settings_not_applied(what: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(target: "pg2osync::source",
+            "the SQL connection does not take session settings at startup (the server or a \
+             pooler in front of it {what}): lock_timeout, statement_timeout and \
+             idle_in_transaction_session_timeout are not applied; set them on the role with \
+             ALTER ROLE if you need them. Row level security stays switched off for every read \
+             of table rows");
+    });
+}
+
+/// Open the transaction a read of table rows runs in.
+///
+/// The settings are local to it, so they hold behind a transaction pooler and
+/// are never left on a server session that another client gets next. The idle
+/// timeout is off because a `COPY` that the server has finished sending still
+/// has rows to be handed on.
+pub async fn begin_row_read(
+    client: &Client,
+    policies_filter_rows: bool,
+) -> std::result::Result<(), tokio_postgres::Error> {
+    let row_security = if policies_filter_rows {
+        ""
+    } else {
+        " SET LOCAL row_security = off;"
+    };
+    client
+        .batch_execute(&format!(
+            "BEGIN READ ONLY; SET LOCAL idle_in_transaction_session_timeout = 0;{row_security}"
+        ))
+        .await
+}
+
+/// Close what [`begin_row_read`] opened. A read that failed leaves its
+/// connection to be dropped instead.
+pub async fn end_row_read(client: &Client) -> std::result::Result<(), tokio_postgres::Error> {
+    client.batch_execute("COMMIT").await
+}
+
+async fn open(tls: &TlsSettings, mut config: tokio_postgres::Config) -> Result<Client> {
     if tls.mode == SslMode::Disable {
         let (client, connection) = config
             .connect(tokio_postgres::NoTls)
@@ -274,16 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pooler_that_refuses_startup_options_is_recognised() {
+        assert!(refuses_startup_options(
+            "connection failed: db error: FATAL: unsupported startup parameter in options: \
+             row_security"
+        ));
+        assert!(!refuses_startup_options(
+            "connection failed: db error: FATAL: password authentication failed for user \"p\""
+        ));
+    }
+
+    #[test]
     fn session_options_set_timeouts_and_disable_statement_timeout_for_copy() {
         let opts = SqlSessionOptions::default().with_application_name("pg2osync:orders");
         assert_eq!(opts.application_name, "pg2osync:orders");
         assert_eq!(
             opts.pg_options(),
-            "-c lock_timeout=5000 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000"
+            "-c lock_timeout=5000 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c row_security=off"
         );
         assert_eq!(
             opts.clone().for_copy().pg_options(),
-            "-c lock_timeout=5000 -c statement_timeout=0 -c idle_in_transaction_session_timeout=60000"
+            "-c lock_timeout=5000 -c statement_timeout=0 -c idle_in_transaction_session_timeout=60000 -c row_security=off"
         );
 
         let mut cfg: tokio_postgres::Config = "postgres://u:p@h/db?options=-c%20search_path=app"

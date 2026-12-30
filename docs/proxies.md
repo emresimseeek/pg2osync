@@ -1,9 +1,9 @@
 # Proxies and connection poolers
 
 pg2osync opens two kinds of connection to the source. Which of them a proxy can
-carry follows from the wire protocols, not from a test: nothing here has been
-run against a proxy, and CI does not run one. A "yes" below means the protocol
-does not forbid it.
+carry follows from the wire protocols; only the PostgreSQL SQL connection through
+PgBouncer has been run ([below](#pgbouncer-and-session-settings)), and CI runs no
+proxy. Elsewhere a "yes" means the protocol does not forbid it.
 
 | | PostgreSQL | MySQL / MariaDB |
 |---|---|---|
@@ -70,6 +70,27 @@ ports, a reader endpoint — must stay out of this connection's path. An RDS
 Proxy default endpoint is fine on that count: a proxy "can associate only with
 the writer DB instance, not a read replica" ([limitations](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy.html#rds-proxy.limitations)).
 
+## PgBouncer and session settings
+
+On PostgreSQL pg2osync asks for `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout` and `row_security = off` in the `options`
+startup parameter. PgBouncer refuses them (`unsupported startup parameter in
+options: lock_timeout`), and with `options` in `ignore_startup_parameters` it
+drops them without a word. Either way pg2osync carries on and warns once:
+
+- Row-level security stays off for every read of table rows, because each one
+  runs in a transaction that begins with `SET LOCAL row_security = off`.
+  Nothing is set on the session, so another client of the pool gets the server
+  connection as it was.
+- The three timeouts are not applied. Set them on the role if you want them:
+  `ALTER ROLE pg2osync SET lock_timeout = '5s';`.
+
+Run with PgBouncer 1.26.2 and 1.21.0 in front of PostgreSQL 17, in session and
+transaction mode with otherwise default settings, and with
+`ignore_startup_parameters`: `validate`, the initial load with a second-level
+child, a streamed child re-read, `reconcile`, and the halt on a policy added
+while running. One pipeline, not a load test.
+
 ## Summary
 
 | Proxy | Stream connection | SQL connection |
@@ -84,9 +105,9 @@ the writer DB instance, not a read replica" ([limitations](https://docs.aws.amaz
 
 ## What pg2osync does not do
 
-Nothing proxy-specific: it does not detect a proxy, set pooler parameters, or
-pin anything itself, and no test runs against one — `dev/e2e-test.sh` and
-`dev/failover-probe.sh` dial the database directly. A proxy restart is a
+It does not set pooler parameters or pin anything itself, and no test in the
+repository runs against a proxy — `dev/e2e-test.sh` and `dev/failover-probe.sh`
+dial the database directly. A proxy restart is a
 dropped stream like any other: the pipeline is rebuilt from the last checkpoint
 with backoff, up to `[source] reconnect_max` attempts
 ([operations](operations.md#what-retries-and-what-does-not)); the slot on

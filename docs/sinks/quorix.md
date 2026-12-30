@@ -9,7 +9,7 @@ separate sink kind or flag is needed.
 
 | Component | Version | Covered by |
 |---|---|---|
-| Quorix | `1.1.0` | nightly (`compat-quorix`, full `dev/e2e-test.sh` suite) |
+| Quorix | `1.2.1` | nightly (`compat-quorix`, full `dev/e2e-test.sh` suite) |
 
 See [Compatibility](../compatibility.md) for the full matrix.
 
@@ -51,7 +51,7 @@ services:
       retries: 20
 
   quorix:
-    image: ghcr.io/emresimseeek/quorix:1.1.0@sha256:082ced632472bfcf9a7a7d4133943f03584e5637a07c29eb5dbe139ec7748fe9
+    image: ghcr.io/emresimseeek/quorix:1.2.1@sha256:8eff60680a4caa39a8e61e2e24028c6f6e07f57c1f805ab48c935443b81330da
     ports: ["127.0.0.1:19200:9200"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/quorix", "health"]

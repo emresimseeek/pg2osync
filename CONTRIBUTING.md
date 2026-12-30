@@ -79,7 +79,7 @@ OpenSearch`, `e2e MySQL to OpenSearch`, `e2e several sources in one process`
 health and isolation are proved), the container
 image build, the helm
 lints, the book (`docs.yml`), your pull request title (`pr-title.yml`),
-`cargo audit` when a Cargo file moved, and the eight compatibility cells when
+`cargo audit` when a Cargo file moved, and the ten compatibility cells when
 CI would run them — that is, when you touched `.github/workflows/compat.yml`,
 `dev/e2e-*.sh`, a sink, the `Sink` contract, the operator or the `Dockerfile`.
 `--matrix` runs those cells anyway; `--no-matrix` skips

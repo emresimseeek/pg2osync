@@ -622,11 +622,11 @@ advances it during the load, on MySQL because the binlog coordinate is read
 before the first chunk. Anything a chunk missed or read stale is still in the
 log and replays onto an idempotent write. Two conditions that argument rests on: writes are
 whole-document upserts keyed by the row's primary key, and an update whose
-unchanged TOASTed columns arrive as markers is completed from the stored
-document — without that, a replayed update would erase a value a range read
-correctly. A completed value is copied as it is stored, already transformed,
-and is not put through the transforms again: a hash of a hash would drift from
-what a fresh write of the same row produces.
+unchanged TOASTed columns arrive as markers is completed from PostgreSQL after
+the transaction is visible (before #297 it read the stored document back, which
+could write `null` or a stale value when the document was absent or replaced).
+A completed value is read raw before transforms and renames, so it runs
+through the same shaping rules as an insert.
 
 **The table is cut the way the storage engine reads it.** PostgreSQL's heap
 order says nothing about the key, so ranges are sampled in advance and read
@@ -811,8 +811,9 @@ over rows at ~1,050,000 a second, while the whole pipeline ran at 43,000 and
 spent 63% of its wall clock idle. The target was the reason — one bulk request
 open at a time tops out near 52,000 documents a second, and its size makes no
 difference at all (50,500 at 500 documents a request, 52,100 at 20,000), while
-four requests open at once reach 114,000. Refresh and replicas are already
-suspended for the load, so concurrency was the only variable left.
+four requests open at once reach 114,000. At the time of that measurement
+refresh and replicas were suspended for the load (removed in #315), so
+concurrency was the only variable left.
 
 Opening more requests is therefore the whole change, and it delivers: 43,000
 rows a second at one, 67,000 at two, 87,000 at four, 96,000 at eight. The
@@ -925,7 +926,7 @@ row, key or file wherever that target keeps its checkpoint — and refreshes it
 every five seconds with a counter that rises on every refresh, a token of its
 own process, the interval it refreshes at, and the instance and time for a
 human to read. `reindex` and `switch-alias` read it, wait two of its intervals
-and a margin (twelve seconds by default), and read it again: any change —
+and a margin (eighteen seconds by default), and read it again: any change —
 appearing, a different process, a higher counter — is a pipeline that is
 alive, and they refuse naming the stream and the instance. `reindex` does this
 before the load and again right before the switch, where it also refuses a

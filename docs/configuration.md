@@ -62,6 +62,9 @@ startup. Secrets never appear in logs or error messages.
 | `idle_in_transaction_session_timeout_ms` | `60000` | PostgreSQL SQL connections: `idle_in_transaction_session_timeout` in ms (`0` disables) |
 | `application_name` | `"pg2osync"` or `"pg2osync:<name>"` | PostgreSQL `application_name` visible in `pg_stat_activity` |
 
+A pooler may not take the three timeouts at startup: see
+[PgBouncer and session settings](proxies.md#pgbouncer-and-session-settings).
+
 URL formats:
 
 ```
@@ -125,6 +128,9 @@ For managed PostgreSQL instances where logical replication cannot be enabled.
 It re-reads rows whose timestamp column advanced since the last cycle.
 
 - **Deletes are invisible.** There is no log to read them from.
+- Row-level security policies filter what is synced, as a view would; with
+  logical replication they refuse the start instead
+  ([row-level security](sources/postgresql.md#row-level-security)).
 - Requires a monotonically increasing timestamp column per table.
 - Each start re-runs the initial load: there is no position to resume from, and
   re-indexing is harmless under idempotent writes. Existing WAL checkpoints are
@@ -195,7 +201,7 @@ One section per table. `<key>` is the index name when `index` is omitted.
 | Option | Description |
 |---|---|
 | `table` | **Required.** `schema.table` for PostgreSQL, `database.table` for MySQL |
-| `index` | Target index or collection; lowercase `[a-z0-9_-]`, not starting with `_` or `.`; several sections may name the same one, see [Sharing an index](#sharing-an-index); may contain `{column}` placeholders, see [Per-row indices](#per-row-indices) |
+| `index` | Target index; lowercase `[a-z0-9_-]`, not starting with `_` or `.`; several sections may name the same one, see [Sharing an index](#sharing-an-index); may contain `{column}` placeholders, see [Per-row indices](#per-row-indices) |
 | `alias` | With a templated `index` only: the alias each rendered index carries, e.g. `{tenant}-events-live`; see [Aliases for per-row indices](#aliases-for-per-row-indices) |
 | `primary_key` | Overrides key detection; also the join column for nested children; contradicts `append_only` |
 | `append_only` | The table has no key and only ever gains rows; documents are filed under a content hash, see [Append-only tables](#append-only-tables) |
@@ -210,10 +216,11 @@ One section per table. `<key>` is the index name when `index` is omitted.
 | `where` | Restricted SQL predicate deciding which rows are indexed, e.g. `status = 'active' AND deleted_at IS NULL`; see [Row filters](#row-filters) |
 | `poll_column` | Poll mode: overrides `[source] poll_column` for this table |
 | `soft_delete` | SQL predicate marking a row as deleted, e.g. `deleted_at IS NOT NULL` |
-| `mapping_file` | JSON mapping to create the index with, see below; for a `postgres` target the `.sql` file that creates the table, and required there |
-| `pipeline` | Ingest pipeline the target runs on every document of this section, e.g. `"embed-products"`; OpenSearch and Elasticsearch only, see [Ingest pipelines](#ingest-pipelines) |
-| `routing` | Column whose value decides the shard this section's documents live on, e.g. `"tenant_id"`; OpenSearch and Elasticsearch only, see [Routing](#routing) |
+| `mapping_file` | JSON mapping to create the index with, see below |
+| `pipeline` | Ingest pipeline the target runs on every document of this section, e.g. `"embed-products"`; see [Ingest pipelines](#ingest-pipelines) |
+| `routing` | Column whose value decides the shard this section's documents live on, e.g. `"tenant_id"`; OpenSearch, Quorix and Elasticsearch only, see [Routing](#routing) |
 | `children` | Nested child collections, see below |
+| `aggregates` | Count derived from a child table (`op = "count"`), kept live; see [Aggregates](#aggregates) |
 
 Projection and transforms apply to every path — initial load, live streaming and
 poll mode — so an excluded column never reaches the target. The primary key is
@@ -412,8 +419,9 @@ and the document is then in the old index.
   partway, and running `reconcile --delete` again finishes it.
 - **`switch-alias` and `reindex` need the section's `alias`,** below.
   `resnapshot` works without it.
-- **Bulk-load settings are not relaxed** for a templated index. An index
-  created during the initial load takes the target's defaults.
+- **`number_of_replicas` and `refresh_interval` are never modified** for any
+  index, templated or fixed. An index created during the initial load takes
+  the target's defaults (or the mapping's `settings`).
 
 #### Aliases for per-row indices
 
@@ -1711,7 +1719,7 @@ see [Fanned elements as join parents](#fanned-elements-as-join-parents). Each do
 in the shape the target expects, `"customer"` on a parent and
 `{"name": "order", "parent": "customer-1"}` on a child. It is written after
 projection and renames, like a constant, so nothing can strip it or move a
-document to another shard. OpenSearch and Elasticsearch only.
+document to another shard. OpenSearch, Quorix and Elasticsearch only.
 
 - **The mapping lives on the parent, and only there.** A join pair is two
   sections and one index; the parent's `mapping_file` creates it and has to
@@ -1997,13 +2005,26 @@ says what that means for an existing query. Omitted below for brevity.
 pg2osync_events_total{type="row|truncate|join_cascade"}   # join_cascade: a batch that removed a deleted parent's children
 pg2osync_batches_flushed
 pg2osync_toast_readbacks_total                  # source rows read to complete TOASTed columns
+pg2osync_waiting_for_commit                     # 1 while waiting for a decoded commit to become visible
 pg2osync_sink_errors_total
+pg2osync_sink_auth_errors_total                 # HTTP 401/403 from the target
+pg2osync_sink_auth_failed                       # 1 while target authentication/authorization is failing
+pg2osync_recovery_incomplete                    # 1 while a stale-document sweep is blocked or cannot run
+pg2osync_lease_state                            # 0=pending, 1=held, 2=fenced, 3=lost
+pg2osync_lease_waiting                          # 1 while waiting for another pipeline's lease to stop moving
 pg2osync_rejected_total                         # documents the target refused, quarantined instead of written
 pg2osync_transform_unconverted_total            # values a transform could not convert, indexed as they were
 pg2osync_schema_drift_total{table="schema.table"}  # a table changed shape; the index keeps the old one until rebuilt
+pg2osync_config_reloads_total{result="applied|invalid|refused|failed"}
 pg2osync_reconnects_total
 pg2osync_source_connected                       # 1 while the source is streaming, 0 while reconnecting
 pg2osync_source_state{state="starting|loading|streaming|reconnecting|halted|stopped"}   # exactly one 1 per source
+pg2osync_slot_retained_bytes{slot="..."}        # WAL bytes pinned by restart_lsn (PostgreSQL)
+pg2osync_slot_confirmed_lag_bytes{slot="..."}   # WAL bytes between head and confirmed_flush_lsn (PostgreSQL)
+pg2osync_slot_safe_wal_size_bytes{slot="..."}   # absent when max_slot_wal_keep_size is unlimited
+pg2osync_slot_wal_status{slot="...",status="reserved|extended|unreserved|lost"}
+pg2osync_slot_lost{slot="..."}                  # 1 when wal_status='lost' or invalidation_reason is set
+pg2osync_slot_active{slot="..."}                # 1 while something is streaming the slot
 pg2osync_latency_ms{quantile="0.5|0.9|0.99"}   # source commit to indexed
 pg2osync_latency_ms_count
 pg2osync_position_current                       # highest position received

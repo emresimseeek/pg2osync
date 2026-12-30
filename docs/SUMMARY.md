@@ -24,6 +24,7 @@
 
 # Guides
 
+- [Updating to 2.1](guides/updating-to-2.1.md)
 - [Migrating from Logstash](guides/migrating-from-logstash.md)
 - [Setting up a managed PostgreSQL](guides/managed-postgres.md)
 - [PostgreSQL that you run yourself](guides/self-hosted-postgres.md)

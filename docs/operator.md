@@ -128,7 +128,8 @@ sets `[target] sslrootcert` in each rendered entry unless that entry sets
 **Upgrade order:** apply the CRD, upgrade the operator, upgrade the pipeline
 image, and only then set `spec.targetCa`. A `2.0.1` pipeline binary rejects
 `sslrootcert` under `[target]` because `TargetConfig` uses `deny_unknown_fields`
-(`unknown field \`sslrootcert\`, expected one of ...`).
+(`unknown field \`sslrootcert\`, expected one of ...`). See
+[Updating to 2.1](guides/updating-to-2.1.md) for the full upgrade checklist.
 
 - **ConfigMap (`configMapName`):** in `restart` mode the operator watches the
   ConfigMap and writes the SHA-256 digest of that key into `checksum/target-ca`,

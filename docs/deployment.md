@@ -327,7 +327,9 @@ stays out of the Service endpoints while it is starting, failing or shutting
 down, so a Prometheus scrape or a `port-forward` never resolves to a socket
 nobody is listening on, and a rollout does not report itself complete until the
 new pod answers. Set `probes.readiness.enabled: false` if you would rather the
-endpoint exist unconditionally.
+endpoint exist unconditionally. For strict readiness (returns `200` only while
+`streaming` with a healthy slot, sink auth and lease), use `/readyz` or
+`/readyz/<name>` — see [Health](operations.md#health).
 
 ### PodDisruptionBudget
 
@@ -739,6 +741,10 @@ WantedBy=multi-user.target
 ## Upgrades and rollbacks
 
 ### Upgrading from or rolling back to 2.0.1
+
+For the full upgrade checklist, removed targets, repair steps for earlier bugs,
+RLS and MySQL privilege changes, index settings, PostgreSQL 17+ failover slots
+and rollback rules, see [Updating to 2.1](guides/updating-to-2.1.md).
 
 Stop the old process first (scale to `0` replicas before starting the other
 version). No `2.0.1` instance may run alongside a newer instance: release

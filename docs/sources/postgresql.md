@@ -1,7 +1,8 @@
 # PostgreSQL source
 
 pg2osync's primary source. Uses **logical replication** (pgoutput protocol)
-for real-time change capture with a consistent-snapshot backfill.
+for real-time change capture with a chunked initial load running beside the
+stream.
 
 ## Requirements
 
@@ -14,6 +15,8 @@ for real-time change capture with a consistent-snapshot backfill.
   - `REPLICATION` privilege (or superuser)
   - `SELECT` on all synced tables (used by backfill and child queries)
   - schema usage rights
+  - `BYPASSRLS` where a synced, child, junction or aggregate table uses
+    [row-level security](#row-level-security)
 
 `pg2osync setup-sql -c pg2osync.toml` prints the whole script for your config —
 role, grants, publication, the `wal_level` change and the restart it needs — so
@@ -159,9 +162,29 @@ precision; `transform = "number"` converts it if you accept float precision
 
 TOASTed columns (very large values) that an UPDATE did not modify arrive as
 markers rather than values. pg2osync completes them from the old tuple when the
-table has `REPLICA IDENTITY FULL`, and otherwise reads the previously indexed
-document back from the target — so the document is never written with a hole in
-it.
+table has `REPLICA IDENTITY FULL`, and otherwise reads the needed raw columns
+back from PostgreSQL inside `BEGIN READ ONLY; SET LOCAL row_security = off;`
+after the transaction is visible — never from the target — so the document is
+never written with a hole or a stale value in it.
+
+## Row-level security
+
+The stream carries every change whatever the policies say, but the initial load,
+`resnapshot`, `reconcile`, `reindex` and the reads of children, aggregates and
+unchanged TOAST values are ordinary queries that policies filter. pg2osync
+therefore has to see every row:
+
+- With logical replication it refuses to start when a policy would hide rows of
+  a synced, child, junction or aggregate table from its role, and names the
+  tables. Either give the role `BYPASSRLS` or disable row-level security on
+  them. Superusers, and owners of a table without `FORCE ROW LEVEL SECURITY`,
+  are not filtered. `REPLICA IDENTITY FULL` makes no difference.
+- Its SQL sessions run with `row_security = off`, so a policy added while it
+  runs cannot filter anything: the next read it would filter fails with error
+  `42501`, the source halts, and nothing is deleted or left out.
+- [Poll mode](#poll-mode-fallback) sends only what a `SELECT` returns, so
+  policies narrow what is synced, as a view would: startup warns, and
+  `reconcile` counts a row the role cannot see as gone.
 
 ## Poll mode (fallback)
 
@@ -251,3 +274,8 @@ the database disk. Operational rules:
   `pg2osync status` for manual `pg2osync reindex`.
 - Running your own PostgreSQL 17 or 18? See
   [PostgreSQL that you run yourself](../guides/self-hosted-postgres.md).
+- On PostgreSQL 17+, `[source] slot_failover = true` sets `failover = true`
+  when creating or recreating the logical replication slot; when unset, new
+  slots get `failover = false` and recreating an invalidated slot preserves its
+  previous value. Set `auto_recover_lost_slot = false` to stop on invalidated
+  slots instead of recreating them automatically.

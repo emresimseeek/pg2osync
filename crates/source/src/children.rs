@@ -872,8 +872,8 @@ fn classify_toast_query_error(
             ToastErrorClass::PermanentAuth => {
                 return SourceError::Config(format!(
                     "{schema}.{table}: TOAST source read-back authentication/permission error \
-                     ({code}): {}. Check role credentials, SELECT privileges, BYPASSRLS (or \
-                     REPLICA IDENTITY FULL if row-level security is enabled)",
+                     ({code}): {}. Check role credentials, SELECT privileges and, where the \
+                     table has row level security, BYPASSRLS",
                     db.message()
                 ));
             }
@@ -1011,9 +1011,8 @@ async fn lock_and_verify_relation_oid(
 }
 
 /// Begin a `BEGIN READ ONLY` transaction verified against `expected_server` and
-/// transaction visibility of `txn_xid`. When `disable_rls` is true, sets
-/// `LOCAL row_security = off` so hidden rows error (`42501`) instead of looking
-/// absent. Leaves the transaction open; caller must close it via
+/// transaction visibility of `txn_xid`, with `LOCAL row_security = off` so
+/// hidden rows error (`42501`) instead of looking absent. Leaves the transaction open; caller must close it via
 /// [`finish_read_tx`]. Waiting for `txn_xid` visibility never burns reconnect
 /// attempts and exits cleanly on `shutdown`.
 #[allow(clippy::too_many_arguments)]
@@ -1024,7 +1023,6 @@ pub(crate) async fn begin_verified_read_tx(
     cache: &mut ToastTableCache,
     expected_server: Option<&crate::catalog::ExpectedReadServer>,
     txn_xid: Option<u32>,
-    disable_rls: bool,
     shutdown: &tokio::sync::watch::Receiver<bool>,
     waiting_gauge: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<ReadTxStart> {
@@ -1032,11 +1030,7 @@ pub(crate) async fn begin_verified_read_tx(
         Some(xid) if xid >= 3 => cache.is_pg13_plus(client).await?,
         _ => true,
     };
-    let begin_sql = if disable_rls {
-        "BEGIN READ ONLY; SET LOCAL row_security = off;"
-    } else {
-        "BEGIN READ ONLY;"
-    };
+    let begin_sql = "BEGIN READ ONLY; SET LOCAL row_security = off;";
     let mut waiter = VisibilityWaiter::new(
         fallback_schema,
         fallback_table,
@@ -1132,7 +1126,6 @@ async fn begin_verified_toast_tx(
         cache,
         expected_server,
         txn_xid,
-        true,
         shutdown,
         waiting_gauge,
     )
