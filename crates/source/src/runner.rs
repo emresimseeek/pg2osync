@@ -233,19 +233,22 @@ impl WalSource {
         // `connect()` only spawns the worker; wait until PostgreSQL accepts
         // START_REPLICATION before reporting the stream as connected so failed
         // auth or slot errors never reset the reconnect failure streak.
-        let started =
-            wait_for_replication_start(client.wait_started(), self.cfg.on_connected.as_ref(), &shutdown)
-                .await
-                .map_err(|e| {
-                    if SourceError::is_pg_slot_lost_error(&e) {
-                        SourceError::SlotLost(format!(
-                            "replication slot {:?} was invalidated and can no longer be read: {e}",
-                            self.cfg.slot_name
-                        ))
-                    } else {
-                        SourceError::connect("replication start failed", e)
-                    }
-                })?;
+        let started = wait_for_replication_start(
+            client.wait_started(),
+            self.cfg.on_connected.as_ref(),
+            &shutdown,
+        )
+        .await
+        .map_err(|e| {
+            if SourceError::is_pg_slot_lost_error(&e) {
+                SourceError::SlotLost(format!(
+                    "replication slot {:?} was invalidated and can no longer be read: {e}",
+                    self.cfg.slot_name
+                ))
+            } else {
+                SourceError::connect("replication start failed", e)
+            }
+        })?;
         if !started {
             tracing::info!(target: "pg2osync::source", "shutdown requested");
             client.shutdown().await.ok();
@@ -1628,15 +1631,13 @@ mod tests {
         let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<std::result::Result<(), &str>>();
         let handle = tokio::spawn(async move {
-            wait_for_replication_start(
-                async { start_rx.await.unwrap() },
-                Some(&tx),
-                &shut_rx,
-            )
-            .await
+            wait_for_replication_start(async { start_rx.await.unwrap() }, Some(&tx), &shut_rx).await
         });
         tokio::task::yield_now().await;
-        assert!(!*rx.borrow(), "must stay false until START_REPLICATION is accepted");
+        assert!(
+            !*rx.borrow(),
+            "must stay false until START_REPLICATION is accepted"
+        );
         start_tx.send(Ok(())).unwrap();
         assert_eq!(handle.await.unwrap(), Ok(true));
         assert!(*rx.borrow(), "must turn true once accepted");
@@ -1651,6 +1652,9 @@ mod tests {
         )
         .await;
         assert_eq!(err, Err("authentication failed"));
-        assert!(!*rx2.borrow(), "refused handshake must never signal connected");
+        assert!(
+            !*rx2.borrow(),
+            "refused handshake must never signal connected"
+        );
     }
 }

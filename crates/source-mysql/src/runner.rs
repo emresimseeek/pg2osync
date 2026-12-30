@@ -207,8 +207,9 @@ impl MySqlSource {
                 pkt = conn.read_packet() => pkt.connect_ctx(|| "binlog stream failed".into())?,
                 _ = wait_shutdown(&shutdown) => return Ok(()),
             };
-            let Some(h) = signal_on_first_binlog_packet(
+            let Some((h, body)) = signal_on_first_binlog_packet(
                 &pkt,
+                checksum_len,
                 &mut signalled_connected,
                 self.cfg.on_connected.as_ref(),
             )?
@@ -216,7 +217,6 @@ impl MySqlSource {
                 continue;
             };
             let ev = &pkt[1..];
-            let body = event_body(ev, h.event_type, checksum_len)?;
             let end_pos = match h.event_type {
                 // Reports where the stream is without being part of it, and is
                 // not in the file at all — so its size must never be counted.
@@ -860,19 +860,24 @@ async fn flush_pending(
 
 /// The event between its 19-byte header and the checksum the server appends.
 ///
-/// Check one binlog dump packet and signal `on_connected` only on the first
-/// valid non-error event header. Writing COM_BINLOG_DUMP alone does not prove
-/// the server accepted it: ERR packets arrive afterwards.
-fn signal_on_first_binlog_packet(
-    pkt: &[u8],
+/// Validate one binlog dump packet (OK marker, header, event size, and body
+/// past the checksum) before signalling `on_connected` on the first valid
+/// event. Writing COM_BINLOG_DUMP alone does not prove the server accepted it:
+/// ERR packets arrive afterwards, and a malformed header is not a live stream.
+fn signal_on_first_binlog_packet<'a>(
+    pkt: &'a [u8],
+    checksum_len: usize,
     signalled: &mut bool,
     on_connected: Option<&tokio::sync::watch::Sender<bool>>,
-) -> Result<Option<binlog::EventHeader>> {
+) -> Result<Option<(binlog::EventHeader, &'a [u8])>> {
     if pkt.first() == Some(&0xFF) {
         return Err(MySqlError::protocol(format!(
             "server error: {}",
             String::from_utf8_lossy(pkt.get(9..).unwrap_or(&[]))
         )));
+    }
+    if pkt.first() != Some(&0x00) {
+        return Ok(None);
     }
     let Some(ev) = pkt.get(1..) else {
         return Ok(None);
@@ -880,13 +885,22 @@ fn signal_on_first_binlog_packet(
     let Some(header) = binlog::parse_header(ev) else {
         return Ok(None);
     };
+    let size = header.event_size as usize;
+    if size < binlog::HEADER_LEN || ev.len() < size {
+        return Err(MySqlError::protocol(format!(
+            "binlog event type {} declares event_size {size}, but packet has {} bytes",
+            header.event_type,
+            ev.len()
+        )));
+    }
+    let body = event_body(ev, header.event_type, checksum_len)?;
     if !*signalled {
         *signalled = true;
         if let Some(tx) = on_connected {
             let _ = tx.send(true);
         }
     }
-    Ok(Some(header))
+    Ok(Some((header, body)))
 }
 
 /// The header alone says nothing about the checksum, so an event can parse a
@@ -1348,9 +1362,19 @@ mod tests {
     fn on_connected_waits_for_first_valid_binlog_packet_and_ignores_err() {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut signalled = false;
+        // Non-OK marker (EOF) keeps on_connected false.
+        let mut eof_pkt = vec![0xFE];
+        eof_pkt.extend_from_slice(&[0u8; binlog::HEADER_LEN + 4]);
+        assert!(
+            signal_on_first_binlog_packet(&eof_pkt, 4, &mut signalled, Some(&tx))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!*rx.borrow());
+
         // Truncated/non-event packet keeps on_connected false.
         assert!(
-            signal_on_first_binlog_packet(&[0x00, 0x01], &mut signalled, Some(&tx))
+            signal_on_first_binlog_packet(&[0x00, 0x01], 4, &mut signalled, Some(&tx))
                 .unwrap()
                 .is_none()
         );
@@ -1359,7 +1383,7 @@ mod tests {
         // ERR packet from the server after COM_BINLOG_DUMP fails without signalling.
         let mut err_pkt = vec![0xFF, 0xD4, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0'];
         err_pkt.extend_from_slice(b"Could not find first log file");
-        let err = signal_on_first_binlog_packet(&err_pkt, &mut signalled, Some(&tx))
+        let err = signal_on_first_binlog_packet(&err_pkt, 4, &mut signalled, Some(&tx))
             .err()
             .expect("ERR packet must fail");
         assert!(
@@ -1368,15 +1392,36 @@ mod tests {
         );
         assert!(!*rx.borrow());
 
-        // First valid OK + 19-byte binlog header flips on_connected to true.
-        let mut ok_pkt = vec![0x00];
-        ok_pkt.extend_from_slice(&[0u8; binlog::HEADER_LEN]);
-        ok_pkt[5] = binlog::T_HEARTBEAT;
+        // 19-byte header with event_size = 0 fails without signalling.
+        let mut zero_size = vec![0x00];
+        zero_size.extend_from_slice(&[0u8; binlog::HEADER_LEN]);
+        zero_size[5] = binlog::T_HEARTBEAT;
         assert!(
-            signal_on_first_binlog_packet(&ok_pkt, &mut signalled, Some(&tx))
-                .unwrap()
-                .is_some()
+            signal_on_first_binlog_packet(&zero_size, 4, &mut signalled, Some(&tx)).is_err(),
+            "event_size=0 must be rejected"
         );
+        assert!(!*rx.borrow());
+
+        // Header declaring 23 bytes without trailing checksum bytes fails without signalling.
+        let mut short_body = vec![0x00];
+        short_body.extend_from_slice(&[0u8; binlog::HEADER_LEN]);
+        short_body[5] = binlog::T_HEARTBEAT;
+        short_body[10..14].copy_from_slice(&23u32.to_le_bytes());
+        assert!(
+            signal_on_first_binlog_packet(&short_body, 4, &mut signalled, Some(&tx)).is_err(),
+            "truncated event body must be rejected"
+        );
+        assert!(!*rx.borrow());
+
+        // Valid OK + 19-byte header (event_size=23) + 4-byte checksum flips on_connected to true.
+        let mut ok_pkt = short_body;
+        ok_pkt.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let (hdr, body) = signal_on_first_binlog_packet(&ok_pkt, 4, &mut signalled, Some(&tx))
+            .unwrap()
+            .expect("valid heartbeat packet must be accepted");
+        assert_eq!(hdr.event_type, binlog::T_HEARTBEAT);
+        assert_eq!(hdr.event_size, 23);
+        assert!(body.is_empty());
         assert!(*rx.borrow());
         assert!(signalled);
     }
