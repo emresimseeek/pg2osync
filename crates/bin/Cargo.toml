@@ -15,6 +15,7 @@ name = "pg2osync"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "=0.23.1"
 pg2osync-core = { path = "../core" }
 pg2osync-source = { path = "../source" }
 pg2osync-source-mysql = { path = "../source-mysql" }

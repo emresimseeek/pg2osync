@@ -2015,7 +2015,7 @@ stop_sync
 pg "DELETE FROM evrc_probe WHERE id = 2;" > /dev/null
 # the stray: row 1 is live and renders e2e-evrc-acme, but a copy of it sits in
 # tenant B's index under the same id
-curl -s -XPUT "$OS/e2e-evrc-globex/_doc/1" -H 'Content-Type: application/json' \
+curl -s -XPUT "$OS/e2e-evrc-globex/_doc/$(rc_id 1 acme)" -H 'Content-Type: application/json' \
   -d '{"id":1,"tenant":"acme"}' > /dev/null
 # a hand-made index the pattern claims, with nothing in it: listed, not removed
 curl -s -XPUT "$OS/e2e-evrc-empty" > /dev/null
@@ -2027,7 +2027,7 @@ else
   bad "reconcile did not report exactly the orphan in tenant A's index: $out"
 fi
 if grep -q "e2e-evrc-globex: 2 document(s) scanned, 0 found with no row in public.evrc_probe, 1 found whose row belongs in another index" <<< "$out" \
-  && grep -q "1 (its row belongs in e2e-evrc-acme)" <<< "$out"; then
+  && grep -q "id=1,tenant=acme (its row belongs in e2e-evrc-acme)" <<< "$out"; then
   ok "reconcile names the stray in tenant B's index and where its row belongs"
 else
   bad "reconcile did not report exactly the stray in tenant B's index: $out"
@@ -2038,11 +2038,11 @@ else
   bad "reconcile did not report the empty index: $out"
 fi
 check "reporting alone deleted nothing" \
-  "$(os_status e2e-evrc-acme "$(rc_id 2 acme)")/$(os_status e2e-evrc-globex 1)" "200/200"
+  "$(os_status e2e-evrc-acme "$(rc_id 2 acme)")/$(os_status e2e-evrc-globex "$(rc_id 1 acme)")" "200/200"
 $BIN reconcile -c "$RCCONFIG" --delete > /dev/null
 refresh
 check "reconcile --delete removed the orphan" "$(os_status e2e-evrc-acme "$(rc_id 2 acme)")" "404"
-check "reconcile --delete removed the stray from the index it was found in" "$(os_status e2e-evrc-globex 1)" "404"
+check "reconcile --delete removed the stray from the index it was found in" "$(os_status e2e-evrc-globex "$(rc_id 1 acme)")" "404"
 check "and left the real documents alone" \
   "$(os_status e2e-evrc-acme "$(rc_id 1 acme)")/$(os_status e2e-evrc-acme "$(rc_id 3 acme)")/$(os_status e2e-evrc-globex "$(rc_id 3 globex)")" "200/200/200"
 check "the empty index is still there" \
@@ -4626,6 +4626,14 @@ check "with that column whole" \
 check "and no checkpoint has happened since" \
   "$(promo_sql "$PROMO_STANDBY" "SELECT timeline_id FROM pg_control_checkpoint()")" "1"
 stop_sync
+
+say "reconcile with every kind of key, under every kind of mapping"
+if PG2OSYNC_BIN=$BIN OS_URL=$OS TARGET_FLAVOR=$TARGET_FLAVOR PG_CONTAINER=$PG_CONTAINER PG_PORT=$PG_PORT \
+  E2E_PORT_BASE=$PORT_BASE E2E_LOG=${LOG%.log}-reconcile-keys.log python3 -I dev/e2e-reconcile-keys.py; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+fi
 
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
