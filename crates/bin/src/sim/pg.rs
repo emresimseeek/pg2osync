@@ -454,12 +454,28 @@ impl Pg {
 pub(crate) struct Server {
     world: Arc<World>,
     timeline: u64,
+    /// The connection answers nothing any more, and does not close.
+    silent: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
     pub(crate) fn connect(world: Arc<World>) -> Self {
         let timeline = world.pg.lock().unwrap().timeline;
-        Self { world, timeline }
+        Self {
+            world,
+            timeline,
+            silent: false.into(),
+        }
+    }
+
+    /// Never return, if the connection is silent or goes silent now.
+    async fn answering(&self) {
+        if self.silent.load(Ordering::Relaxed) || self.world.fault(self.world.scenario.silences) {
+            if !self.silent.swap(true, Ordering::Relaxed) {
+                self.world.count("query connection goes silent");
+            }
+            std::future::pending::<()>().await;
+        }
     }
 
     fn pg(&self) -> pg2osync_source::error::Result<std::sync::MutexGuard<'_, Pg>> {
@@ -477,21 +493,29 @@ impl Server {
 #[async_trait::async_trait]
 impl Transactions for Server {
     async fn snapshot(&self) -> pg2osync_source::error::Result<Snapshot> {
+        self.answering().await;
         self.world.pause(20).await;
         let text = self.pg()?.snapshot();
         Ok(Snapshot::parse(&text).expect("a snapshot"))
     }
 
     async fn next_xid(&self) -> pg2osync_source::error::Result<u64> {
+        self.answering().await;
         Ok(self.pg()?.next_xid())
     }
 
     async fn end_of_wal(&self) -> pg2osync_source::error::Result<u64> {
+        self.answering().await;
         Ok(self.pg()?.lsn)
     }
 
     async fn holders(&self, _: &[u64]) -> Vec<String> {
         Vec::new()
+    }
+
+    async fn slot_in_use(&self, _: &str) -> pg2osync_source::error::Result<bool> {
+        self.answering().await;
+        Ok(self.pg()?.holder.is_some())
     }
 }
 
@@ -504,6 +528,8 @@ pub(crate) struct Connection {
     sent: u64,
     queue: VecDeque<ReplicationEvent>,
     described: bool,
+    /// The server is gone from this connection, which stays open.
+    silent: bool,
 }
 
 impl Connection {
@@ -533,6 +559,7 @@ impl Connection {
             sent,
             queue: VecDeque::new(),
             described: false,
+            silent: false,
         })
     }
 
@@ -572,6 +599,15 @@ impl Connection {
 impl ReplicationConnection for Connection {
     async fn recv(&mut self) -> pgwire_replication::Result<Option<ReplicationEvent>> {
         loop {
+            if !self.silent && self.world.fault(self.world.scenario.silences) {
+                self.silent = true;
+                self.world.count("replication connection goes silent");
+                // the server ends its walsender by its own timeout
+                self.world.pg.lock().unwrap().holder = None;
+            }
+            if self.silent {
+                return std::future::pending().await;
+            }
             self.world.pause(20).await;
             self.world.running(self.process).await;
             if self.world.break_stream.swap(false, Ordering::Relaxed)
@@ -599,7 +635,15 @@ impl ReplicationConnection for Connection {
                 self.fill();
             }
             if self.queue.is_empty() {
-                let end = self.world.pg.lock().unwrap().lsn;
+                let (end, behind) = {
+                    let pg = self.world.pg.lock().unwrap();
+                    (pg.lsn, pg.confirmed < pg.lsn)
+                };
+                // without a timeout a walsender still sends while the client
+                // has not confirmed all it was sent, and then no more
+                if self.world.scenario.mute_walsender && !behind {
+                    continue;
+                }
                 return Ok(Some(ReplicationEvent::KeepAlive {
                     wal_end: Lsn(end),
                     reply_requested: false,

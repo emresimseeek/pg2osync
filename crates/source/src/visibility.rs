@@ -9,6 +9,7 @@
 //!   ([`until_visible`]), so that a delete cannot reach the target, and be
 //!   forgotten there, while a copy still sees the row.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -24,6 +25,23 @@ const BACKOFF_MS: &[u64] = &[1, 2, 5, 10, 25, 50, 100, 250, 500];
 const WARN_EVERY: Duration = Duration::from_secs(10);
 /// The same for a copy that waits for open transactions, after its first word.
 const BLOCKED_EVERY: Duration = Duration::from_secs(60);
+
+/// The longest one of these questions waits for its answer. Each is answered at
+/// once by a server that is there.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+/// An answer within [`ANSWER_LIMIT`]: a server can stop answering without
+/// closing the connection.
+pub(crate) async fn answered<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(ANSWER_LIMIT, question)
+        .await
+        .unwrap_or_else(|_| {
+            Err(SourceError::connect(
+                "the source did not answer",
+                std::io::Error::from(std::io::ErrorKind::TimedOut),
+            ))
+        })
+}
 
 /// Which transactions were over when a snapshot was taken.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,6 +99,9 @@ pub trait Transactions: Send + Sync {
     /// Who holds these running transactions, one line each, for a log. Says
     /// less where the role may see less.
     async fn holders(&self, xids: &[u64]) -> Vec<String>;
+
+    /// Whether a walsender holds `slot`.
+    async fn slot_in_use(&self, slot: &str) -> Result<bool>;
 }
 
 #[async_trait::async_trait]
@@ -114,6 +135,17 @@ impl Transactions for Client {
         text.parse::<crate::lsn::Lsn>()
             .map(|lsn| lsn.0)
             .map_err(|_| SourceError::protocol(format!("invalid WAL position {text:?}")))
+    }
+
+    async fn slot_in_use(&self, slot: &str) -> Result<bool> {
+        let row = self
+            .query_opt(
+                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                &[&slot],
+            )
+            .await
+            .map_err(|e| SourceError::connect("cannot read the replication slot", e))?;
+        Ok(row.is_some_and(|row| row.get(0)))
     }
 
     async fn holders(&self, xids: &[u64]) -> Vec<String> {
@@ -195,7 +227,7 @@ pub async fn until_visible(
     let mut warn_at = started + WARN_EVERY;
     let mut waiting = None;
     for attempt in 0.. {
-        *seen = server.snapshot().await?;
+        *seen = answered(server.snapshot()).await?;
         if seen.finished(xid) {
             break;
         }
@@ -227,7 +259,7 @@ pub async fn copy_position(
     gauge: Option<&AtomicU64>,
 ) -> Result<Option<u64>> {
     // the position first: what commits below it has an id by now
-    let position = server.end_of_wal().await?;
+    let position = answered(server.end_of_wal()).await?;
     Ok(until_open_writers_end(server, shutdown, gauge)
         .await?
         .then_some(position))
@@ -242,12 +274,12 @@ async fn until_open_writers_end(
 ) -> Result<bool> {
     // Our own connections are not among them: none holds a transaction id for
     // longer than the statement that takes this one.
-    let bound = server.next_xid().await?;
+    let bound = answered(server.next_xid()).await?;
     let started = tokio::time::Instant::now();
     let mut warn_at = started + WARN_EVERY;
     let mut waiting = None;
     for attempt in 0.. {
-        let now = server.snapshot().await?;
+        let now = answered(server.snapshot()).await?;
         if now.xmin >= bound {
             break;
         }
@@ -260,7 +292,9 @@ async fn until_open_writers_end(
                  reads no row before they end: {}",
                 started.elapsed().as_secs(),
                 open.len(),
-                server.holders(&open).await.join("; "));
+                tokio::time::timeout(ANSWER_LIMIT, server.holders(&open))
+                    .await
+                    .map_or_else(|_| "the source does not say who".into(), |h| h.join("; ")));
         }
         if !pause(attempt, shutdown).await {
             return Ok(false);

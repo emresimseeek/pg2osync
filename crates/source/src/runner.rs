@@ -163,6 +163,46 @@ pub struct WalSource {
     /// Who is asked whether a commit is visible, when it is not the SQL
     /// connection the stream is given.
     transactions: Option<std::sync::Arc<dyn Transactions>>,
+    /// How long the replication connection may say nothing.
+    silence: Option<Silence>,
+}
+
+/// The limit of a silent replication connection.
+#[derive(Clone, Copy, Debug)]
+struct Silence {
+    limit: std::time::Duration,
+    /// Whether an idle server sends on its own well within the limit. It does
+    /// not with `wal_sender_timeout = 0`, and is then asked about the slot.
+    server_sends: bool,
+}
+
+/// The limit where the server sends nothing of its own accord.
+const UNPROMPTED_SILENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What `wal_sender_timeout` of `server` means for the connection: the limit of
+/// its silence and how long the client may hear nothing before it reports on its
+/// own.
+///
+/// A walsender asks for a reply once it has heard nothing for half of its
+/// timeout, so every report of the client puts its question off by that much.
+/// One report that catches the server up just before the question was due leaves
+/// an idle stream silent for the whole timeout, hence the limit beyond it. A
+/// client that reports out of boredom would go on putting the question off, so
+/// it is left to the server to ask.
+fn silence_for(wal_sender_timeout: std::time::Duration) -> (Silence, Option<std::time::Duration>) {
+    if wal_sender_timeout.is_zero() {
+        let silence = Silence {
+            limit: UNPROMPTED_SILENCE,
+            server_sends: false,
+        };
+        return (silence, None);
+    }
+    let limit = (wal_sender_timeout * 3 / 2).max(std::time::Duration::from_secs(15));
+    let silence = Silence {
+        limit,
+        server_sends: true,
+    };
+    (silence, Some(limit * 2))
 }
 
 /// How many held rows and parent keys resolve in one go.
@@ -182,13 +222,46 @@ impl WalSource {
             cfg,
             unmapped: std::collections::HashSet::new(),
             transactions: None,
+            silence: None,
         }
+    }
+
+    /// Give up on a connection that says nothing for `limit`; `server_sends` as
+    /// an idle server with a `wal_sender_timeout` does.
+    pub fn with_silence_limit(mut self, limit: std::time::Duration, server_sends: bool) -> Self {
+        self.silence = Some(Silence {
+            limit,
+            server_sends,
+        });
+        self
     }
 
     /// Ask `server` rather than the SQL connection about visibility.
     pub fn with_transactions(mut self, server: std::sync::Arc<dyn Transactions>) -> Self {
         self.transactions = Some(server);
         self
+    }
+
+    /// The connection has said nothing for as long as it may: an error, unless
+    /// the server cannot be expected to and still holds the slot.
+    async fn check_silent(&self, server: Option<&dyn Transactions>) -> Result<()> {
+        let Some(silence) = self.silence else {
+            return Ok(());
+        };
+        if !silence.server_sends
+            && let Some(server) = server
+            && crate::visibility::answered(server.slot_in_use(&self.cfg.slot_name)).await?
+        {
+            return Ok(());
+        }
+        tracing::warn!(target: "pg2osync::source",
+            "nothing from the source on the replication connection for {}s: taking it for gone \
+             and connecting again",
+            silence.limit.as_secs());
+        Err(SourceError::connect(
+            "the replication connection went silent",
+            std::io::Error::from(std::io::ErrorKind::TimedOut),
+        ))
     }
 
     /// Whether this table is one the config asked for.
@@ -304,26 +377,39 @@ impl WalSource {
         {
             repl_cfg = repl_cfg.with_application_name(app.clone());
         }
-        let repl_cfg = crate::tls::address_replication(repl_cfg).await?;
-        let mut client = ReplicationClient::connect(repl_cfg).await.map_err(|e| {
-            if SourceError::is_pg_slot_lost_error(&e) {
-                SourceError::SlotLost(format!(
-                    "replication slot {:?} was invalidated and can no longer be read: {e}",
-                    self.cfg.slot_name
-                ))
-            } else {
-                SourceError::connect("replication connect failed", e)
+        if let Some(admin) = admin {
+            let (silence, idle_report) = silence_for(wal_sender_timeout(admin).await?);
+            self.silence = Some(silence);
+            if let Some(every) = idle_report {
+                repl_cfg.idle_wakeup_interval = every;
             }
-        })?;
+        }
+        let repl_cfg = crate::tls::address_replication(repl_cfg).await?;
+        let mut client =
+            crate::visibility::answered(async { Ok(ReplicationClient::connect(repl_cfg).await) })
+                .await?
+                .map_err(|e| {
+                    if SourceError::is_pg_slot_lost_error(&e) {
+                        SourceError::SlotLost(format!(
+                            "replication slot {:?} was invalidated and can no longer be read: {e}",
+                            self.cfg.slot_name
+                        ))
+                    } else {
+                        SourceError::connect("replication connect failed", e)
+                    }
+                })?;
         // `connect()` only spawns the worker; wait until PostgreSQL accepts
         // START_REPLICATION before reporting the stream as connected so failed
         // auth or slot errors never reset the reconnect failure streak.
-        let started = wait_for_replication_start(
-            client.wait_started(),
-            self.cfg.on_connected.as_ref(),
-            &shutdown,
-        )
-        .await
+        let started = crate::visibility::answered(async {
+            Ok(wait_for_replication_start(
+                client.wait_started(),
+                self.cfg.on_connected.as_ref(),
+                &shutdown,
+            )
+            .await)
+        })
+        .await?
         .map_err(|e| {
             if SourceError::is_pg_slot_lost_error(&e) {
                 SourceError::SlotLost(format!(
@@ -404,6 +490,10 @@ impl WalSource {
                     tracing::info!(target: "pg2osync::source", "shutdown requested");
                     client.close().await;
                     return Ok(());
+                }
+                () = outlasted(self.silence) => {
+                    self.check_silent(server).await?;
+                    continue;
                 }
                 received = client.recv() => match received {
                     Ok(Some(ev)) => ev,
@@ -1365,6 +1455,29 @@ where
             Ok(true)
         }
     }
+}
+
+/// Return once a connection has been silent as long as `silence` allows.
+async fn outlasted(silence: Option<Silence>) {
+    match silence {
+        Some(silence) => tokio::time::sleep(silence.limit).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wal_sender_timeout(admin: &tokio_postgres::Client) -> Result<std::time::Duration> {
+    crate::visibility::answered(async {
+        let millis: i64 = admin
+            .query_one(
+                "SELECT setting::bigint FROM pg_settings WHERE name = 'wal_sender_timeout'",
+                &[],
+            )
+            .await
+            .map_err(|e| SourceError::connect("cannot read wal_sender_timeout", e))?
+            .get(0);
+        Ok(std::time::Duration::from_millis(millis.max(0) as u64))
+    })
+    .await
 }
 
 async fn wait_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) {

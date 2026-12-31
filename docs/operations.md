@@ -950,6 +950,31 @@ searchable: 1.1 seconds.
   at 38 MB through a paused target, and the backlog accumulated as retained WAL
   on the source instead — which is the pressure `max_slot_wal_keep_size` caps.
 
+## A source that goes silent
+
+A machine that loses power, or a network that starts dropping packets, closes
+no connection. The pipeline gives up on each on its own:
+
+- **PostgreSQL replication:** after one and a half times `wal_sender_timeout`
+  without a byte (90 s with the default, at least 15 s) the connection is closed
+  and opened again, with a warning in the log. An idle server asks for a reply
+  after half of the timeout, so a healthy connection is never that quiet. With
+  `wal_sender_timeout = 0` the server never asks; after 60 s of silence the
+  pipeline asks over SQL whether its slot still has a walsender.
+- **MySQL binlog:** the server sends a heartbeat while the binlog is quiet;
+  60 s without one ends the connection.
+- **SQL connections:** TCP keepalive (30 s idle, 3 probes 10 s apart) and, on
+  Linux, `TCP_USER_TIMEOUT` of 60 s, also in the middle of a `COPY`, which may
+  still run as long as it needs. `keepalives*` and `tcp_user_timeout` in the
+  connection URL take precedence.
+
+macOS has no `TCP_USER_TIMEOUT`: a connection with unacknowledged data is given
+up on when the system stops retransmitting, which takes minutes. Linux builds,
+and so the container image, are not affected.
+
+While it reconnects, `/readyz` answers `503 reconnecting` and
+`pg2osync_source_connected` is 0.
+
 ## Commits that are not visible yet
 
 PostgreSQL writes a commit to the WAL before other sessions see it, and with
