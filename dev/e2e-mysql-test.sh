@@ -628,6 +628,35 @@ $BIN resnapshot -c "$RCONFIG" --table sourcedb.resume_probe >> "$LOG" 2>&1
 check "a re-snapshot does not move the checkpoint" \
   "$($BIN status -c "$RCONFIG" | grep -o 'position=[^ ]*' | head -1)" "$before"
 
+# A TRUNCATE beside a re-snapshot can be applied before the last row read ahead
+# of it is written. The command has to notice and fail.
+my "DROP TABLE IF EXISTS rewrite_probe; CREATE TABLE rewrite_probe(id bigint primary key, v text);"
+my "INSERT INTO rewrite_probe VALUES (1, 'x');"
+for grown in 1 2 4 8 16 32 64 128 256 512 1024 2048; do
+  my "INSERT INTO rewrite_probe SELECT id + $grown, v FROM rewrite_probe;"
+done
+XCONFIG=$(mktemp /tmp/pg2osync-rewrite.XXXXXX)
+XOUT=$(mktemp /tmp/pg2osync-rewrite-out.XXXXXX)
+sed -e 's/^table = "sourcedb.resume_probe"/table = "sourcedb.rewrite_probe"/' \
+    -e 's/^index = "e2e_mysql_resume"/index = "e2e_mysql_resume_rewrite"/' \
+    -e 's/^\[target\]/[engine]\nload_max_rows_per_sec = 500\n\n[target]/' \
+    "$RCONFIG" > "$XCONFIG"
+# the first run creates the index, which the second needs to run without the lease
+$BIN resnapshot -c "$XCONFIG" --table sourcedb.rewrite_probe >> "$LOG" 2>&1
+$BIN resnapshot -c "$XCONFIG" --table sourcedb.rewrite_probe > "$XOUT" 2>&1 &
+rewrite=$!
+for _ in $(seq 1 100); do grep -q "re-reading" "$XOUT" && break; sleep 0.1; done
+my "TRUNCATE TABLE rewrite_probe;"
+rewrite_exit=0; wait "$rewrite" || rewrite_exit=$?
+cat "$XOUT" >> "$LOG"
+check "a TRUNCATE under a re-snapshot fails the command" "$rewrite_exit" "1"
+if grep -q "sourcedb.rewrite_probe was truncated" "$XOUT"; then
+  ok "and it says which table and why"
+else
+  bad "no word of the TRUNCATE: $(tail -3 "$XOUT")"
+fi
+rm -f "$XCONFIG" "$XOUT"
+
 say "15. nested children"
 stop_sync
 CCONFIG=$(mktemp /tmp/pg2osync-mysql-child.XXXXXX)

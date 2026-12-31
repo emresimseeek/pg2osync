@@ -330,6 +330,65 @@ pub async fn master_position(conn: &mut MySqlConnection) -> Result<(String, u32)
     ))
 }
 
+/// Whether the binlog holds a `TRUNCATE` of `schema.table` at or after the
+/// position `from`, a file and an offset in it.
+///
+/// Asked over SQL: a second dump connection would need a server id of its own.
+/// A purged `from` is an error, since nothing can be said about what was in it.
+pub async fn truncated_since(
+    conn: &mut MySqlConnection,
+    (from_file, from_pos): (&str, u32),
+    schema: &str,
+    table: &str,
+) -> Result<bool> {
+    let logs = conn.query_text_rows("SHOW BINARY LOGS").await?;
+    let files = logs
+        .iter()
+        .filter_map(|row| row.first()?.clone())
+        .skip_while(|file| file != from_file)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err(MySqlError::Config(format!(
+            "the binlog {from_file} is gone, so what it recorded cannot be read"
+        )));
+    }
+    let mut found = false;
+    for file in files {
+        let from = if file == from_file {
+            format!(" FROM {from_pos}")
+        } else {
+            String::new()
+        };
+        let sql = format!("SHOW BINLOG EVENTS IN {}{from}", quote_str(&file));
+        let mut rows = conn.text_query(&sql).await?;
+        // read to the end either way, so the connection stays usable
+        while let Some(row) = rows.next().await? {
+            let text = |i: usize| {
+                row.get(i)
+                    .and_then(|v| v.as_deref())
+                    .map(String::from_utf8_lossy)
+            };
+            if text(2).as_deref() == Some("Query")
+                && let Some(info) = text(5)
+                && logged_truncate(&info).is_some_and(|(s, t)| s == schema && t == table)
+            {
+                found = true;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The table a statement truncates, from the `Info` column of
+/// `SHOW BINLOG EVENTS`, which leads with the default database if there is one.
+fn logged_truncate(info: &str) -> Option<(String, String)> {
+    let (database, sql) = match info.strip_prefix("use `").and_then(|r| r.split_once("`; ")) {
+        Some((database, sql)) => (database, sql),
+        None => ("", info),
+    };
+    crate::binlog::truncated_table(sql, database)
+}
+
 /// Which server this is, and whether its GTIDs can be used to resume.
 ///
 /// The two answers travel together because neither is useful alone: the
