@@ -1,0 +1,520 @@
+//! Deterministic simulator of the pipeline from the replication connection to
+//! the target. Real code: the pgoutput decoder and stream loop, the engine, the
+//! bulk retry and answer handling of the sink, the lease, the recovery plan and
+//! sweeps, and the reconnect loop. Modelled: PostgreSQL, the wire to the target
+//! and the target itself. One thread, virtual time, no sockets.
+//!
+//! `SIM_SEEDS` sets how many seeds [`tests::random_histories`] runs and
+//! `SIM_SEED` runs one of them with its trace.
+
+mod pg;
+mod pipeline;
+mod target;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+pub(crate) const INDEX: &str = "posts";
+pub(crate) const TABLE: &str = "public.posts";
+/// How long the target keeps the marker of a deleted document.
+pub(crate) const GC_DELETES: Duration = Duration::from_secs(60);
+/// How long the pipeline has, once nothing fails any more, to catch up.
+const DRAIN: Duration = Duration::from_secs(900);
+
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub(crate) fn n(&mut self, k: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % k
+    }
+
+    pub(crate) fn percent(&mut self, p: u64) -> bool {
+        self.n(100) < p
+    }
+}
+
+/// What one seed runs under.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scenario {
+    /// Documents are filed under `slot` instead of the key, so rows can trade ids.
+    pub(crate) derived_id: bool,
+    pub(crate) identity_full: bool,
+    /// Percent of bulk requests that fail in one of the ways a network does.
+    pub(crate) wire_faults: u64,
+    /// Percent of turns on which the replication connection breaks.
+    pub(crate) stream_breaks: u64,
+    pub(crate) transactions: u64,
+    pub(crate) truncates: bool,
+    /// Whether one row is written that the target refuses for good.
+    pub(crate) poison: bool,
+    /// One process, or two that share the lease.
+    pub(crate) processes: usize,
+    /// Percent of turns on which a process is stopped for a while, as by a
+    /// suspended machine.
+    pub(crate) pauses: u64,
+    /// Percent of transactions after which a standby is promoted or the slot
+    /// is invalidated.
+    pub(crate) failovers: u64,
+}
+
+impl Scenario {
+    fn draw(rng: &mut Rng) -> Self {
+        let derived_id = rng.percent(40);
+        Self {
+            derived_id,
+            // a derived id needs the old row to delete what it was filed under
+            identity_full: derived_id || rng.percent(50),
+            wire_faults: [0, 5, 15, 40][rng.n(4) as usize],
+            stream_breaks: [0, 1, 4][rng.n(3) as usize],
+            transactions: 3 + rng.n(20),
+            truncates: rng.percent(20),
+            poison: rng.percent(10),
+            processes: 1 + usize::from(rng.percent(50)),
+            pauses: [0, 3, 10][rng.n(3) as usize],
+            failovers: [0, 0, 4, 10][rng.n(4) as usize],
+        }
+    }
+}
+
+/// State shared by the model servers and the checks.
+pub(crate) struct World {
+    pub(crate) scenario: Scenario,
+    started: tokio::time::Instant,
+    rng: Mutex<Rng>,
+    pub(crate) pg: Mutex<pg::Pg>,
+    pub(crate) target: Mutex<target::Target>,
+    /// Faults stop once the writer is done, so that the pipeline can catch up.
+    healed: std::sync::atomic::AtomicBool,
+    /// Faults a directed history switches on itself.
+    pub(crate) feedback_lost: std::sync::atomic::AtomicBool,
+    pub(crate) break_stream: std::sync::atomic::AtomicBool,
+    pub(crate) refuse_deletes: std::sync::atomic::AtomicBool,
+    /// The next request about the lease takes its task down with it.
+    pub(crate) lease_task_dies: std::sync::atomic::AtomicBool,
+    /// How long every metadata request takes, in milliseconds.
+    pub(crate) slowness: std::sync::atomic::AtomicU64,
+    /// The timeline on which the running attempt has nothing left to load or
+    /// sweep, or 0.
+    pub(crate) loaded: std::sync::atomic::AtomicU64,
+    paused: [tokio::sync::watch::Sender<bool>; 2],
+    counters: Mutex<BTreeMap<&'static str, u64>>,
+    violations: Mutex<Vec<String>>,
+    trace: Mutex<Vec<String>>,
+}
+
+impl World {
+    fn new(seed: u64) -> Arc<Self> {
+        Self::with(seed, None)
+    }
+
+    fn with(seed: u64, fixed: Option<Scenario>) -> Arc<Self> {
+        let mut rng = Rng::new(seed);
+        let drawn = Scenario::draw(&mut rng);
+        let scenario = fixed.unwrap_or(drawn);
+        let pg = pg::Pg::new(&scenario, &mut rng);
+        Arc::new(Self {
+            scenario,
+            started: tokio::time::Instant::now(),
+            rng: Mutex::new(rng),
+            pg: Mutex::new(pg),
+            target: Mutex::new(target::Target::default()),
+            healed: false.into(),
+            feedback_lost: false.into(),
+            break_stream: false.into(),
+            refuse_deletes: false.into(),
+            slowness: 0.into(),
+            lease_task_dies: false.into(),
+            loaded: 0.into(),
+            paused: Default::default(),
+            counters: Mutex::default(),
+            violations: Mutex::default(),
+            trace: Mutex::default(),
+        })
+    }
+
+    /// Seconds since this history began.
+    pub(crate) fn seconds(&self) -> u64 {
+        self.started.elapsed().as_secs() + 1
+    }
+
+    pub(crate) fn rng(&self) -> MutexGuard<'_, Rng> {
+        self.rng.lock().unwrap()
+    }
+
+    pub(crate) fn healed(&self) -> bool {
+        self.healed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Return once `process` runs again.
+    pub(crate) async fn running(&self, process: usize) {
+        let mut paused = self.paused[process].subscribe();
+        let _ = paused.wait_for(|paused| !paused).await;
+    }
+
+    pub(crate) fn is_paused(&self, process: usize) -> bool {
+        *self.paused[process].borrow()
+    }
+
+    /// Stop one process for a while, now and then.
+    fn pause_one(self: &Arc<Self>) {
+        if !self.fault(self.scenario.pauses) {
+            return;
+        }
+        let (process, long) = {
+            let mut rng = self.rng();
+            let process = rng.n(self.scenario.processes as u64) as usize;
+            (process, rng.n(150_000))
+        };
+        if self.paused[process].send_replace(true) {
+            return;
+        }
+        self.count("process paused");
+        self.trace(|| format!("process {process} paused for {long} ms"));
+        let world = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(long)).await;
+            world.trace(|| format!("process {process} resumed"));
+            world.paused[process].send_replace(false);
+        });
+    }
+
+    /// Whether a fault with this chance happens now.
+    pub(crate) fn fault(&self, percent: u64) -> bool {
+        !self.healed() && self.rng().percent(percent)
+    }
+
+    pub(crate) fn pause(&self, up_to_ms: u64) -> tokio::time::Sleep {
+        let ms = self.rng().n(up_to_ms.max(1));
+        tokio::time::sleep(Duration::from_millis(ms))
+    }
+
+    pub(crate) fn count(&self, what: &'static str) {
+        *self.counters.lock().unwrap().entry(what).or_default() += 1;
+    }
+
+    pub(crate) fn violation(&self, what: String) {
+        self.trace(|| format!("VIOLATION {what}"));
+        self.violations.lock().unwrap().push(what);
+    }
+
+    pub(crate) fn trace(&self, line: impl FnOnce() -> String) {
+        let at = tokio::time::Instant::now();
+        let mut trace = self.trace.lock().unwrap();
+        trace.push(format!("{:?} {}", at, line()));
+    }
+
+    /// Every row has its document and nothing else is in the index.
+    fn check_index(&self) {
+        let expected = self.pg.lock().unwrap().documents(&self.scenario);
+        let (mut found, revived) = {
+            let target = self.target.lock().unwrap();
+            (target.live(), target.revived.clone())
+        };
+        found.retain(|id, _| expected.contains_key(id) || !revived.contains(id));
+        if expected == found {
+            return;
+        }
+        for (id, doc) in &expected {
+            match found.get(id) {
+                None => self.violation(format!("row lost: {id} is not in the index")),
+                Some(have) if have != doc => {
+                    self.violation(format!("stale document {id}: {have}, the row is {doc}"));
+                }
+                Some(_) => {}
+            }
+        }
+        for id in found.keys().filter(|id| !expected.contains_key(*id)) {
+            self.violation(format!("deleted row is back: {id}"));
+        }
+    }
+}
+
+pub(crate) struct Outcome {
+    pub(crate) violations: Vec<String>,
+    pub(crate) counters: BTreeMap<&'static str, u64>,
+    pub(crate) trace: Vec<String>,
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+pub(crate) fn run_seed(seed: u64) -> Outcome {
+    block_on(async {
+        let world = World::new(seed);
+        history(&world).await;
+        let counters = world.counters.lock().unwrap().clone();
+        let violations = world.violations.lock().unwrap().clone();
+        let trace = world.trace.lock().unwrap().clone();
+        Outcome {
+            violations,
+            counters,
+            trace,
+        }
+    })
+}
+
+async fn history(world: &Arc<World>) {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut processes: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    for id in 0..world.scenario.processes {
+        processes.spawn(pipeline::process(world.clone(), id, stopped.clone()));
+    }
+    for _ in 0..world.scenario.transactions {
+        world.pause(800).await;
+        world.pg.lock().unwrap().transaction(world);
+        world.pause_one();
+        if world.fault(world.scenario.failovers) {
+            world.pg.lock().unwrap().break_continuity(world);
+        }
+    }
+    world.pause(5_000).await;
+    world
+        .healed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + DRAIN;
+    loop {
+        let loaded = world.loaded.load(std::sync::atomic::Ordering::Relaxed);
+        if world.pg.lock().unwrap().drained(loaded) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            world.violation(format!(
+                "never caught up: {}",
+                world.pg.lock().unwrap().position()
+            ));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let _ = stop.send(true);
+    let stopped = tokio::time::timeout(DRAIN, async {
+        while let Some(ended) = processes.join_next().await {
+            if let Err(e) = ended {
+                world.violation(format!("a process panicked: {e}"));
+            }
+        }
+    });
+    if stopped.await.is_err() {
+        world.violation("a process did not stop".into());
+    }
+    world.check_index();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeds(default: u64) -> u64 {
+        std::env::var("SIM_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// The lease is fenced and taken again while no synced table changes: the
+    /// slot still has to reach the last commit.
+    #[test]
+    fn a_lease_taken_again_on_a_quiet_table_still_moves_the_slot() {
+        let quiet = Scenario {
+            derived_id: false,
+            identity_full: false,
+            wire_faults: 0,
+            stream_breaks: 0,
+            transactions: 1,
+            truncates: false,
+            poison: false,
+            processes: 1,
+            pauses: 0,
+            failovers: 0,
+        };
+        block_on(async {
+            let world = World::with(1, Some(quiet));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let process = tokio::spawn(pipeline::process(world.clone(), 0, stopped));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            world.pg.lock().unwrap().transaction(&world);
+            // written, but not yet checkpointed
+            let lsn = world.pg.lock().unwrap().log[0].lsn;
+            while !world.target.lock().unwrap().wrote(lsn) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            world.paused[0].send_replace(true);
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            world.paused[0].send_replace(false);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let position = world.pg.lock().unwrap().position();
+            let loaded = world.loaded.load(std::sync::atomic::Ordering::Relaxed);
+            let drained = world.pg.lock().unwrap().drained(loaded);
+            let _ = stop.send(true);
+            process.await.unwrap();
+            assert!(drained, "{position}");
+        });
+    }
+
+    /// A reconnect replays from the slot, which lags the checkpoint. The
+    /// replay of a transaction that inserts and deletes one row fails half way:
+    /// the slot must not pass it, or the row stays for good.
+    #[test]
+    fn the_slot_stays_behind_a_replay_that_is_not_written_yet() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let quiet = Scenario {
+            derived_id: false,
+            identity_full: false,
+            wire_faults: 0,
+            stream_breaks: 0,
+            transactions: 0,
+            truncates: false,
+            poison: false,
+            processes: 1,
+            pauses: 0,
+            failovers: 0,
+        };
+        block_on(async {
+            let world = World::with(1, Some(quiet));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let process = tokio::spawn(pipeline::process(world.clone(), 0, stopped));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            world.feedback_lost.store(true, Relaxed);
+            let lsn = world.pg.lock().unwrap().insert_and_delete();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(world.target.lock().unwrap().checkpointed() > lsn);
+            world.refuse_deletes.store(true, Relaxed);
+            world.break_stream.store(true, Relaxed);
+            while world.break_stream.load(Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            world.feedback_lost.store(false, Relaxed);
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            world.refuse_deletes.store(false, Relaxed);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let _ = stop.send(true);
+            process.await.unwrap();
+            world.check_index();
+            let violations = world.violations.lock().unwrap().clone();
+            assert!(violations.is_empty(), "{violations:#?}");
+        });
+    }
+
+    /// Every answer takes longer than the lease gives a request at first, as
+    /// with a slow name server. The pipeline has to get the lease back and go
+    /// on.
+    #[test]
+    fn a_target_that_answers_slowly_is_still_reached() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let quiet = Scenario {
+            derived_id: false,
+            identity_full: false,
+            wire_faults: 0,
+            stream_breaks: 0,
+            transactions: 0,
+            truncates: false,
+            poison: false,
+            processes: 1,
+            pauses: 0,
+            failovers: 0,
+        };
+        block_on(async {
+            let world = World::with(1, Some(quiet));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let process = tokio::spawn(pipeline::process(world.clone(), 0, stopped));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // the default lease interval is 2 s here, so an attempt gets 800 ms
+            world.slowness.store(2_000, Relaxed);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            world.pg.lock().unwrap().insert_and_delete();
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let loaded = world.loaded.load(Relaxed);
+            let drained = world.pg.lock().unwrap().drained(loaded);
+            let position = world.pg.lock().unwrap().position();
+            world.slowness.store(0, Relaxed);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let _ = stop.send(true);
+            process.await.unwrap();
+            assert!(drained, "{position}");
+        });
+    }
+
+    /// A lease task that is gone renews and reclaims nothing. The process has
+    /// to stop, so that it is started again, and not wait for it for ever.
+    #[test]
+    fn a_process_whose_lease_task_is_gone_is_started_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let quiet = Scenario {
+            derived_id: false,
+            identity_full: false,
+            wire_faults: 0,
+            stream_breaks: 0,
+            transactions: 0,
+            truncates: false,
+            poison: false,
+            processes: 1,
+            pauses: 0,
+            failovers: 0,
+        };
+        block_on(async {
+            let world = World::with(1, Some(quiet));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let process = tokio::spawn(pipeline::process(world.clone(), 0, stopped));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            world.lease_task_dies.store(true, Relaxed);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            world.pg.lock().unwrap().insert_and_delete();
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let loaded = world.loaded.load(Relaxed);
+            let drained = world.pg.lock().unwrap().drained(loaded);
+            let position = world.pg.lock().unwrap().position();
+            let _ = stop.send(true);
+            tokio::time::timeout(Duration::from_secs(60), process)
+                .await
+                .expect("the process stops")
+                .unwrap();
+            assert!(drained, "{position}");
+        });
+    }
+
+    #[test]
+    fn random_histories() {
+        if let Some(seed) = std::env::var("SIM_SEED").ok().and_then(|s| s.parse().ok()) {
+            let outcome = run_seed(seed);
+            for line in &outcome.trace {
+                println!("{line}");
+            }
+            assert!(outcome.violations.is_empty(), "{:#?}", outcome.violations);
+            return;
+        }
+        let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut failed = Vec::new();
+        let count = seeds(100);
+        for seed in 1..=count {
+            let outcome = run_seed(seed);
+            for (name, n) in outcome.counters {
+                *total.entry(name).or_default() += n;
+            }
+            if !outcome.violations.is_empty() {
+                failed.push((seed, outcome.violations));
+                if failed.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        println!("seeds {count}");
+        for (name, n) in &total {
+            println!("{n:>10} {name}");
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}

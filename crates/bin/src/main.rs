@@ -10,6 +10,8 @@ mod reindex;
 mod reload;
 mod resnapshot;
 mod run;
+#[cfg(test)]
+mod sim;
 mod supervisor;
 mod workspace;
 

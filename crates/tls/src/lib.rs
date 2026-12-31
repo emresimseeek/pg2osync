@@ -9,6 +9,7 @@
 //! the same file.
 
 mod error;
+pub mod resolve;
 use error::Result;
 pub use error::TlsError;
 // through rustls rather than as a dependency of its own: rustls-pemfile, which

@@ -42,4 +42,6 @@ url = "=2.5.9"
 async-trait.workspace = true
 
 [dev-dependencies]
+bytes = "=1.12.2"
+pgwire-replication.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

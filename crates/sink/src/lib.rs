@@ -6,6 +6,7 @@ pub mod mapping;
 
 use async_trait::async_trait;
 use opensearch::auth::Credentials;
+use opensearch::http::request::Body as _;
 use opensearch::http::response::Response;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::ingest::IngestGetPipelineParts;
@@ -178,8 +179,29 @@ pub fn legacy_position_text(
         .map(str::to_string)
 }
 
+/// The longest any request waits for its answer. The client has no limit of
+/// its own, and a target that takes a connection and never answers would hold
+/// a read, and the attempt that waits for it, for ever.
+const REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
+/// The limit of a `_delete_by_query`. It is one request that is answered when
+/// the deletion is done, so it lasts as long as the index is large; cut short,
+/// the target goes on deleting while every retry starts the whole of it again.
+pub(crate) const DELETE_BY_QUERY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
+/// The call a bulk request travels over. The pipeline simulator stands in for
+/// the target here; a running pipeline sends through the client.
+#[async_trait::async_trait]
+pub trait BulkWire: Send + Sync {
+    /// Send the NDJSON lines. The status and body of the answer, or why none came.
+    async fn bulk(&self, lines: &[u8]) -> Result<(u16, Value), String>;
+}
+
 pub struct OpenSearchSink {
     client: OpenSearch,
+    bulk_wire: Option<std::sync::Arc<dyn BulkWire>>,
     retry: RetryPolicy,
     /// Globs recorded by `ensure_ready` for templated tables, with the mapping
     /// an index they claim should be created with. Written once there and
@@ -1596,6 +1618,41 @@ fn is_serverless_endpoint(url: &str) -> bool {
     host.to_ascii_lowercase().ends_with(".aoss.amazonaws.com")
 }
 
+/// Refuse to build a client for a named target while the system's DNS
+/// configuration is unusable.
+///
+/// The `opensearch` crate does not let its HTTP client be given a resolver, so
+/// that client takes reqwest's default, which falls back to a public DNS server
+/// when `/etc/resolv.conf` cannot be read. The names of a private network must
+/// never go there, hence this check before the client exists. Once `opensearch`
+/// accepts a resolver, it gets [`SystemResolver`] and this check goes.
+pub fn check_name_lookup(url: &str) -> Result<(), CoreError> {
+    let (url, _) = split_url_userinfo(url);
+    let named =
+        url::Url::parse(&url).is_ok_and(|url| matches!(url.host(), Some(url::Host::Domain(_))));
+    if named {
+        pg2osync_tls::resolve::system_configured()
+            .map_err(|e| CoreError::Sink(format!("cannot look up the target's name: {e}")))?;
+    }
+    Ok(())
+}
+
+/// The lookup every other connection uses, for a reqwest client.
+#[derive(Debug)]
+pub(crate) struct SystemResolver;
+
+impl reqwest::dns::Resolve for SystemResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = pg2osync_tls::resolve::resolve(name.as_str()).await?;
+            let addresses = addresses
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, 0));
+            Ok(Box::new(addresses) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 impl OpenSearchSink {
     pub fn new(cfg: OpenSearchSinkConfig) -> Result<Self, CoreError> {
         let (clean_url, url_auth) = split_url_userinfo(&cfg.url);
@@ -1608,10 +1665,12 @@ impl OpenSearchSink {
                 clean_url
             )));
         }
+        check_name_lookup(&clean_url)?;
         let pool_url = clean_url
             .parse()
             .map_err(|e| CoreError::Sink(format!("invalid target url: {e}")))?;
-        let mut builder = TransportBuilder::new(SingleNodeConnectionPool::new(pool_url));
+        let mut builder =
+            TransportBuilder::new(SingleNodeConnectionPool::new(pool_url)).timeout(REQUEST_TIMEOUT);
         let ca_certs = load_target_ca(&clean_url, cfg.tls_verify, cfg.sslrootcert.as_deref())?;
         if !cfg.tls_verify {
             builder = builder.cert_validation(opensearch::cert::CertificateValidation::None);
@@ -1657,6 +1716,7 @@ impl OpenSearchSink {
         })?;
         Ok(Self {
             client: OpenSearch::new(transport),
+            bulk_wire: None,
             retry: cfg.retry,
             templates: Mutex::new(Vec::new()),
             known_indexes: Mutex::new(HashSet::new()),
@@ -1667,6 +1727,13 @@ impl OpenSearchSink {
             write_guard: Mutex::new(None),
             index_claimer: Mutex::new(None),
         })
+    }
+
+    /// Send bulk requests over `wire` instead of the client.
+    #[doc(hidden)]
+    pub fn with_bulk_wire(mut self, wire: std::sync::Arc<dyn BulkWire>) -> Self {
+        self.bulk_wire = Some(wire);
+        self
     }
 
     /// Create the hidden checkpoint index if missing.
@@ -2291,21 +2358,7 @@ impl OpenSearchSink {
             .map(|op| bulk_action(&op.op))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // On the request rather than on each action because the generated
-        // client offers it there and its `BulkOperation` has no field for it.
-        // The two are the same rule: the target applies the flag to every
-        // action of the request either way.
-        let mut request = self.client.bulk(BulkParts::None);
-        if self.require_alias {
-            request = request.require_alias(true);
-        }
-        let (status, body) = run_guarded(&self.write_guard, async {
-            let resp = request.body(ops).send().await.map_err(|e| {
-                CoreError::SinkTransient(format!("bulk request failed: {}", format_error_chain(&e)))
-            })?;
-            read_opensearch_response(resp, "bulk").await
-        })
-        .await?;
+        let (status, body) = run_guarded(&self.write_guard, self.send_bulk(ops)).await?;
         let ceiling = self
             .source_lsn_ceiling
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2314,6 +2367,32 @@ impl OpenSearchSink {
             .halt_on_rejection
             .load(std::sync::atomic::Ordering::Relaxed);
         parse_bulk_response(status, &body, batch, ceiling, halt_on_rejection)
+    }
+
+    async fn send_bulk(&self, ops: Vec<BulkOperation<Value>>) -> Result<(u16, Value), CoreError> {
+        let failed = |why: String| CoreError::SinkTransient(format!("bulk request failed: {why}"));
+        if let Some(wire) = &self.bulk_wire {
+            let mut lines = bytes::BytesMut::new();
+            for op in &ops {
+                op.write(&mut lines)
+                    .map_err(|e| CoreError::Sink(format!("cannot encode a bulk action: {e}")))?;
+            }
+            return wire.bulk(&lines).await.map_err(failed);
+        }
+        // On the request rather than on each action because the generated
+        // client offers it there and its `BulkOperation` has no field for it.
+        // The two are the same rule: the target applies the flag to every
+        // action of the request either way.
+        let mut request = self.client.bulk(BulkParts::None);
+        if self.require_alias {
+            request = request.require_alias(true);
+        }
+        let resp = request
+            .body(ops)
+            .send()
+            .await
+            .map_err(|e| failed(format_error_chain(&e)))?;
+        read_opensearch_response(resp, "bulk").await
     }
 
     async fn bulk_with_retry(
@@ -2448,7 +2527,8 @@ fn http_err(e: opensearch::Error) -> CoreError {
 }
 
 /// A certificate that does not verify is the exception: no waiting repairs it.
-fn unanswered(why: String) -> CoreError {
+#[doc(hidden)]
+pub fn unanswered(why: String) -> CoreError {
     let lower = why.to_ascii_lowercase();
     if lower.contains("certificate") || lower.contains("unknownissuer") {
         CoreError::Sink(why)
@@ -3254,6 +3334,7 @@ impl Sink for OpenSearchSink {
             .delete_by_query(opensearch::DeleteByQueryParts::Index(&[index]))
             .refresh(true)
             .conflicts(opensearch::params::Conflicts::Proceed)
+            .request_timeout(DELETE_BY_QUERY_TIMEOUT)
             .body(json!({"query": query}))
             .send()
             .await
@@ -4439,6 +4520,79 @@ pub(crate) fn test_position(n: u64) -> Option<Position> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_truncate_may_take_longer_than_another_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = vec![0; 4096];
+                    let read = connection.read(&mut request).await.unwrap();
+                    let answer = if request[..read]
+                        .windows(16)
+                        .any(|w| w == b"_delete_by_query")
+                    {
+                        // past the limit a test build sets for other requests
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        r#"{"timed_out":false,"failures":[]}"#
+                    } else {
+                        r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    connection.write_all(answer.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let sink = super::OpenSearchSink::new(super::OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: super::RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        pg2osync_core::sink::Sink::truncate_index(&sink, "items", None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_never_answered_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await);
+            }
+        });
+        let sink = super::OpenSearchSink::new(super::OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: super::RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        // far beyond the limit a test build sets
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            pg2osync_core::sink::Sink::read_state(&sink, "key"),
+        )
+        .await;
+        assert!(read.expect("the request has a limit").is_err());
+    }
+
     #[test]
     fn only_a_certificate_that_does_not_verify_is_permanent_without_an_answer() {
         let away = unanswered("http request failed: connection refused".into());

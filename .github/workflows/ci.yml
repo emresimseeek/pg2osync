@@ -312,6 +312,8 @@ jobs:
           context: .
           target: ${{ matrix.target }}
           push: false
+          load: ${{ matrix.target == 'pipeline' }}
+          tags: pg2osync:ci
           cache-from: |
             type=gha,scope=pipeline
             type=gha,scope=operator
@@ -323,6 +325,12 @@ jobs:
           # layers instead, which is where the 10 minutes of dependency
           # build actually comes from.
           cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+      # The released binary resolves names through musl, so only the image shows
+      # how it behaves when the resolver fails one name of the search list.
+      - if: matrix.target == 'pipeline'
+        run: |
+          ./dev/e2e-dns-search.sh pg2osync:ci postgres
+          ./dev/e2e-dns-search.sh pg2osync:ci mysql
 
   docker:
     name: container image builds

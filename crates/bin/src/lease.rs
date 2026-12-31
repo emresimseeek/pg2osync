@@ -69,6 +69,44 @@ pub(crate) fn attempt_timeout(interval: Duration) -> Duration {
     (interval * 2 / 5).max(Duration::from_millis(1))
 }
 
+/// The longest a lease request is given, however often shorter ones ran out.
+const LONGEST_ATTEMPT: Duration = Duration::from_secs(30);
+
+/// The time the next lease request gets. A request that runs out of it is
+/// given twice as long the next time: with a fixed limit, a name that takes
+/// longer to resolve than the limit, or a target that answers slower, is never
+/// reached again, however long this process goes on trying.
+struct Patience {
+    base: Duration,
+    now: Duration,
+}
+
+impl Patience {
+    fn new(base: Duration) -> Self {
+        Self { base, now: base }
+    }
+
+    /// Await `request` for at most this long, or for `limit` if that is less.
+    async fn give<F: std::future::Future>(
+        &mut self,
+        limit: Duration,
+        request: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let started = Instant::now();
+        let answer = tokio::time::timeout(self.now.min(limit), request).await;
+        match &answer {
+            Err(_) => self.now = (self.now * 2).min(LONGEST_ATTEMPT),
+            // shorter again only when there is plenty of room, so that a slow
+            // target is not missed every other time
+            Ok(_) if started.elapsed() * 4 < self.now => {
+                self.now = (self.now / 2).max(self.base);
+            }
+            Ok(_) => {}
+        }
+        answer
+    }
+}
+
 /// Delay between failed renewal attempts inside the fence window (`1s` at `5s`).
 pub(crate) fn retry_delay(interval: Duration) -> Duration {
     (interval / 5).max(Duration::from_millis(10))
@@ -522,6 +560,25 @@ impl LeaseHandle {
             state: self.state.clone(),
             pinned_gen: Some(pinned),
         })
+    }
+
+    /// How often the lease has been taken again after a fence.
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.generation()
+    }
+
+    /// Wait until the lease has been taken again since generation `pinned`.
+    /// A sink pinned to it refuses every write from then on, the checkpoint
+    /// included, so the attempt that holds it has to be replaced. Returns the
+    /// refusal.
+    pub(crate) async fn wait_reclaimed(&self, pinned: u64) -> CoreError {
+        let mut rx = self.state.status.subscribe();
+        while self.state.generation() == pinned {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        self.state.discarded_error()
     }
 
     /// Wait until another owner takes over the lease, startup fails, or the holder closes.
@@ -1027,20 +1084,36 @@ pub(crate) fn hold_with_mode(
         released: false,
     };
     let state = Arc::new(LeaseState::new(every, describe(&stream), metrics));
-    let task = tokio::spawn(refresh(
-        sink.clone(),
-        lease,
-        every,
-        state.clone(),
-        probe,
-        mode,
-    ));
+    let watched = Watched(state.clone());
+    let refreshing = refresh(sink.clone(), lease, every, state.clone(), probe, mode);
+    let task = tokio::spawn(async move {
+        let _watched = watched;
+        refreshing.await;
+    });
     Holder {
         sink,
         stream,
         run,
         state,
         task,
+    }
+}
+
+/// Held by the lease task for as long as it runs. Without the task nothing
+/// renews or reclaims the lease, and a pipeline that waits for it would wait
+/// for ever while its process still answers as alive. A task that ends without
+/// having been told to therefore stops the pipeline. One that waits out a
+/// target that is away has not ended.
+struct Watched(Arc<LeaseState>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if !self.0.released.load(Ordering::Acquire) && !self.0.is_terminal() {
+            self.0.mark_failed(format!(
+                "the lease task stopped for {}; stopping this pipeline",
+                self.0.desc
+            ));
+        }
     }
 }
 
@@ -1194,6 +1267,7 @@ async fn refresh(
     mode: WaitMode,
 ) {
     let attempt = attempt_timeout(every);
+    let mut patience = Patience::new(attempt);
     let retry = retry_delay(every);
     let mut last_warned: Option<Instant> = None;
     let mut token: Option<LeaseToken> = None;
@@ -1202,49 +1276,51 @@ async fn refresh(
 
     // Acquire with CAS first: never overwrite another active holder's lease.
     while !state.released.load(Ordering::Acquire) {
-        let (existing, existing_token) =
-            match tokio::time::timeout(attempt, sink.read_lease_guarded(&lease.stream)).await {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) if matches!(e, CoreError::SinkAuth(_)) => {
-                    state.mark_auth_failed(format!(
-                        "cannot read initial lease for {}: {e}; stopping",
+        let (existing, existing_token) = match patience
+            .give(LONGEST_ATTEMPT, sink.read_lease_guarded(&lease.stream))
+            .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) if matches!(e, CoreError::SinkAuth(_)) => {
+                state.mark_auth_failed(format!(
+                    "cannot read initial lease for {}: {e}; stopping",
+                    state.desc
+                ));
+                return;
+            }
+            Ok(Err(e)) if is_permanent_lease_error(&e) => {
+                state.mark_failed(format!(
+                    "cannot read initial lease for {}: {e}; stopping",
+                    state.desc
+                ));
+                return;
+            }
+            Ok(Err(e)) => {
+                if last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(
+                        target: "pg2osync::lease",
+                        "cannot read initial lease for {}: {e}; retrying",
                         state.desc
-                    ));
-                    return;
+                    );
+                    last_warned = Some(Instant::now());
                 }
-                Ok(Err(e)) if is_permanent_lease_error(&e) => {
-                    state.mark_failed(format!(
-                        "cannot read initial lease for {}: {e}; stopping",
-                        state.desc
-                    ));
-                    return;
+                sleep_or_wake(retry, &state).await;
+                continue;
+            }
+            Err(_) => {
+                if last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(
+                        target: "pg2osync::lease",
+                        "cannot read initial lease for {}: no answer in {}ms; retrying",
+                        state.desc,
+                        attempt.as_millis()
+                    );
+                    last_warned = Some(Instant::now());
                 }
-                Ok(Err(e)) => {
-                    if last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
-                        tracing::warn!(
-                            target: "pg2osync::lease",
-                            "cannot read initial lease for {}: {e}; retrying",
-                            state.desc
-                        );
-                        last_warned = Some(Instant::now());
-                    }
-                    sleep_or_wake(retry, &state).await;
-                    continue;
-                }
-                Err(_) => {
-                    if last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
-                        tracing::warn!(
-                            target: "pg2osync::lease",
-                            "cannot read initial lease for {}: no answer in {}ms; retrying",
-                            state.desc,
-                            attempt.as_millis()
-                        );
-                        last_warned = Some(Instant::now());
-                    }
-                    sleep_or_wake(retry, &state).await;
-                    continue;
-                }
-            };
+                sleep_or_wake(retry, &state).await;
+                continue;
+            }
+        };
 
         if let Some(other) = &existing
             && other.run != lease.run
@@ -1355,16 +1431,19 @@ async fn refresh(
             + 1;
         lease.refreshed_at_epoch = epoch_seconds();
         lease.released = false;
-        match tokio::time::timeout(
-            attempt,
-            sink.write_lease_if_unchanged(&lease, existing_token.as_ref()),
-        )
-        .await
+        // the lease counts from when it was sent, however long the answer took
+        let sent = Instant::now();
+        match patience
+            .give(
+                LONGEST_ATTEMPT,
+                sink.write_lease_if_unchanged(&lease, existing_token.as_ref()),
+            )
+            .await
         {
             Ok(Ok(Some(new_token))) => {
                 token = Some(new_token);
                 state.clear_auth_failed();
-                state.mark_initial_held(Instant::now());
+                state.mark_initial_held(sent);
                 sleep_or_wake(every, &state).await;
                 break;
             }
@@ -1417,7 +1496,8 @@ async fn refresh(
             break;
         }
         if state.status() == LeaseStatus::Fenced {
-            if let Some(new_token) = reclaim(&sink, &mut lease, every, attempt, retry, &state).await
+            if let Some(new_token) =
+                reclaim(&sink, &mut lease, every, &mut patience, retry, &state).await
             {
                 token = Some(new_token);
             }
@@ -1435,25 +1515,24 @@ async fn refresh(
         }
         lease.counter += 1;
         lease.refreshed_at_epoch = epoch_seconds();
-        let timeout = attempt.min(left);
-        match tokio::time::timeout(
-            timeout,
-            sink.write_lease_if_unchanged(&lease, token.as_ref()),
-        )
-        .await
+        let sent = Instant::now();
+        match patience
+            .give(left, sink.write_lease_if_unchanged(&lease, token.as_ref()))
+            .await
         {
             Ok(Ok(Some(new_token))) => {
                 token = Some(new_token);
                 state.clear_auth_failed();
-                if state.mark_renewed(Instant::now()) {
-                    sleep_or_wake(every, &state).await;
+                if state.mark_renewed(sent) {
+                    sleep_or_wake(every.saturating_sub(sent.elapsed()), &state).await;
                 }
             }
             Ok(Ok(None)) => {
                 // CAS conflict during renewal: re-read to distinguish takeover
                 // from our own previous timed-out write landing.
-                let read =
-                    tokio::time::timeout(timeout, sink.read_lease_guarded(&lease.stream)).await;
+                let read = patience
+                    .give(left, sink.read_lease_guarded(&lease.stream))
+                    .await;
                 match read {
                     Ok(Ok((Some(other), _))) if other.run != lease.run => {
                         let who = owner_label(&other);
@@ -1544,13 +1623,24 @@ async fn reclaim(
     sink: &Arc<dyn Sink>,
     lease: &mut Lease,
     every: Duration,
-    attempt: Duration,
+    patience: &mut Patience,
     retry: Duration,
     state: &LeaseState,
 ) -> Option<LeaseToken> {
+    // silence would look like a pipeline that stopped trying
+    let mut last_warned: Option<Instant> = None;
+    let mut warn = |why: String| {
+        if last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+            tracing::warn!(target: "pg2osync::lease",
+                "cannot reclaim the lease of {}: {why}; retrying", state.desc);
+            last_warned = Some(Instant::now());
+        }
+    };
     let mut absent_since: Option<Instant> = None;
     while !state.released.load(Ordering::Acquire) && state.status() == LeaseStatus::Fenced {
-        let read = tokio::time::timeout(attempt, sink.read_lease_guarded(&lease.stream)).await;
+        let read = patience
+            .give(LONGEST_ATTEMPT, sink.read_lease_guarded(&lease.stream))
+            .await;
         let (existing, token) = match read {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) if matches!(e, CoreError::SinkAuth(_)) => {
@@ -1567,7 +1657,13 @@ async fn reclaim(
                 ));
                 return None;
             }
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(e)) => {
+                warn(e.to_string());
+                sleep_or_wake(every, state).await;
+                continue;
+            }
+            Err(_) => {
+                warn("no answer in time".into());
                 sleep_or_wake(every, state).await;
                 continue;
             }
@@ -1600,15 +1696,17 @@ async fn reclaim(
             .max(lease.counter)
             + 1;
         lease.refreshed_at_epoch = epoch_seconds();
-        match tokio::time::timeout(
-            attempt,
-            sink.write_lease_if_unchanged(lease, token.as_ref()),
-        )
-        .await
+        let sent = Instant::now();
+        match patience
+            .give(
+                LONGEST_ATTEMPT,
+                sink.write_lease_if_unchanged(lease, token.as_ref()),
+            )
+            .await
         {
             Ok(Ok(Some(new_token))) => {
                 state.clear_auth_failed();
-                state.mark_reclaimed(Instant::now());
+                state.mark_reclaimed(sent);
                 return Some(new_token);
             }
             // Conflict: back off and re-read to check who changed or created it.
@@ -1629,7 +1727,12 @@ async fn reclaim(
                 ));
                 return None;
             }
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(e)) => {
+                warn(e.to_string());
+                sleep_or_wake(retry, state).await;
+            }
+            Err(_) => {
+                warn("no answer in time".into());
                 sleep_or_wake(retry, state).await;
             }
         }
