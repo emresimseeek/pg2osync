@@ -306,6 +306,26 @@ against the table. A document whose row is gone is named; with `--delete` it is
 removed. Only keys move between the two sides, which is what makes this far
 cheaper than a reindex.
 
+The key a row is looked up by is taken from the document's `_id`, or, under an
+`id` template or a composite key, from a `_source` that renders that `_id`
+again. It is never the value the index sorts by. Where neither gives a key for
+certain, the document is counted as **left alone** and not removed: a document
+written by hand under an `_id` its own content does not make, a key type
+other than `int2`, `int4`, `int8`, `oid`, `numeric`, `float4`, `float8`,
+`bool`, `text`, `varchar`, `char(n)`, `citext`, `uuid`, `bytea`, `date`,
+`timestamp`, `timestamptz`, `inet`, an enum or a domain over one of these; an
+`id` template without the key column; in poll mode, a `numeric` key. A key
+field the target cannot sort stops the command before it removes anything.
+
+> **Releases up to 2.1.0 could remove documents of rows that exist.** They
+> looked rows up by the sort value. `reconcile --delete` was affected where the
+> key is `bytea`, where the key field has a lowercasing normalizer,
+> `ignore_above` or a `float` mapping, and where the key is `float4` or
+> `float8`. `rejects --replay` removed a `bytea`-keyed (on MySQL a
+> binary-keyed) document instead of writing it again. Run the report
+> (`reconcile` without `--delete`) with this version and compare the index's
+> count with the table's; `pg2osync resnapshot` brings removed documents back.
+
 It reads PostgreSQL sources only; on a MySQL source the command refuses to run.
 There, documents whose rows are gone are removed by rebuilding the index with
 [`reindex`](configuration.md#rebuilding-an-index).

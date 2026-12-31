@@ -5,12 +5,14 @@
 //! mode genuinely cannot see a hard delete, an incident can leave the two out
 //! of step, and until now there was no tool that could say whether they were.
 //!
-//! Documents are compared by key rather than by content: only keys move
-//! between the two sides, which is what makes this far cheaper than a reindex.
+//! Documents are compared by key rather than by content, which is what makes
+//! this far cheaper than a reindex. The key is never what the index sorts by:
+//! [`crate::keys`] says where it is taken from.
 
+use crate::keys::{self, Identity, KeyLookup};
 use anyhow::{Context as _, Result};
-use pg2osync_core::sink::{ConditionalDelete, Sink};
-use pg2osync_engine::mapping::IndexTarget;
+use pg2osync_core::sink::{ConditionalDelete, ScannedKey, Sink};
+use pg2osync_engine::mapping::{IdTemplate, IndexTarget};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -19,6 +21,8 @@ use std::sync::Arc;
 /// How many documents to read from the index, and check against the source,
 /// at a time. Bounds both the query size and the memory this holds.
 const PAGE: usize = 1000;
+/// Documents read at a time where their `_source` holds the key.
+const SOURCES: usize = 50;
 
 pub struct Table {
     /// Whether row level security may filter the rows compared, as it does
@@ -29,7 +33,14 @@ pub struct Table {
     /// template's pattern claims every index it matches, so each of those is
     /// walked — the same claim a TRUNCATE makes.
     pub target: IndexTarget,
+    /// The column the index is paged by.
     pub key_column: String,
+    /// The `id` template, when the section has one.
+    pub id: Option<String>,
+    /// The key as the section declares it: what a polled table's ids are made
+    /// of, and a table's whose catalog names no primary key.
+    pub declared_key: Vec<String>,
+    pub polled: bool,
     /// The join field and this table's relation name in it, when the index is
     /// shared: the scan is narrowed to this table's documents, or the other
     /// table's would all read as orphans of this one.
@@ -59,6 +70,10 @@ pub struct Report {
     /// Documents skipped during `--delete` because the row re-appeared in the
     /// source or the target document changed after it was scanned.
     pub skipped: usize,
+    /// Documents of which it cannot be told whether their row is there.
+    pub unjudged_count: usize,
+    /// Bounded sample of them, with why.
+    pub unjudged: Vec<(String, String)>,
 }
 
 impl Report {
@@ -71,6 +86,15 @@ impl Report {
             stray_count: 0,
             stray: Vec::new(),
             skipped: 0,
+            unjudged_count: 0,
+            unjudged: Vec::new(),
+        }
+    }
+
+    fn record_unjudged(&mut self, id: String, why: String) {
+        self.unjudged_count += 1;
+        if self.unjudged.len() < MAX_REPORT_EXAMPLES {
+            self.unjudged.push((id, why));
         }
     }
 
@@ -95,7 +119,8 @@ impl Report {
 struct Candidate {
     index: String,
     id: String,
-    key: Value,
+    /// The key its row is looked up by.
+    key: String,
     routing: Option<String>,
     concurrency: Option<(u64, u64)>,
 }
@@ -146,6 +171,96 @@ fn by_key(
     expected
 }
 
+/// How the rows behind the documents of one table are found.
+struct Rows {
+    /// The columns a key is made of.
+    columns: Vec<String>,
+    template: Option<IdTemplate>,
+    /// The column a row is looked up by.
+    column: String,
+    lookup: KeyLookup,
+}
+
+impl Rows {
+    async fn of(client: &tokio_postgres::Client, table: &Table) -> Result<Self> {
+        let catalog = crate::backfill::columns_of(client, &table.qualified)
+            .await
+            .with_context(|| format!("cannot read the columns of {}", table.qualified))?;
+        let mut columns: Vec<String> = catalog
+            .iter()
+            .filter(|c| c.is_pk)
+            .map(|c| c.name.clone())
+            .collect();
+        if table.polled || columns.is_empty() {
+            columns = table.declared_key.clone();
+        }
+        let template = table
+            .id
+            .as_deref()
+            .map(|spec| IdTemplate::parse(spec, &columns))
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{}: {e}", table.qualified))?;
+        // where the id is the key itself, that column finds the row, whatever
+        // the index is paged by
+        let column = match (&template, columns.as_slice()) {
+            (None, [one]) => one.clone(),
+            _ => table.key_column.clone(),
+        };
+        let oid = catalog
+            .iter()
+            .find(|c| c.name == column)
+            .with_context(|| format!("{} has no column {column}", table.qualified))?
+            .type_oid;
+        let lookup = keys::lookup_of(client, oid, table.polled).await?;
+        Ok(Self {
+            columns,
+            template,
+            column,
+            lookup,
+        })
+    }
+
+    fn identity(&self) -> Identity<'_> {
+        Identity {
+            columns: &self.columns,
+            template: self.template.as_ref(),
+            column: &self.column,
+            lookup: &self.lookup,
+        }
+    }
+}
+
+/// The key of each document of a page, or why it has none.
+async fn keys_of_page(
+    sink: &dyn Sink,
+    rows: &Rows,
+    index: &str,
+    page: &[ScannedKey],
+) -> Result<Vec<Result<String, String>>> {
+    let identity = rows.identity();
+    if identity.id_is_the_key() {
+        return Ok(page.iter().map(|e| identity.key(&e.id, None)).collect());
+    }
+    let mut keys = Vec::with_capacity(page.len());
+    for group in page.chunks(SOURCES) {
+        let ids: Vec<(String, Option<String>)> = group
+            .iter()
+            .map(|e| (e.id.clone(), e.routing.clone()))
+            .collect();
+        let sources = sink
+            .get_documents(index, &ids)
+            .await
+            .with_context(|| format!("cannot read documents of {index}"))?;
+        keys.extend(
+            group
+                .iter()
+                .zip(sources)
+                .map(|(entry, source)| identity.key(&entry.id, source.as_ref())),
+        );
+    }
+    Ok(keys)
+}
+
 /// Compare a table's index, or every index its template claims, against the
 /// table, one report per concrete index.
 ///
@@ -175,6 +290,7 @@ pub async fn table(
         }
     };
     let columns = &columns;
+    let rows = &Rows::of(client, table).await?;
     walk_then_delete(
         indices,
         |index| async move {
@@ -191,7 +307,7 @@ pub async fn table(
             {
                 return Ok(Report::empty(index));
             }
-            one_index_bounded(client, sink, table, columns, index, None).await
+            one_index_bounded(client, sink, table, rows, columns, index, None).await
         },
         delete,
         |index| async move {
@@ -201,6 +317,7 @@ pub async fn table(
                 client,
                 sink,
                 table,
+                rows,
                 columns,
                 index,
                 Some((&mut skipped, &mut rejected)),
@@ -215,6 +332,7 @@ pub async fn table(
 async fn recheck_candidates(
     client: &tokio_postgres::Client,
     table: &Table,
+    found: &Rows,
     columns: &[(String, u32)],
     candidates: Vec<Candidate>,
 ) -> Result<(Vec<Candidate>, usize)> {
@@ -222,10 +340,15 @@ async fn recheck_candidates(
     let mut skipped = 0usize;
     let mut key_types = pg2osync_source::children::ColumnTypeCache::new();
     for chunk in candidates.chunks(PAGE) {
-        let keys: Vec<String> = chunk.iter().map(|c| render_key(&c.key)).collect();
-        let expected = expected_indices(client, table, columns, &keys, &mut key_types).await?;
+        let keys: Vec<String> = chunk.iter().map(|c| c.key.clone()).collect();
+        let (expected, refused) =
+            expected_indices(client, table, found, columns, &keys, &mut key_types).await?;
         for candidate in chunk {
-            match classify(&candidate.index, expected.get(&render_key(&candidate.key))) {
+            if refused.contains(&candidate.key) {
+                skipped += 1;
+                continue;
+            }
+            match classify(&candidate.index, expected.get(&candidate.key)) {
                 Verdict::Ok => {
                     tracing::info!(
                         target: "pg2osync::reconcile",
@@ -325,6 +448,7 @@ async fn one_index_bounded(
     client: &tokio_postgres::Client,
     sink: &Arc<dyn Sink>,
     table: &Table,
+    rows: &Rows,
     columns: &[(String, u32)],
     index: String,
     mut delete_state: Option<(&mut usize, &mut usize)>,
@@ -357,43 +481,49 @@ async fn one_index_bounded(
         after = next;
         report.scanned += page.len();
 
-        let keys: Vec<String> = page.iter().map(|entry| render_key(&entry.key)).collect();
-        let expected = expected_indices(client, table, columns, &keys, &mut key_types).await?;
+        let keys = keys_of_page(sink.as_ref(), rows, &report.index, page).await?;
+        let asked: BTreeSet<&String> = keys.iter().filter_map(|k| k.as_ref().ok()).collect();
+        let asked: Vec<String> = asked.into_iter().cloned().collect();
+        let (expected, refused) =
+            expected_indices(client, table, rows, columns, &asked, &mut key_types).await?;
         let mut page_candidates = Vec::new();
-        for entry in page {
-            match classify(&report.index, expected.get(&render_key(&entry.key))) {
-                Verdict::Ok => {}
+        for (entry, key) in page.iter().zip(keys) {
+            let key = match key {
+                Ok(key) if refused.contains(&key) => {
+                    let why = format!("its {} is not one a row can hold", rows.column);
+                    report.record_unjudged(entry.id.clone(), why);
+                    continue;
+                }
+                Ok(key) => key,
+                Err(why) => {
+                    report.record_unjudged(entry.id.clone(), why);
+                    continue;
+                }
+            };
+            match classify(&report.index, expected.get(&key)) {
+                Verdict::Ok => continue,
                 Verdict::Orphan => {
                     report.record_orphan(entry.id.clone(), entry.routing.clone());
-                    if delete_state.is_some() {
-                        page_candidates.push(Candidate {
-                            index: report.index.clone(),
-                            id: entry.id.clone(),
-                            key: entry.key.clone(),
-                            routing: entry.routing.clone(),
-                            concurrency: entry.concurrency,
-                        });
-                    }
                 }
                 Verdict::Stray { belongs_in } => {
                     report.record_stray(entry.id.clone(), entry.routing.clone(), belongs_in);
-                    if delete_state.is_some() {
-                        page_candidates.push(Candidate {
-                            index: report.index.clone(),
-                            id: entry.id.clone(),
-                            key: entry.key.clone(),
-                            routing: entry.routing.clone(),
-                            concurrency: entry.concurrency,
-                        });
-                    }
                 }
+            }
+            if delete_state.is_some() {
+                page_candidates.push(Candidate {
+                    index: report.index.clone(),
+                    id: entry.id.clone(),
+                    key,
+                    routing: entry.routing.clone(),
+                    concurrency: entry.concurrency,
+                });
             }
         }
         if let Some((skipped_total, rejected_total)) = delete_state.as_mut()
             && !page_candidates.is_empty()
         {
             let (still_doomed, recheck_skipped) =
-                recheck_candidates(client, table, columns, page_candidates).await?;
+                recheck_candidates(client, table, rows, columns, page_candidates).await?;
             **skipped_total += recheck_skipped;
             if !still_doomed.is_empty() {
                 let deletes = build_conditional_deletes(&still_doomed)?;
@@ -469,31 +599,72 @@ pub(crate) async fn template_columns(
         .collect()
 }
 
+/// The indices the rows of each key would be filed in.
+type Expected = HashMap<String, BTreeSet<String>>;
+
 /// For each of these keys the source still has a row for, the indices the
-/// stream would file its rows in.
-///
-/// Keys are bound as `$1::text[]::<array_type>` so PostgreSQL keeps the key
-/// column uncast and can use its B-tree index for integer, uuid, and text keys.
+/// stream would file its rows in, and the keys that are no value of the
+/// column's type.
 async fn expected_indices(
     client: &tokio_postgres::Client,
     table: &Table,
+    found: &Rows,
     columns: &[(String, u32)],
     keys: &[String],
     key_types: &mut pg2osync_source::children::ColumnTypeCache,
-) -> Result<HashMap<String, BTreeSet<String>>> {
+) -> Result<(Expected, BTreeSet<String>)> {
+    let (mut rendered, mut refused) = (Vec::new(), BTreeSet::new());
+    let mut groups = vec![keys];
+    while let Some(group) = groups.pop() {
+        if group.is_empty() {
+            continue;
+        }
+        match rows_of(client, table, found, columns, group, key_types).await {
+            Ok(rows) => rendered.extend(rows),
+            // one bad key fails the statement for all of them
+            Err(e) if is_data_error(&e) => {
+                if let [one] = group {
+                    refused.insert(one.clone());
+                } else {
+                    let (low, high) = group.split_at(group.len() / 2);
+                    groups.extend([low, high]);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((by_key(rendered), refused))
+}
+
+fn is_data_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<tokio_postgres::Error>()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code.code().starts_with("22"))
+}
+
+/// The rows of these keys, each under the key as it was asked for: a row's own
+/// text of it may be written another way, and would then look like no row.
+async fn rows_of(
+    client: &tokio_postgres::Client,
+    table: &Table,
+    found: &Rows,
+    columns: &[(String, u32)],
+    keys: &[String],
+    key_types: &mut pg2osync_source::children::ColumnTypeCache,
+) -> Result<Vec<(String, String)>> {
     let (schema, tbl_name) = crate::backfill::split_qualified(&table.qualified);
     let array_type = pg2osync_source::children::array_type_of(
         client,
         key_types,
         schema,
         tbl_name,
-        &table.key_column,
+        &found.column,
     )
     .await
     .with_context(|| {
         format!(
             "cannot inspect key type of {}.{}",
-            table.qualified, table.key_column
+            table.qualified, found.column
         )
     })?;
     // a soft-deleted row still exists, and must still count as gone
@@ -507,14 +678,19 @@ async fn expected_indices(
             row_filter.to_sql(&crate::backfill::pg_dialect_bare())
         ));
     }
-    let key = quote_ident(&table.key_column);
     let selected: String = columns
         .iter()
         .map(|(name, _)| format!(", {}::text", quote_ident(name)))
         .collect();
+    let tbl = qualify(&table.qualified);
+    // the key column stays uncast, so that its index is used
     let sql = format!(
-        "SELECT {key}::text{selected} FROM {tbl} WHERE {key} = ANY($1::text[]::{array_type}){filter}",
-        tbl = qualify(&table.qualified),
+        "SELECT pg2osync_asked.pg2osync_key{selected} \
+           FROM unnest($1::text[]) AS pg2osync_asked(pg2osync_key) \
+           JOIN {tbl} ON {tbl}.{key} = pg2osync_asked.pg2osync_key::{scalar} \
+          WHERE true{filter}",
+        key = quote_ident(&found.column),
+        scalar = array_type.strip_suffix("[]").unwrap_or(&array_type),
     );
     let read = async {
         pg2osync_source::tls::begin_row_read(client, table.policies_filter_rows).await?;
@@ -522,11 +698,15 @@ async fn expected_indices(
         pg2osync_source::tls::end_row_read(client).await?;
         Ok::<_, tokio_postgres::Error>(rows)
     };
-    let rows = read
-        .await
-        .with_context(|| format!("cannot read keys of {}", table.qualified))?;
-    let rendered = rows
-        .iter()
+    let rows = match read.await {
+        Ok(rows) => rows,
+        Err(e) => {
+            // the connection is asked again for the other keys
+            client.batch_execute("ROLLBACK").await.ok();
+            return Err(e).with_context(|| format!("cannot read keys of {}", table.qualified));
+        }
+    };
+    rows.iter()
         .map(|row| {
             let key: String = row.get(0);
             let values: Vec<Option<String>> = (1..=columns.len()).map(|i| row.get(i)).collect();
@@ -537,8 +717,7 @@ async fn expected_indices(
                 .map_err(|e| anyhow::anyhow!("{}: the row with key {key}: {e}", table.qualified))?;
             Ok((key, index))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(by_key(rendered))
+        .collect()
 }
 
 /// The index one row renders, from its template columns as text.
@@ -874,7 +1053,7 @@ mod tests {
         let err = build_conditional_deletes(&[Candidate {
             index: "orders".into(),
             id: "1".into(),
-            key: json!(1),
+            key: "1".into(),
             routing: None,
             concurrency: None,
         }])
@@ -1263,7 +1442,7 @@ mod tests {
         let candidate = Candidate {
             index: "orders".into(),
             id: "1".into(),
-            key: json!(1),
+            key: "1".into(),
             routing: None,
             concurrency: Some((5, 1)),
         };
@@ -1277,7 +1456,7 @@ mod tests {
         let unguarded = Candidate {
             index: "orders".into(),
             id: "2".into(),
-            key: json!(2),
+            key: "2".into(),
             routing: None,
             concurrency: None,
         };
@@ -1474,7 +1653,7 @@ mod tests {
         let candidate = Candidate {
             index: "orders".into(),
             id: "42".into(),
-            key: json!(42),
+            key: "42".into(),
             routing: None,
             concurrency: Some((7, 1)),
         };

@@ -2577,8 +2577,9 @@ replay_cleanup() {
 }
 trap 'cleanup; resume_cleanup; types_cleanup; child_cleanup; where_cleanup; events_cleanup; pipe_cleanup; append_cleanup; routing_cleanup; through_cleanup; pseudo_cleanup; rl_cleanup; agg_cleanup; element_cleanup; flatten_cleanup; add_cleanup; nested_cleanup; lease_cleanup; replay_cleanup' EXIT
 
-my "DROP TABLE IF EXISTS replay_probe; CREATE TABLE replay_probe(id bigint primary key, amount varchar(40));"
-my "INSERT INTO replay_probe VALUES (1,'not-a-number');"
+# the document holds base64 of the key, which finds no row unless decoded
+my "DROP TABLE IF EXISTS replay_probe; CREATE TABLE replay_probe(id varbinary(8) primary key, amount varchar(40));"
+my "INSERT INTO replay_probe VALUES (0x01,'not-a-number');"
 curl -s -XDELETE "$OS/e2e_mysql_replay?ignore_unavailable=true" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_rejects" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$RPSID" > /dev/null
@@ -2611,7 +2612,7 @@ else
   bad "MySQL rejects --replay failed: $out"
 fi
 refresh
-check "MySQL replayed row is indexed" "$(os_field e2e_mysql_replay 1 amount)" "not-a-number"
+check "MySQL replayed row is indexed" "$(os_field e2e_mysql_replay AQ%3D%3D amount)" "not-a-number"
 curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null
 check "MySQL quarantine store is empty after replay" \
   "$(curl -s "$OS/.pg2osync_rejects/_count" | jqf "d.get('count', 0)")" "0"
