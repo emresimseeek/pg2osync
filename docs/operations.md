@@ -656,6 +656,14 @@ target for longer than `index.gc_deletes` (60 seconds by default) can still brin
 back a row that was deleted in between. On a target that stalls that long, raise
 `index.gc_deletes` on the index.
 
+`resnapshot` beside a running pipeline fails at its end if the table was
+emptied while it was read, because rows read before could have been written
+back after the pipeline removed them. MySQL sources look for a `TRUNCATE` in the
+binlog. PostgreSQL sources see that the files behind the table changed, which
+also happens with `VACUUM FULL`, `CLUSTER`, a rewriting `ALTER TABLE` or a
+change of partitions; the message says what to do in each case. After a
+`TRUNCATE`, rebuild the index with `pg2osync reindex --table … --alias …`.
+
 Use `resnapshot` after a mapping change, or after fixing something that wrote a
 wrong value.
 

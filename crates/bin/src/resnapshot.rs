@@ -114,6 +114,111 @@ impl PageGuard {
     }
 }
 
+/// What tells whether a table was emptied while it was being read.
+enum TableMark {
+    /// The files behind the table and its partitions.
+    Postgres(String),
+    /// Where the binlog stood.
+    MySql(String, u32),
+}
+
+impl TableMark {
+    async fn take(cfg: &AppConfig, source_url: &str, admin_url: &str, table: &str) -> Result<Self> {
+        if cfg.source.flavor == "mysql" {
+            let mut conn = mysql_connection(cfg, source_url).await?;
+            let (file, pos) = pg2osync_source_mysql::catalog::master_position(&mut conn).await?;
+            return Ok(Self::MySql(file, pos));
+        }
+        Ok(Self::Postgres(
+            postgres_files(cfg, source_url, admin_url, table).await?,
+        ))
+    }
+
+    /// Fails when the copy just written may hold rows the table has dropped.
+    async fn check(
+        &self,
+        cfg: &AppConfig,
+        source_url: &str,
+        admin_url: &str,
+        table: &str,
+    ) -> Result<()> {
+        let rebuild = format!(
+            "documents of removed rows may have been written back, and running resnapshot \
+             again does not remove them. Stop the pipeline and rebuild the index with \
+             `pg2osync reindex --table {table} --alias <alias>`"
+        );
+        match self {
+            Self::MySql(file, pos) => {
+                let mut conn = mysql_connection(cfg, source_url).await?;
+                let (schema, name) = table.split_once('.').unwrap_or(("", table));
+                let truncated = pg2osync_source_mysql::catalog::truncated_since(
+                    &mut conn,
+                    (file, *pos),
+                    schema,
+                    name,
+                )
+                .await
+                .with_context(|| {
+                    format!("cannot tell whether {table} was truncated while it was read")
+                })?;
+                if truncated {
+                    bail!("{table} was truncated while resnapshot ran: {rebuild}");
+                }
+            }
+            Self::Postgres(files) => {
+                if *files != postgres_files(cfg, source_url, admin_url, table).await? {
+                    bail!(
+                        "the storage of {table} was replaced while resnapshot ran: TRUNCATE, \
+                         VACUUM FULL, CLUSTER, a rewriting ALTER TABLE or a change of its \
+                         partitions. After a TRUNCATE or a removed partition, {rebuild}. After \
+                         the others, run resnapshot again"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn mysql_connection(
+    cfg: &AppConfig,
+    source_url: &str,
+) -> Result<pg2osync_source_mysql::connection::MySqlConnection> {
+    let src_cfg = run::mysql_config_for(cfg, source_url, None)?;
+    Ok(pg2osync_source_mysql::runner::MySqlSource::new(src_cfg)
+        .admin_connection()
+        .await?)
+}
+
+async fn postgres_files(
+    cfg: &AppConfig,
+    source_url: &str,
+    admin_url: &str,
+    table: &str,
+) -> Result<String> {
+    let admin = pg2osync_source::tls::connect_with_options(
+        &cfg.tls_settings(source_url)?,
+        admin_url,
+        &cfg.source.sql_session_options(),
+    )
+    .await
+    .context("cannot connect to source PostgreSQL")?;
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    // a partitioned table has no file of its own, only its leaves do
+    let row = admin
+        .query_one(
+            "SELECT coalesce(string_agg(oid::text || ':' || \
+                    coalesce(pg_relation_filenode(oid)::text, ''), ',' ORDER BY oid), '') \
+             FROM (SELECT format('%I.%I', $1::text, $2::text)::regclass::oid AS oid \
+                   UNION SELECT relid::oid \
+                   FROM pg_partition_tree(format('%I.%I', $1::text, $2::text)::regclass)) t",
+            &[&schema, &name],
+        )
+        .await
+        .with_context(|| format!("cannot read the storage of {table}"))?;
+    Ok(row.get(0))
+}
+
 fn is_page_expired(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|c| c.to_string().contains(PAGE_EXPIRED_MARKER))
@@ -224,6 +329,13 @@ pub async fn run_for(
 
         let scope = LoadScope::resnapshot(qualified_table, filter)
             .with_table_filters(run::table_filters(cfg)?);
+        // Beside a running pipeline a `TRUNCATE` can be applied before the last
+        // row read ahead of it is written. With the pipeline stopped it is
+        // applied afterwards, and there is nothing to watch for.
+        let before = match page_guard {
+            Some(_) => Some(TableMark::take(cfg, source_url, admin_url, qualified_table).await?),
+            None => None,
+        };
         println!(
             "re-reading {qualified_table} into {index}{}",
             scope
@@ -265,6 +377,12 @@ pub async fn run_for(
             tracing::warn!(target: "pg2osync::resnapshot",
                 "the re-snapshot is written, but the index could not be refreshed, so it \
                  may not be searchable yet: {e}");
+        }
+        // only now is every row that was read also written
+        if let Some(before) = before {
+            before
+                .check(cfg, source_url, admin_url, qualified_table)
+                .await?;
         }
         println!(
             "re-snapshot of {qualified_table} finished in {:.1}s",

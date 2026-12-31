@@ -926,6 +926,32 @@ $BIN resnapshot -c "$RCONFIG" --table public.resume_probe >> "$LOG" 2>&1
 check "a re-snapshot does not move the checkpoint" \
   "$($BIN status -c "$RCONFIG" | grep -o 'position=[^ ]*' | head -1)" "$before"
 
+# A TRUNCATE beside a re-snapshot can be applied before the last row read ahead
+# of it is written. The command has to notice and fail.
+pg "DROP TABLE IF EXISTS rewrite_probe; CREATE TABLE rewrite_probe(id bigint primary key, v text);
+    INSERT INTO rewrite_probe SELECT g, 'x' FROM generate_series(1, 3000) g;" > /dev/null
+XCONFIG=$(mktemp /tmp/pg2osync-rewrite.XXXXXX)
+XOUT=$(mktemp /tmp/pg2osync-rewrite-out.XXXXXX)
+sed -e 's/^table = "public.resume_probe"/table = "public.rewrite_probe"/' \
+    -e 's/^index = "e2e_resume"/index = "e2e_resume_rewrite"/' \
+    -e 's/^\[target\]/[engine]\nload_max_rows_per_sec = 500\n\n[target]/' \
+    "$RCONFIG" > "$XCONFIG"
+# the first run creates the index, which the second needs to run without the lease
+$BIN resnapshot -c "$XCONFIG" --table public.rewrite_probe >> "$LOG" 2>&1
+$BIN resnapshot -c "$XCONFIG" --table public.rewrite_probe > "$XOUT" 2>&1 &
+rewrite=$!
+for _ in $(seq 1 100); do grep -q "re-reading" "$XOUT" && break; sleep 0.1; done
+pg "TRUNCATE rewrite_probe;" > /dev/null
+rewrite_exit=0; wait "$rewrite" || rewrite_exit=$?
+cat "$XOUT" >> "$LOG"
+check "a TRUNCATE under a re-snapshot fails the command" "$rewrite_exit" "1"
+if grep -q "the storage of public.rewrite_probe was replaced" "$XOUT"; then
+  ok "and it says which table and why"
+else
+  bad "no word of the TRUNCATE: $(tail -3 "$XOUT")"
+fi
+rm -f "$XCONFIG" "$XOUT"
+
 echo -e "\n\033[1m== 16. concurrent write requests ==\033[0m"
 # The write window is what the initial load is actually limited by, so the load
 # has to stay correct with several requests open at once — including the two
