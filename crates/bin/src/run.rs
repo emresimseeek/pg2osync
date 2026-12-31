@@ -171,6 +171,17 @@ pub async fn run_pipeline(
     secrets: ResolvedSecrets,
     rt: SourceRuntime,
 ) -> Result<()> {
+    if cfg.target.flavor == "opensearch" {
+        let url = target_url(&cfg)?;
+        let mut shutdown = rt.shutdown.clone();
+        while let Err(e) = pg2osync_sink::check_name_lookup(&url) {
+            tracing::warn!(target: "pg2osync::run", "{e}; retrying");
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            }
+        }
+    }
     let sink = build_sink(&cfg, secrets.target_password.clone())?;
     for note in embedded_children_with_own_section(&cfg)
         .into_iter()
@@ -287,18 +298,21 @@ pub(crate) fn attach_writing_sink(
     sink.clone()
 }
 
+fn target_url(cfg: &AppConfig) -> Result<String> {
+    match &cfg.target.url_env {
+        Some(key) => std::env::var(key)
+            .map_err(|_| anyhow::anyhow!("target.url_env={key:?} is set but variable is missing")),
+        None => Ok(cfg.target.url.clone()),
+    }
+}
+
 pub fn build_sink(cfg: &AppConfig, target_password: Option<String>) -> Result<Arc<dyn Sink>> {
     let api_key = cfg
         .target
         .api_key_env
         .as_ref()
         .and_then(|k| std::env::var(k).ok());
-    let url = match &cfg.target.url_env {
-        Some(key) => std::env::var(key).map_err(|_| {
-            anyhow::anyhow!("target.url_env={key:?} is set but variable is missing")
-        })?,
-        None => cfg.target.url.clone(),
-    };
+    let url = target_url(cfg)?;
     let retry = pg2osync_sink::RetryPolicy::new(
         cfg.engine.retry_max.max(1),
         cfg.engine.retry_backoff_ms.max(1),
@@ -1162,7 +1176,7 @@ fn publish_endpoints(
 }
 
 /// How one streaming attempt ended.
-enum AttemptEnd {
+pub(crate) enum AttemptEnd {
     /// The shutdown signal fired; nothing to retry.
     Shutdown,
     /// The stream stopped on its own. Streaming for `streamed_for` first is
@@ -1172,6 +1186,9 @@ enum AttemptEnd {
     /// immediately start a fresh attempt to recreate it, reload, and sweep.
     SlotLost { error: anyhow::Error },
 }
+
+/// How long an attempt whose lease was taken again has to end by itself.
+const DISCARDED_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Run attempts until one shuts down cleanly or the policy gives up.
 ///
@@ -1222,7 +1239,7 @@ struct StreamingClockState {
 /// an established replication handshake. Frozen when the stream ends so engine
 /// drain or checkpoint flush time never counts as healthy streaming.
 #[derive(Clone, Default)]
-struct StreamingSince(Arc<std::sync::Mutex<StreamingClockState>>);
+pub(crate) struct StreamingSince(Arc<std::sync::Mutex<StreamingClockState>>);
 
 impl StreamingSince {
     fn lock(&self) -> std::sync::MutexGuard<'_, StreamingClockState> {
@@ -1237,19 +1254,19 @@ impl StreamingSince {
         }
     }
 
-    fn mark_load_done(&self) {
+    pub(crate) fn mark_load_done(&self) {
         let mut state = self.lock();
         state.load_done = true;
         Self::maybe_start(&mut state);
     }
 
-    fn mark_connected(&self) {
+    pub(crate) fn mark_connected(&self) {
         let mut state = self.lock();
         state.connected = true;
         Self::maybe_start(&mut state);
     }
 
-    fn freeze(&self) {
+    pub(crate) fn freeze(&self) {
         let mut state = self.lock();
         if state.stopped.is_none() {
             state.stopped = Some(
@@ -1260,7 +1277,7 @@ impl StreamingSince {
         }
     }
 
-    fn elapsed(&self) -> std::time::Duration {
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
         let state = self.lock();
         if let Some(stopped) = state.stopped {
             return stopped;
@@ -1271,7 +1288,7 @@ impl StreamingSince {
     }
 }
 
-async fn stream_with_reconnect<A>(
+pub(crate) async fn stream_with_reconnect<A>(
     policy: ReconnectPolicy,
     metrics: SharedMetrics,
     shutdown: &watch::Receiver<bool>,
@@ -1303,13 +1320,23 @@ where
         let mut outcome = match &lease {
             Some(handle) => {
                 let handle = handle.clone();
+                let pinned = handle.generation();
                 tokio::select! {
+                    biased;
                     res = attempt(streaming_since.clone()) => res,
                     reason = handle.wait_taken_over() => {
                         metrics.set_source_connected(false);
                         metrics.set_state(SourceState::Halted);
                         return Err(anyhow::anyhow!("{reason}"));
                     }
+                    // Nothing else ends an attempt that has nothing to write.
+                    // One that has, ends on the refusal by itself, and may
+                    // have a better reason to give.
+                    error = async {
+                        let error = handle.wait_reclaimed(pinned).await;
+                        tokio::time::sleep(DISCARDED_GRACE).await;
+                        error
+                    } => Err(error.into()),
                 }
             }
             None => attempt(streaming_since.clone()).await,
@@ -1637,7 +1664,10 @@ where
 }
 
 /// A stored checkpoint is only usable when it belongs to this exact stream.
-fn usable_checkpoint(stored: Option<Checkpoint>, expected: &StreamId) -> Option<Checkpoint> {
+pub(crate) fn usable_checkpoint(
+    stored: Option<Checkpoint>,
+    expected: &StreamId,
+) -> Option<Checkpoint> {
     let stored = stored?;
     if stored.stream.source != expected.source || stored.stream.stream != expected.stream {
         tracing::warn!(target: "pg2osync::run",
@@ -2640,7 +2670,7 @@ async fn attempt_postgres(
     }
     let prev_gen = shared_state.lock().await.generation;
     let load_gen = state.generation;
-    reset_durable_if_new_generation(prev_gen, load_gen, current_wal_lsn, &ack_tx, &durable);
+    begin_replay(prev_gen, load_gen, current_wal_lsn, &ack_tx, &durable);
     if load_tables.is_empty() && !sweep_due {
         tracing::info!(target: "pg2osync::run",
             "resuming generation {load_gen} (base={}) at checkpoint {:?}",
@@ -3671,6 +3701,25 @@ fn reset_durable_if_new_generation(
     if next_gen > prev_gen || wal_below_durable {
         forget_previous_generation(ack_tx, durable);
     }
+}
+
+/// Set the feedback to PostgreSQL up for an attempt, which the server sends
+/// everything after the slot's position again.
+///
+/// The slot lags the checkpoint, so that includes transactions already written
+/// once. Written again, one is half applied for a while: a row it inserts and
+/// deletes exists between the two. Confirming past it then would mean it is not
+/// sent again should the second half fail, so nothing is confirmed until this
+/// attempt has persisted a position of its own.
+pub(crate) fn begin_replay(
+    prev_gen: u64,
+    next_gen: u64,
+    current_wal_lsn: Option<Lsn>,
+    ack_tx: &watch::Sender<Option<Position>>,
+    durable: &DurablePosition,
+) {
+    reset_durable_if_new_generation(prev_gen, next_gen, current_wal_lsn, ack_tx, durable);
+    durable.clear();
 }
 
 /// Settle the version base for resuming `stored` onto the source's current

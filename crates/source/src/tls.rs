@@ -189,7 +189,44 @@ pub async fn end_row_read(client: &Client) -> std::result::Result<(), tokio_post
     client.batch_execute("COMMIT").await
 }
 
-async fn open(tls: &TlsSettings, mut config: tokio_postgres::Config) -> Result<Client> {
+async fn open(tls: &TlsSettings, config: tokio_postgres::Config) -> Result<Client> {
+    let mut attempts = addressed(&config).await?;
+    let last = attempts.pop().unwrap_or(config);
+    for attempt in attempts {
+        // a server that answered and refused has had its say
+        match open_one(tls, attempt).await {
+            Err(e) if e.is_unreachable() => {}
+            outcome => return outcome,
+        }
+    }
+    open_one(tls, last).await
+}
+
+/// One configuration for each address of the server's name. `host` stays as it
+/// was written, so TLS verifies the certificate against it.
+///
+/// Sockets, a given `hostaddr` and a list of hosts are left as they are.
+async fn addressed(config: &tokio_postgres::Config) -> Result<Vec<tokio_postgres::Config>> {
+    let [tokio_postgres::config::Host::Tcp(host)] = config.get_hosts() else {
+        return Ok(vec![config.clone()]);
+    };
+    if !config.get_hostaddrs().is_empty() {
+        return Ok(vec![config.clone()]);
+    }
+    let addresses = pg2osync_tls::resolve::resolve(host)
+        .await
+        .map_err(|e| SourceError::connect("connection failed", e))?;
+    Ok(addresses
+        .into_iter()
+        .map(|address| {
+            let mut config = config.clone();
+            config.hostaddr(address);
+            config
+        })
+        .collect())
+}
+
+async fn open_one(tls: &TlsSettings, mut config: tokio_postgres::Config) -> Result<Client> {
     if tls.mode == SslMode::Disable {
         let (client, connection) = config
             .connect(tokio_postgres::NoTls)
@@ -269,6 +306,33 @@ fn client_certificate_hint(tls: &TlsSettings, message: &str) -> Option<String> {
     } else {
         "the server requires a client certificate; set [source] sslcert and sslkey".into()
     })
+}
+
+/// Point a replication connection at an address of its server, keeping the
+/// configured name as the one TLS asks for and verifies.
+pub(crate) async fn address_replication(
+    mut config: pgwire_replication::ReplicationConfig,
+) -> Result<pgwire_replication::ReplicationConfig> {
+    if config.host.parse::<std::net::IpAddr>().is_ok() || config.host.starts_with('/') {
+        return Ok(config);
+    }
+    let unresolved = |e| SourceError::connect("replication connect failed", e);
+    let addresses = pg2osync_tls::resolve::resolve(&config.host)
+        .await
+        .map_err(unresolved)?;
+    // The client connects from a task of its own, so which address answers
+    // has to be found out before; with only one there is nothing to choose.
+    let address = match addresses[..] {
+        [only] => only,
+        _ => pg2osync_tls::resolve::connect(&config.host, config.port)
+            .await
+            .and_then(|stream| stream.peer_addr())
+            .map_err(unresolved)?
+            .ip(),
+    };
+    let name = std::mem::replace(&mut config.host, address.to_string());
+    config.tls.sni_hostname.get_or_insert(name);
+    Ok(config)
 }
 
 /// The equivalent configuration for the replication transport.

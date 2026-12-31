@@ -1,0 +1,523 @@
+//! A PostgreSQL with one table, its write-ahead log and one replication slot,
+//! speaking pgoutput through [`ReplicationConnection`].
+
+use super::{Scenario, World};
+use bytes::Bytes;
+use pg2osync_source::runner::ReplicationConnection;
+use pgwire_replication::client::ReplicationEvent;
+use pgwire_replication::{Lsn, PgWireError};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+const REL_ID: u32 = 16_384;
+const INT8: u32 = 20;
+const TEXT: u32 = 25;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+    pub(crate) slot: i64,
+    pub(crate) body: String,
+}
+
+/// One committed transaction.
+pub(crate) struct Txn {
+    pub(crate) lsn: u64,
+    xid: u32,
+    changes: Vec<Vec<u8>>,
+    /// The documents it writes or removes, which the target has to have seen
+    /// before the slot may pass it.
+    pub(crate) touched: Vec<String>,
+    /// The table as it is after this transaction, and the next key, which is
+    /// what a standby that has replayed up to here holds.
+    rows_after: BTreeMap<i64, Row>,
+    next_key_after: i64,
+}
+
+pub(crate) struct Pg {
+    pub(crate) rows: BTreeMap<i64, Row>,
+    pub(crate) log: Vec<Arc<Txn>>,
+    /// The end of the log.
+    pub(crate) lsn: u64,
+    pub(crate) confirmed: u64,
+    pub(crate) timeline: u64,
+    pub(crate) slot_exists: bool,
+    pub(crate) slot_lost: bool,
+    initial: (BTreeMap<i64, Row>, i64),
+    /// The process whose replication session holds the slot.
+    holder: Option<usize>,
+    identity_full: bool,
+    derived_id: bool,
+    next_key: i64,
+    next_value: i64,
+    poisoned: bool,
+}
+
+fn tuple(values: &[Option<String>]) -> Vec<u8> {
+    let mut out = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        match value {
+            None => out.push(b'n'),
+            Some(text) => {
+                out.push(b't');
+                out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn full_tuple(id: i64, row: &Row) -> Vec<u8> {
+    tuple(&[
+        Some(id.to_string()),
+        Some(row.slot.to_string()),
+        Some(row.body.clone()),
+    ])
+}
+
+fn key_tuple(id: i64) -> Vec<u8> {
+    tuple(&[Some(id.to_string()), None, None])
+}
+
+fn message(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if tag != b'T' {
+        out.extend_from_slice(&REL_ID.to_be_bytes());
+    }
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+impl Pg {
+    pub(crate) fn new(scenario: &Scenario, rng: &mut super::Rng) -> Self {
+        let mut pg = Self {
+            rows: BTreeMap::new(),
+            log: Vec::new(),
+            lsn: 1_000,
+            confirmed: 1_000,
+            timeline: 1,
+            slot_exists: true,
+            slot_lost: false,
+            initial: Default::default(),
+            holder: None,
+            identity_full: scenario.identity_full,
+            derived_id: scenario.derived_id,
+            next_key: 0,
+            next_value: 0,
+            poisoned: false,
+        };
+        for _ in 0..rng.n(8) {
+            let row = pg.new_row();
+            pg.next_key += 1;
+            pg.rows.insert(pg.next_key, row);
+        }
+        pg.initial = (pg.rows.clone(), pg.next_key);
+        pg
+    }
+
+    fn new_row(&mut self) -> Row {
+        self.next_value += 1;
+        Row {
+            slot: self.next_value,
+            body: format!("b{}", self.next_value),
+        }
+    }
+
+    pub(crate) fn doc_id(&self, id: i64, row: &Row) -> String {
+        if self.derived_id {
+            format!("s{}", row.slot)
+        } else {
+            id.to_string()
+        }
+    }
+
+    pub(crate) fn documents(&self, _: &Scenario) -> BTreeMap<String, Value> {
+        self.rows
+            .iter()
+            .map(|(id, row)| {
+                (
+                    self.doc_id(*id, row),
+                    json!({"id": id, "slot": row.slot, "body": row.body}),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the pipeline is done: nothing left to load on this timeline,
+    /// and the slot at the last commit.
+    pub(crate) fn drained(&self, loaded_timeline: u64) -> bool {
+        loaded_timeline == self.timeline
+            && self.slot_exists
+            && !self.slot_lost
+            && self.confirmed >= self.log.last().map_or(0, |t| t.lsn + 8)
+    }
+
+    /// Create the slot, or replace an invalidated one.
+    pub(crate) fn ensure_slot(&mut self) {
+        if !self.slot_exists || self.slot_lost {
+            self.slot_exists = true;
+            self.slot_lost = false;
+            self.confirmed = self.lsn;
+        }
+    }
+
+    /// A standby is promoted, or the slot is invalidated.
+    pub(crate) fn break_continuity(&mut self, world: &World) {
+        if world.rng().percent(30) {
+            self.slot_lost = true;
+            world.count("slot invalidated");
+            world.trace(|| "slot invalidated".into());
+            return;
+        }
+        // The standby may not have replayed the last transactions.
+        let lost = [0, 0, 1, 3][world.rng().n(4) as usize].min(self.log.len() as u64);
+        for _ in 0..lost {
+            let txn = self.log.pop().unwrap();
+            self.lsn = txn.lsn - 100;
+            world.count("transaction lost in the promotion");
+        }
+        let (rows, next_key) = match self.log.last() {
+            Some(txn) => (txn.rows_after.clone(), txn.next_key_after),
+            None => self.initial.clone(),
+        };
+        self.rows = rows;
+        self.next_key = next_key;
+        self.timeline += 1;
+        // A failover slot is synchronised to the standby, a little behind.
+        self.slot_exists = world.rng().percent(50);
+        self.confirmed = self.confirmed.min(self.lsn);
+        if self.slot_exists {
+            world.count("promotion with the slot on the standby");
+        } else {
+            world.count("promotion without the slot");
+        }
+        // what the target has seen says nothing about what comes after
+        world.target.lock().unwrap().forget_seen();
+        let (timeline, slot) = (self.timeline, self.slot_exists);
+        let lsn = self.lsn;
+        world.trace(|| format!("timeline {timeline} at {lsn}, {lost} lost, slot there: {slot}"));
+    }
+
+    pub(crate) fn position(&self) -> String {
+        format!(
+            "confirmed {} of {}",
+            self.confirmed,
+            self.log.last().map_or(0, |t| t.lsn + 8)
+        )
+    }
+
+    fn relation(&self) -> Vec<u8> {
+        let mut out = vec![b'R'];
+        out.extend_from_slice(&REL_ID.to_be_bytes());
+        out.extend_from_slice(b"public\0posts\0");
+        out.push(if self.identity_full { b'f' } else { b'd' });
+        out.extend_from_slice(&3u16.to_be_bytes());
+        for (name, oid, key) in [
+            ("id", INT8, true),
+            ("slot", INT8, false),
+            ("body", TEXT, false),
+        ] {
+            out.push(u8::from(key || self.identity_full));
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(&oid.to_be_bytes());
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+        }
+        out
+    }
+
+    /// Commit a transaction that leaves no row behind. Returns its position.
+    pub(crate) fn insert_and_delete(&mut self) -> u64 {
+        let row = self.new_row();
+        self.next_key += 1;
+        let id = self.next_key;
+        let changes = vec![
+            message(b'I', &[b"N", &full_tuple(id, &row)]),
+            message(b'D', &[b"K", &key_tuple(id)]),
+        ];
+        let touched = vec![self.doc_id(id, &row)];
+        self.commit(changes, touched)
+    }
+
+    /// Commit one transaction of random changes.
+    pub(crate) fn transaction(&mut self, world: &World) {
+        let mut changes = Vec::new();
+        let mut touched = Vec::new();
+        let count = 1 + world.rng().n(4);
+        for _ in 0..count {
+            let pick = world.rng().n(100);
+            let ids: Vec<i64> = self.rows.keys().copied().collect();
+            let some = |world: &World| ids[world.rng().n(ids.len() as u64) as usize];
+            match pick {
+                0..=29 => {
+                    let mut row = self.new_row();
+                    if world.scenario.poison && !self.poisoned && world.rng().percent(30) {
+                        self.poisoned = true;
+                        row.body = "poison".into();
+                        world.count("poison row written");
+                    }
+                    self.next_key += 1;
+                    let id = self.next_key;
+                    changes.push(message(b'I', &[b"N", &full_tuple(id, &row)]));
+                    touched.push(self.doc_id(id, &row));
+                    self.rows.insert(id, row);
+                    world.count("insert");
+                }
+                30..=59 if !ids.is_empty() => {
+                    let id = some(world);
+                    let old = self.rows[&id].clone();
+                    let mut row = old.clone();
+                    row.body = self.new_row().body;
+                    changes.push(self.update(id, &old, id, &row));
+                    touched.push(self.doc_id(id, &row));
+                    self.rows.insert(id, row);
+                    world.count("update");
+                }
+                60..=74 if !ids.is_empty() => {
+                    let id = some(world);
+                    let row = self.rows.remove(&id).unwrap();
+                    changes.push(if self.identity_full {
+                        message(b'D', &[b"O", &full_tuple(id, &row)])
+                    } else {
+                        message(b'D', &[b"K", &key_tuple(id)])
+                    });
+                    touched.push(self.doc_id(id, &row));
+                    world.count("delete");
+                }
+                75..=84 if !ids.is_empty() => {
+                    let id = some(world);
+                    let row = self.rows.remove(&id).unwrap();
+                    self.next_key += 1;
+                    let new = self.next_key;
+                    changes.push(self.update(id, &row, new, &row));
+                    touched.push(self.doc_id(id, &row));
+                    touched.push(self.doc_id(new, &row));
+                    self.rows.insert(new, row);
+                    world.count("key change");
+                }
+                85..=94 if self.derived_id && ids.len() >= 2 => {
+                    let a = some(world);
+                    let b = some(world);
+                    if a == b {
+                        continue;
+                    }
+                    let (old_a, old_b) = (self.rows[&a].clone(), self.rows[&b].clone());
+                    let (mut new_a, mut new_b) = (old_a.clone(), old_b.clone());
+                    std::mem::swap(&mut new_a.slot, &mut new_b.slot);
+                    changes.push(self.update(a, &old_a, a, &new_a));
+                    changes.push(self.update(b, &old_b, b, &new_b));
+                    touched.push(self.doc_id(a, &new_a));
+                    touched.push(self.doc_id(b, &new_b));
+                    self.rows.insert(a, new_a);
+                    self.rows.insert(b, new_b);
+                    world.count("two rows swap their document id");
+                }
+                95..=99 if world.scenario.truncates => {
+                    touched.extend(
+                        std::mem::take(&mut self.rows)
+                            .iter()
+                            .map(|(id, row)| self.doc_id(*id, row)),
+                    );
+                    let mut out = vec![b'T'];
+                    out.extend_from_slice(&1u32.to_be_bytes());
+                    out.push(0);
+                    out.extend_from_slice(&REL_ID.to_be_bytes());
+                    changes.push(out);
+                    world.count("truncate");
+                }
+                _ => {}
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let ops: String = changes.iter().map(|c| c[0] as char).collect();
+        world.trace(|| format!("commit {ops} {touched:?}"));
+        self.commit(changes, touched);
+    }
+
+    fn commit(&mut self, changes: Vec<Vec<u8>>, touched: Vec<String>) -> u64 {
+        self.lsn += 100;
+        let lsn = self.lsn;
+        self.log.push(Arc::new(Txn {
+            lsn,
+            xid: (self.log.len() + 700) as u32,
+            changes,
+            touched,
+            rows_after: self.rows.clone(),
+            next_key_after: self.next_key,
+        }));
+        self.lsn += 8;
+        lsn
+    }
+
+    fn update(&self, old_id: i64, old: &Row, id: i64, row: &Row) -> Vec<u8> {
+        let new = full_tuple(id, row);
+        if self.identity_full {
+            message(b'U', &[b"O", &full_tuple(old_id, old), b"N", &new])
+        } else if old_id != id {
+            message(b'U', &[b"K", &key_tuple(old_id), b"N", &new])
+        } else {
+            message(b'U', &[b"N", &new])
+        }
+    }
+}
+
+/// One replication session.
+pub(crate) struct Connection {
+    world: Arc<World>,
+    process: usize,
+    timeline: u64,
+    /// Transactions up to here were already sent in this session.
+    sent: u64,
+    queue: VecDeque<ReplicationEvent>,
+    described: bool,
+}
+
+impl Connection {
+    /// `START_REPLICATION` from `start`, never before what the slot confirmed.
+    pub(crate) fn open(world: Arc<World>, process: usize, start: u64) -> Result<Self, PgWireError> {
+        let (sent, timeline) = {
+            let mut pg = world.pg.lock().unwrap();
+            // the server drops the session of a client that stopped answering
+            if pg.holder.is_some_and(|holder| !world.is_paused(holder)) {
+                drop(pg);
+                world.count("replication slot still active");
+                return Err(PgWireError::Server("replication slot is active".into()));
+            }
+            if !pg.slot_exists || pg.slot_lost {
+                return Err(PgWireError::Server(
+                    "can no longer get changes from replication slot".into(),
+                ));
+            }
+            pg.holder = Some(process);
+            (start.max(pg.confirmed), pg.timeline)
+        };
+        world.trace(|| format!("process {process} replicates from {sent}"));
+        Ok(Self {
+            world,
+            process,
+            timeline,
+            sent,
+            queue: VecDeque::new(),
+            described: false,
+        })
+    }
+
+    fn fill(&mut self) {
+        let pg = self.world.pg.lock().unwrap();
+        let Some(txn) = pg.log.iter().find(|t| t.lsn + 8 > self.sent) else {
+            return;
+        };
+        let data = |data: Vec<u8>| ReplicationEvent::XLogData {
+            wal_start: Lsn(txn.lsn),
+            wal_end: Lsn(0),
+            server_time_micros: 0,
+            data: Bytes::from(data),
+        };
+        self.queue.push_back(ReplicationEvent::Begin {
+            final_lsn: Lsn(txn.lsn),
+            xid: txn.xid,
+            commit_time_micros: 0,
+        });
+        if !self.described {
+            self.described = true;
+            self.queue.push_back(data(pg.relation()));
+        }
+        for change in &txn.changes {
+            self.queue.push_back(data(change.clone()));
+        }
+        self.queue.push_back(ReplicationEvent::Commit {
+            lsn: Lsn(txn.lsn),
+            end_lsn: Lsn(txn.lsn + 8),
+            commit_time_micros: 0,
+        });
+        self.sent = txn.lsn + 8;
+    }
+}
+
+#[async_trait::async_trait]
+impl ReplicationConnection for Connection {
+    async fn recv(&mut self) -> pgwire_replication::Result<Option<ReplicationEvent>> {
+        loop {
+            self.world.pause(20).await;
+            self.world.running(self.process).await;
+            if self.world.break_stream.swap(false, Ordering::Relaxed)
+                || self.world.fault(self.world.scenario.stream_breaks)
+            {
+                self.world.count("replication connection breaks");
+                return Err(PgWireError::Server("connection reset".into()));
+            }
+            if self.world.pg.lock().unwrap().timeline != self.timeline {
+                return Err(PgWireError::Server("the server was promoted".into()));
+            }
+            if self.world.pg.lock().unwrap().slot_lost {
+                return Err(PgWireError::Server(
+                    "can no longer get changes from replication slot".into(),
+                ));
+            }
+            if self.queue.is_empty() {
+                self.fill();
+            }
+            if let Some(event) = self.queue.pop_front() {
+                return Ok(Some(event));
+            }
+            self.world.pause(500).await;
+            if self.queue.is_empty() {
+                self.fill();
+            }
+            if self.queue.is_empty() {
+                let end = self.world.pg.lock().unwrap().lsn;
+                return Ok(Some(ReplicationEvent::KeepAlive {
+                    wal_end: Lsn(end),
+                    reply_requested: false,
+                    server_time_micros: 0,
+                }));
+            }
+        }
+    }
+
+    fn confirm(&mut self, lsn: Lsn) {
+        if self.world.is_paused(self.process) || self.world.feedback_lost.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pg = self.world.pg.lock().unwrap();
+        if lsn.0 <= pg.confirmed || pg.timeline != self.timeline || pg.slot_lost {
+            return;
+        }
+        let target = self.world.target.lock().unwrap();
+        let from = pg.confirmed;
+        for txn in pg
+            .log
+            .iter()
+            .filter(|t| t.lsn + 8 > from && t.lsn + 8 <= lsn.0)
+        {
+            for id in &txn.touched {
+                if target.seen(id) < txn.lsn {
+                    self.world.violation(format!(
+                        "the slot passed {} before the target had {id} of it",
+                        txn.lsn
+                    ));
+                }
+            }
+        }
+        drop(target);
+        self.world.trace(|| format!("slot confirmed {}", lsn.0));
+        pg.confirmed = lsn.0;
+    }
+
+    async fn close(&mut self) {}
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut pg = self.world.pg.lock().unwrap();
+        if pg.holder == Some(self.process) {
+            pg.holder = None;
+        }
+    }
+}

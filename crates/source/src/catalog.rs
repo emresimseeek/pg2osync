@@ -1536,6 +1536,7 @@ pub async fn fetch_live_identity_and_history(
     {
         cfg = cfg.with_application_name(app.to_string());
     }
+    let cfg = crate::tls::address_replication(cfg).await?;
     let mut client = ReplicationClient::connect_gated(cfg)
         .await
         .map_err(|e| SourceError::connect("replication connect_gated failed", e))?;

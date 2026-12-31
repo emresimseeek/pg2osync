@@ -400,6 +400,18 @@ curl -s localhost:9100/metrics | grep pg2osync_position
 lag that grows steadily means the sink cannot absorb the write rate, and
 PostgreSQL will retain WAL until it catches up.
 
+## Name resolution
+
+The names of the source and the target are looked up in `/etc/hosts` and with
+the servers, search list and options of `/etc/resolv.conf`. A search list entry
+that answers `SERVFAIL` is skipped, not fatal. TLS verifies the name as
+configured. Without a usable `/etc/resolv.conf` a named target is not contacted
+and the pipeline waits, logging why; no public DNS server is ever used instead.
+
+A target that is named only in `/etc/hosts` (`extra_hosts`, `--add-host`) can
+take some seconds for each new connection when the DNS server is slow or silent;
+use the IP address or a name that DNS knows.
+
 ## Secrets
 
 Every credential is an `*_env` option: the config file names an environment

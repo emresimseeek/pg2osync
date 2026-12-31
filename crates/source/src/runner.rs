@@ -122,6 +122,38 @@ pub fn feedback_lsn(
     wal_end.min(safe)
 }
 
+/// The replication connection as the stream loop uses it. The pipeline
+/// simulator stands in for the server here; a running pipeline has
+/// [`pgwire_replication::ReplicationClient`].
+#[async_trait::async_trait]
+pub trait ReplicationConnection: Send {
+    async fn recv(
+        &mut self,
+    ) -> pgwire_replication::Result<Option<pgwire_replication::client::ReplicationEvent>>;
+
+    /// Report `lsn` as flushed to the server.
+    fn confirm(&mut self, lsn: pgwire_replication::Lsn);
+
+    async fn close(&mut self);
+}
+
+#[async_trait::async_trait]
+impl ReplicationConnection for pgwire_replication::ReplicationClient {
+    async fn recv(
+        &mut self,
+    ) -> pgwire_replication::Result<Option<pgwire_replication::client::ReplicationEvent>> {
+        pgwire_replication::ReplicationClient::recv(self).await
+    }
+
+    fn confirm(&mut self, lsn: pgwire_replication::Lsn) {
+        self.update_applied_lsn(lsn);
+    }
+
+    async fn close(&mut self) {
+        self.shutdown().await.ok();
+    }
+}
+
 pub struct WalSource {
     cfg: WalSourceConfig,
     /// Tables seen in the stream that nothing maps, so the warning is said once
@@ -230,7 +262,6 @@ impl WalSource {
         shutdown: tokio::sync::watch::Receiver<bool>,
         admin: Option<&tokio_postgres::Client>,
     ) -> Result<()> {
-        use pgwire_replication::client::ReplicationEvent;
         use pgwire_replication::{ReplicationClient, ReplicationConfig};
 
         let start_lsn = self.cfg.start_lsn.unwrap_or(Lsn(0));
@@ -255,6 +286,7 @@ impl WalSource {
         {
             repl_cfg = repl_cfg.with_application_name(app.clone());
         }
+        let repl_cfg = crate::tls::address_replication(repl_cfg).await?;
         let mut client = ReplicationClient::connect(repl_cfg).await.map_err(|e| {
             if SourceError::is_pg_slot_lost_error(&e) {
                 SourceError::SlotLost(format!(
@@ -289,6 +321,19 @@ impl WalSource {
             client.shutdown().await.ok();
             return Ok(());
         }
+
+        self.stream_from(client, tx, shutdown, admin).await
+    }
+
+    /// Stream from a connection whose replication has already started.
+    pub async fn stream_from<C: ReplicationConnection>(
+        &mut self,
+        mut client: C,
+        tx: tokio::sync::mpsc::Sender<ChangeEvent>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        admin: Option<&tokio_postgres::Client>,
+    ) -> Result<()> {
+        use pgwire_replication::client::ReplicationEvent;
 
         // RELATION messages arrive after every relcache invalidation, so the
         // registry is upserted rather than built once at startup.
@@ -334,7 +379,7 @@ impl WalSource {
                 biased;
                 _ = wait_shutdown(&shutdown) => {
                     tracing::info!(target: "pg2osync::source", "shutdown requested");
-                    client.shutdown().await.ok();
+                    client.close().await;
                     return Ok(());
                 }
                 received = client.recv() => match received {
@@ -396,7 +441,7 @@ impl WalSource {
                     )
                     .await?
                     {
-                        client.shutdown().await.ok();
+                        client.close().await;
                         return Ok(());
                     }
                     // Everything held for this transaction resolves here, before
@@ -417,7 +462,7 @@ impl WalSource {
                         )
                         .await?
                         {
-                            client.shutdown().await.ok();
+                            client.close().await;
                             return Ok(());
                         }
                         for parent in std::mem::take(&mut truncated_child_parents) {
@@ -434,7 +479,7 @@ impl WalSource {
                             )
                             .await?
                             {
-                                client.shutdown().await.ok();
+                                client.close().await;
                                 return Ok(());
                             }
                         }
@@ -515,7 +560,7 @@ impl WalSource {
                             )
                             .await?
                             {
-                                client.shutdown().await.ok();
+                                client.close().await;
                                 return Ok(());
                             }
                             self.handle_truncate(
@@ -583,7 +628,7 @@ impl WalSource {
                                 )
                                 .await?
                             {
-                                client.shutdown().await.ok();
+                                client.close().await;
                                 return Ok(());
                             }
                             // A transaction large enough to matter is resolved in
@@ -607,7 +652,7 @@ impl WalSource {
                                 )
                                 .await?
                             {
-                                client.shutdown().await.ok();
+                                client.close().await;
                                 return Ok(());
                             }
                         }
@@ -650,7 +695,7 @@ impl WalSource {
                     // ahead of it would allow PG to discard WAL we cannot
                     // recover from after a crash
                     let safe = feedback_lsn(to_core_lsn(wal_end), self.cfg.durable.as_ref());
-                    client.update_applied_lsn(pgwire_replication::Lsn(safe.0));
+                    client.confirm(pgwire_replication::Lsn(safe.0));
                 }
                 other => {
                     tracing::debug!(target: "pg2osync::source", "ignoring event {other:?}");

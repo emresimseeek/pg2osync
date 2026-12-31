@@ -8,6 +8,7 @@ repository.workspace = true
 description = "PostgreSQL logical-replication source for pg2osync"
 
 [dependencies]
+async-trait.workspace = true
 base64 = "=0.23.1"
 bytes = "=1.12.2"
 futures = "=0.3.34"

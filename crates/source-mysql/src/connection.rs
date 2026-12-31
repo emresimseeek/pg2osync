@@ -12,7 +12,6 @@ use crate::packet::{MAX_PAYLOAD, frame_all, parse_greeting};
 use pg2osync_tls::{SslMode, TlsSettings};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const CLIENT_LONG_PASSWORD: u32 = 0x1;
 const CLIENT_LONG_FLAG: u32 = 0x4;
@@ -78,7 +77,7 @@ impl MySqlConnection {
     }
 
     pub async fn connect(cfg: &MySqlConfig) -> Result<Self> {
-        let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
+        let tcp = pg2osync_tls::resolve::connect(&cfg.host, cfg.port)
             .await
             .connect_ctx(|| "mysql tcp connect failed".into())?;
         tcp.set_nodelay(true).ok();

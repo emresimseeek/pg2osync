@@ -558,6 +558,7 @@ impl ElasticsearchSink {
         }
         let http = crate::apply_reqwest_tls(
             reqwest::Client::builder()
+                .dns_resolver(crate::SystemResolver)
                 .default_headers(headers)
                 .timeout(std::time::Duration::from_secs(30)),
             &clean_url,
@@ -665,6 +666,17 @@ impl ElasticsearchSink {
         path: &str,
         body: Option<String>,
     ) -> Result<(u16, Value), CoreError> {
+        self.send_within(method, path, body, None).await
+    }
+
+    /// [`Self::send`] for a request that may outlast the client's limit.
+    async fn send_within(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<String>,
+        limit: Option<std::time::Duration>,
+    ) -> Result<(u16, Value), CoreError> {
         let is_lease = path.contains("/_doc/lease-");
         let is_read_post = method == reqwest::Method::POST
             && (path.contains("/_search")
@@ -683,6 +695,9 @@ impl ElasticsearchSink {
             let url = format!("{}{}", self.base_url, path);
             let is_head = method == reqwest::Method::HEAD;
             let mut req = self.http.request(method, &url);
+            if let Some(limit) = limit {
+                req = req.timeout(limit);
+            }
             if let Some(b) = body {
                 req = req.header("Content-Type", "application/json").body(b);
             }
@@ -1164,10 +1179,11 @@ impl Sink for ElasticsearchSink {
             return self.truncate_at_version(index, version, &query).await;
         }
         let (status, body) = self
-            .send(
+            .send_within(
                 reqwest::Method::POST,
                 &format!("/{index}/_delete_by_query?refresh=true&conflicts=proceed"),
                 Some(json!({"query": query}).to_string()),
+                Some(crate::DELETE_BY_QUERY_TIMEOUT),
             )
             .await?;
         crate::check_delete_by_query(status, &format!("truncate {index}"), &body)
