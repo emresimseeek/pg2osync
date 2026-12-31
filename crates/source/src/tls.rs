@@ -116,6 +116,8 @@ pub async fn connect_with_options(
     let config: tokio_postgres::Config = url
         .parse()
         .map_err(|e| SourceError::Config(format!("invalid connection url: {e}")))?;
+    let mut config = config;
+    notice_dead_peer(&mut config, url);
     let mut with_options = config.clone();
     apply_session_options(&mut with_options, session);
 
@@ -142,6 +144,27 @@ pub async fn connect_with_options(
         }
     }
     Ok(client)
+}
+
+/// Have the kernel notice a server that is gone without closing, also in the
+/// middle of a query: a `COPY` may run as long as it likes, its peer may not be
+/// silent. What the URL sets itself is left alone. `TCP_USER_TIMEOUT` is
+/// Linux's; elsewhere data the server never acknowledges is given up on when
+/// the system's own retransmissions are.
+fn notice_dead_peer(config: &mut tokio_postgres::Config, url: &str) {
+    use std::time::Duration;
+    if !url.contains("keepalives") {
+        config
+            .keepalives_idle(Duration::from_secs(30))
+            .keepalives_interval(Duration::from_secs(10))
+            .keepalives_retries(3);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(Duration::from_secs(60));
+    }
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(Duration::from_secs(30));
+    }
 }
 
 fn refuses_startup_options(message: &str) -> bool {

@@ -14,6 +14,10 @@ use pg2osync_core::event::{ChangeEvent, RowChange, RowKind, TransactionBoundary}
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
+/// The longest the dump connection may say nothing. A server sends a heartbeat
+/// every 100 ms while its binlog is quiet, as it was asked to.
+const BINLOG_SILENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct MySqlSourceConfig {
     pub host: String,
@@ -240,7 +244,17 @@ impl MySqlSource {
                 return Ok(());
             }
             let pkt = tokio::select! {
-                pkt = conn.read_packet() => pkt.connect_ctx(|| "binlog stream failed".into())?,
+                pkt = tokio::time::timeout(BINLOG_SILENCE, conn.read_packet()) => pkt
+                    .unwrap_or_else(|_| {
+                        tracing::warn!(target: "pg2osync::source",
+                            "nothing from the source on the binlog connection for {}s: taking \
+                             it for gone and connecting again", BINLOG_SILENCE.as_secs());
+                        Err(MySqlError::connect(
+                            "the binlog connection went silent",
+                            std::io::Error::from(std::io::ErrorKind::TimedOut),
+                        ))
+                    })
+                    .connect_ctx(|| "binlog stream failed".into())?,
                 _ = wait_shutdown(&shutdown) => return Ok(()),
             };
             let Some((h, body)) = signal_on_first_binlog_packet(

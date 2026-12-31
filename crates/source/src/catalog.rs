@@ -1537,19 +1537,29 @@ pub async fn fetch_live_identity_and_history(
         cfg = cfg.with_application_name(app.to_string());
     }
     let cfg = crate::tls::address_replication(cfg).await?;
-    let mut client = ReplicationClient::connect_gated(cfg)
-        .await
-        .map_err(|e| SourceError::connect("replication connect_gated failed", e))?;
-    let ident = client
-        .identify_system()
-        .await
-        .map_err(|e| SourceError::connect("IDENTIFY_SYSTEM failed", e))?;
+    // this connection has no keepalive of its own, so each step has a limit
+    let mut client = crate::visibility::answered(async {
+        ReplicationClient::connect_gated(cfg)
+            .await
+            .map_err(|e| SourceError::connect("replication connect_gated failed", e))
+    })
+    .await?;
+    let ident = crate::visibility::answered(async {
+        client
+            .identify_system()
+            .await
+            .map_err(|e| SourceError::connect("IDENTIFY_SYSTEM failed", e))
+    })
+    .await?;
     let need_history =
         prev_timeline.is_some_and(|p| p != ident.timeline as i32) && ident.timeline > 1;
     let history = if need_history {
-        let th = client.timeline_history(ident.timeline).await.map_err(|e| {
-            SourceError::connect(format!("TIMELINE_HISTORY {} failed", ident.timeline), e)
-        })?;
+        let th = crate::visibility::answered(async {
+            client.timeline_history(ident.timeline).await.map_err(|e| {
+                SourceError::connect(format!("TIMELINE_HISTORY {} failed", ident.timeline), e)
+            })
+        })
+        .await?;
         Some(String::from_utf8_lossy(&th.content).into_owned())
     } else {
         None

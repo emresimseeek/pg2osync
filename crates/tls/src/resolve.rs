@@ -20,6 +20,9 @@ use tokio::net::TcpStream;
 /// that a network which drops these questions does not slow every connection.
 const AAAA_GRACE: Duration = Duration::from_millis(50);
 
+/// Limit for opening a connection.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
 /// Limit for one lookup, over all names of the search list.
 const LOOKUP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -60,7 +63,26 @@ pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect();
-    TcpStream::connect(&addresses[..]).await
+    let stream = tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect(&addresses[..]))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    notice_dead_peer(&stream)?;
+    Ok(stream)
+}
+
+/// Have the kernel notice a peer that is gone without closing. Keepalive probes
+/// find it while nothing is under way, `TCP_USER_TIMEOUT` while data waits to be
+/// acknowledged; the latter is Linux's alone.
+fn notice_dead_peer(stream: &TcpStream) -> io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    socket.set_tcp_keepalive(&keepalive)?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(60)))?;
+    Ok(())
 }
 
 /// The entries of a hosts file for a name, those of IPv4 first.

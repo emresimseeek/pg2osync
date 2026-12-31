@@ -301,7 +301,8 @@ impl Process {
         };
         let replicate = async {
             let mut wal = WalSource::new(self.wal_config(version_base))
-                .with_transactions(Arc::new(pg::Server::connect(world.clone())));
+                .with_transactions(Arc::new(pg::Server::connect(world.clone())))
+                .with_silence_limit(Duration::from_secs(60), !world.scenario.mute_walsender);
             let closed = events_tx.clone();
             // as `run` does: from wherever the slot is
             // `run` compares the timeline when it plans an attempt, not when

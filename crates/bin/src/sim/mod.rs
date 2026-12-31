@@ -68,6 +68,11 @@ pub(crate) struct Scenario {
     pub(crate) slow_commits: u64,
     /// The pipeline creates its slot itself, while writers are at work.
     pub(crate) fresh_slot: bool,
+    /// Percent of turns on which a connection to the source goes silent for
+    /// good without closing.
+    pub(crate) silences: u64,
+    /// The server has `wal_sender_timeout = 0` and asks for no reply.
+    pub(crate) mute_walsender: bool,
     /// The table is read again beside the running pipeline.
     pub(crate) resnapshot: bool,
     /// The pipelines are stopped, the index is built again, and they go on.
@@ -93,6 +98,8 @@ impl Scenario {
             failovers,
             slow_commits: [0, 20, 60][rng.n(3) as usize],
             fresh_slot: rng.percent(40),
+            silences: [0, 0, 1][rng.n(3) as usize],
+            mute_walsender: rng.percent(20),
             // Not beside a failover or a TRUNCATE. A `resnapshot` that lives
             // across either has pages in flight that neither the new
             // generation's sweep nor the truncate's deletes can reach.
@@ -394,15 +401,19 @@ async fn history(world: &Arc<World>) {
         .healed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(reindex) = reindex {
-        if reindex.await.is_err() {
-            world.violation("the reindex panicked".into());
+        match tokio::time::timeout(DRAIN, reindex).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => world.violation(format!("the reindex panicked: {e}")),
+            Err(_) => world.violation("the reindex never ended".into()),
         }
         stop = start(world, &mut processes);
     }
-    if let Some(resnapshot) = resnapshot
-        && resnapshot.await.is_err()
-    {
-        world.violation("the resnapshot panicked".into());
+    if let Some(resnapshot) = resnapshot {
+        match tokio::time::timeout(DRAIN, resnapshot).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => world.violation(format!("the resnapshot panicked: {e}")),
+            Err(_) => world.violation("the resnapshot never ended".into()),
+        }
     }
     let deadline = tokio::time::Instant::now() + DRAIN;
     loop {
@@ -461,6 +472,8 @@ mod tests {
             failovers: 0,
             slow_commits: 0,
             fresh_slot: false,
+            silences: 0,
+            mute_walsender: false,
             resnapshot: false,
             reindex: false,
         };
@@ -469,7 +482,10 @@ mod tests {
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let process = tokio::spawn(pipeline::process(world.clone(), 0, stopped));
             tokio::time::sleep(Duration::from_secs(5)).await;
-            world.pg.lock().unwrap().transaction(&world);
+            // a drawn transaction can turn out to change nothing
+            while world.pg.lock().unwrap().log.is_empty() {
+                world.pg.lock().unwrap().transaction(&world);
+            }
             // written, but not yet checkpointed
             let lsn = world.pg.lock().unwrap().log[0].lsn;
             while !world.target.lock().unwrap().wrote(lsn) {
@@ -507,6 +523,8 @@ mod tests {
             failovers: 0,
             slow_commits: 0,
             fresh_slot: false,
+            silences: 0,
+            mute_walsender: false,
             resnapshot: false,
             reindex: false,
         };
@@ -555,6 +573,8 @@ mod tests {
             failovers: 0,
             slow_commits: 0,
             fresh_slot: false,
+            silences: 0,
+            mute_walsender: false,
             resnapshot: false,
             reindex: false,
         };
@@ -597,6 +617,8 @@ mod tests {
             failovers: 0,
             slow_commits: 0,
             fresh_slot: false,
+            silences: 0,
+            mute_walsender: false,
             resnapshot: false,
             reindex: false,
         };
