@@ -74,6 +74,13 @@ impl MySqlGtidSet {
         self.uuids.is_empty()
     }
 
+    /// Whether the set holds `uuid:gno`.
+    pub fn contains(&self, uuid: &str, gno: u64) -> bool {
+        self.uuids
+            .get(uuid)
+            .is_some_and(|i| i.iter().any(|(start, end)| (*start..=*end).contains(&gno)))
+    }
+
     /// Record one consumed transaction.
     ///
     /// Transactions from one server arrive in sequence, so the overwhelmingly

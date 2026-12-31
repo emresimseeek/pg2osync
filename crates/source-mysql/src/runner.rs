@@ -233,6 +233,7 @@ impl MySqlSource {
         let mut current_gtid: Option<crate::visibility::TxGtid> = None;
         let mut lock_probe: Option<crate::visibility::RowLockProbe> = None;
         let mut tx_visible = false;
+        let mut visible = crate::position::Visible::default();
         let mut xa_active = false;
         let mut tx_touched_table: Option<String> = None;
         let mut txn_open = false;
@@ -539,6 +540,24 @@ impl MySqlSource {
                                 None => tracker.mark_incomplete("a GTID event could not be read"),
                             }
                         }
+                    }
+                    // Nothing of a transaction is applied before it can be read.
+                    // Without a GTID there is no cheap way to ask, on MySQL.
+                    if h.event_type == binlog::T_MARIA_GTID || current_gtid.is_some() {
+                        if crate::visibility::wait_until_applicable(
+                            &mut admin,
+                            &mut visible,
+                            current_gtid.as_ref(),
+                            catalog::pack_coordinate(&current_file, end_pos),
+                            &shutdown,
+                            self.cfg.waiting_for_commit.as_deref(),
+                        )
+                        .await?
+                            == crate::visibility::WaitResult::Shutdown
+                        {
+                            return Ok(());
+                        }
+                        tx_visible = true;
                     }
                 }
                 binlog::T_ANONYMOUS_GTID => {
