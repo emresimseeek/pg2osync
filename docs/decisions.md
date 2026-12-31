@@ -649,8 +649,17 @@ No `IS NOT NULL` guard accompanies the comparison even though MySQL sorts NULLs
 first: a `PRIMARY KEY` column is `NOT NULL` whether it was declared so or not.
 
 **Every document carries the position it became visible at, as a target
-document version.** Streamed rows carry their commit position, copied rows the
-position read before their range. A copied row that is already stale therefore
+document version.** Streamed rows carry their commit position. Copied rows of
+PostgreSQL carry the end of the WAL as it was when their copy began, taken
+before waiting for every transaction open then: a commit is in the WAL before it
+is visible, so the end of the WAL at the time of a read could lie above a commit
+the read does not see (#326). Whatever committed below the position had an id in
+that snapshot or was visible already. The stream passes a transaction on only
+once it is visible, so that a delete is not applied, and forgotten by the
+target, while a copy still sees its row. The slot's confirmed position was
+tried and dropped: on a quiet source it stands below the tombstone of a document
+deleted by hand, which `resnapshot` then cannot restore. MySQL copies still take
+the coordinate read before the chunk (#328). A copied row that is already stale therefore
 loses to the streamed change at the target, whichever order the two arrive in,
 and a version conflict is success rather than a rejection. It is deliberately
 separate from the checkpoint position: a copied row needs a version and must never

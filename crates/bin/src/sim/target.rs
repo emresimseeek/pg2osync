@@ -67,6 +67,11 @@ impl Target {
             .is_some_and(|base| version <= *base)
     }
 
+    /// A new index in the place of the old one.
+    pub(crate) fn empty_index(&mut self) {
+        self.documents.clear();
+    }
+
     pub(crate) fn forget_seen(&mut self) {
         self.seen.clear();
         self.truncated = 0;
@@ -166,6 +171,8 @@ impl Target {
 struct Wire {
     world: Arc<World>,
     process: usize,
+    /// `resnapshot` and `reindex` write beside whoever holds the lease.
+    lease_free: Arc<AtomicBool>,
     /// A refusal for good reached this process, which has to halt on it.
     refused: Arc<AtomicBool>,
 }
@@ -200,7 +207,8 @@ fn answer(world: &World, lines: &[u8], from: &str, abandoned: bool) -> (u16, Val
             if abandoned && source.is_some() && absent && unguarded {
                 world.count("document revived by an abandoned request");
                 target.revived.insert(id.to_string());
-            } else {
+            } else if !abandoned {
+                // a repeat of the late request itself changes nothing
                 target.revived.remove(id);
             }
             target.apply(action, id, version, source)
@@ -239,7 +247,9 @@ impl Wire {
         world.pause(30).await;
         world.running(self.process).await;
         let owner = world.target.lock().unwrap().lease_owner;
-        if owner.is_some_and(|owner| owner != self.process) {
+        if !self.lease_free.load(Ordering::Relaxed)
+            && owner.is_some_and(|owner| owner != self.process)
+        {
             world.violation(format!(
                 "process {} sent a write while process {} holds the lease",
                 self.process,
@@ -284,12 +294,14 @@ impl Wire {
                 world.count("bulk answered late");
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let (world, lines) = (world.clone(), lines.to_vec());
+                let process = self.process;
                 let ms = world.rng().n(20_000);
                 let delay = Duration::from_millis(ms);
                 let late = format!("{from} (sent {ms} ms ago)");
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    let abandoned = tx.is_closed();
+                    // a suspended sender can no more recall it than one that gave up
+                    let abandoned = tx.is_closed() || world.is_paused(process);
                     let _ = tx.send(answer(&world, &lines, &late, abandoned));
                 });
                 rx.await.map_err(|e| e.to_string())
@@ -304,6 +316,7 @@ pub(crate) struct ModelSink {
     world: Arc<World>,
     process: usize,
     pub(crate) refused: Arc<AtomicBool>,
+    lease_free: Arc<AtomicBool>,
     bulk: OpenSearchSink,
     guard: Mutex<Option<WriteGuard>>,
 }
@@ -311,6 +324,7 @@ pub(crate) struct ModelSink {
 impl ModelSink {
     pub(crate) fn new(world: Arc<World>, process: usize) -> Self {
         let refused = Arc::new(AtomicBool::new(false));
+        let lease_free = Arc::new(AtomicBool::new(false));
         let bulk = OpenSearchSink::new(OpenSearchSinkConfig {
             url: "http://127.0.0.1:1".into(),
             username: None,
@@ -324,15 +338,24 @@ impl ModelSink {
         .with_bulk_wire(Arc::new(Wire {
             world: world.clone(),
             process,
+            lease_free: lease_free.clone(),
             refused: refused.clone(),
         }));
         Self {
             world,
             process,
             refused,
+            lease_free,
             bulk,
             guard: Mutex::new(None),
         }
+    }
+
+    /// The sink of a command that copies beside the pipeline.
+    pub(crate) fn lease_free(world: Arc<World>) -> Self {
+        let sink = Self::new(world, 0);
+        sink.lease_free.store(true, Ordering::Relaxed);
+        sink
     }
 
     /// A request about a metadata document, which can go unanswered too.

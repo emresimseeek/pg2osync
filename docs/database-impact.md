@@ -263,7 +263,12 @@ What it costs the source:
 - Sequential reads that compete for I/O with your workload, taking no locks
   that block writers.
 - PostgreSQL: one cheap `pg_class` lookup and one `TABLESAMPLE` read per table
-  to decide where to cut the ranges, plus one `pg_current_wal_lsn()` per range.
+  to decide where to cut the ranges, plus one `pg_current_wal_lsn()` per copy run
+  and one transaction id, to wait for the transactions open at that moment.
+- PostgreSQL, also while streaming: a `txid_current_snapshot()` to see that a
+  transaction is visible before it is applied. At most one per transaction; a
+  busy stream or a backlog shares one among many (about one per 2.5
+  transactions at 2,000 a second, one for a backlog of 200,000).
 - MySQL: nothing to decide — the cursor comes out of the rows already read —
   plus one `SHOW BINARY LOG STATUS` per chunk.
 

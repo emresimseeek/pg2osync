@@ -63,11 +63,22 @@ pub(crate) struct Scenario {
     /// Percent of transactions after which a standby is promoted or the slot
     /// is invalidated.
     pub(crate) failovers: u64,
+    /// Percent of transactions whose commit is in the log for a while before
+    /// readers see it, as while a synchronous standby has not answered.
+    pub(crate) slow_commits: u64,
+    /// The pipeline creates its slot itself, while writers are at work.
+    pub(crate) fresh_slot: bool,
+    /// The table is read again beside the running pipeline.
+    pub(crate) resnapshot: bool,
+    /// The pipelines are stopped, the index is built again, and they go on.
+    pub(crate) reindex: bool,
 }
 
 impl Scenario {
     fn draw(rng: &mut Rng) -> Self {
         let derived_id = rng.percent(40);
+        let failovers = [0, 0, 4, 10][rng.n(4) as usize];
+        let truncates = rng.percent(20);
         Self {
             derived_id,
             // a derived id needs the old row to delete what it was filed under
@@ -75,11 +86,19 @@ impl Scenario {
             wire_faults: [0, 5, 15, 40][rng.n(4) as usize],
             stream_breaks: [0, 1, 4][rng.n(3) as usize],
             transactions: 3 + rng.n(20),
-            truncates: rng.percent(20),
+            truncates,
             poison: rng.percent(10),
             processes: 1 + usize::from(rng.percent(50)),
             pauses: [0, 3, 10][rng.n(3) as usize],
-            failovers: [0, 0, 4, 10][rng.n(4) as usize],
+            failovers,
+            slow_commits: [0, 20, 60][rng.n(3) as usize],
+            fresh_slot: rng.percent(40),
+            // Not beside a failover or a TRUNCATE. A `resnapshot` that lives
+            // across either has pages in flight that neither the new
+            // generation's sweep nor the truncate's deletes can reach.
+            resnapshot: rng.percent(40) && failovers == 0 && !truncates,
+            // a failover would take the slot away while nothing recreates it
+            reindex: rng.percent(15) && failovers == 0,
         }
     }
 }
@@ -186,6 +205,29 @@ impl World {
         });
     }
 
+    /// Keep the commit just made from readers for a while, now and then.
+    fn hide_the_last_commit(self: &Arc<Self>) {
+        if !self.fault(self.scenario.slow_commits) {
+            return;
+        }
+        let Some(lsn) = self.pg.lock().unwrap().hide_last() else {
+            return;
+        };
+        let long = {
+            let mut rng = self.rng();
+            // now and then longer than the target keeps a delete in mind
+            let most = if rng.percent(10) { 150_000 } else { 5_000 };
+            rng.n(most)
+        };
+        self.count("commit seen late");
+        let world = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(long)).await;
+            world.trace(|| format!("commit {lsn} visible"));
+            world.pg.lock().unwrap().reveal(lsn);
+        });
+    }
+
     /// Whether a fault with this chance happens now.
     pub(crate) fn fault(&self, percent: u64) -> bool {
         !self.healed() && self.rng().percent(percent)
@@ -267,15 +309,81 @@ pub(crate) fn run_seed(seed: u64) -> Outcome {
     })
 }
 
-async fn history(world: &Arc<World>) {
+/// Start the pipelines. What stops them is returned.
+fn start(
+    world: &Arc<World>,
+    processes: &mut tokio::task::JoinSet<()>,
+) -> tokio::sync::watch::Sender<bool> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let mut processes: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     for id in 0..world.scenario.processes {
         processes.spawn(pipeline::process(world.clone(), id, stopped.clone()));
     }
-    for _ in 0..world.scenario.transactions {
+    stop
+}
+
+/// `reindex`: a new index, filled again until it succeeds.
+async fn rebuild(world: Arc<World>) {
+    for _ in 0..100 {
+        world.target.lock().unwrap().empty_index();
+        match pipeline::copy_table(world.clone(), None).await {
+            Ok(()) => return world.count("reindexed"),
+            Err(e) => {
+                world.trace(|| format!("reindex: {e:#}"));
+                world.target.lock().unwrap().repaired = true;
+                world.pause(2_000).await;
+            }
+        }
+    }
+    world.violation("reindex never finished".into());
+}
+
+async fn history(world: &Arc<World>) {
+    let mut processes: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    if world.scenario.fresh_slot {
+        // not in the range: it would hold the generator's lock for the loop
+        let before = world.rng().n(4);
+        for _ in 0..before {
+            world.pg.lock().unwrap().transaction(world);
+            world.hide_the_last_commit();
+        }
+    }
+    let mut stop = start(world, &mut processes);
+    let turn = |wanted: bool| wanted.then(|| world.rng().n(world.scenario.transactions));
+    let resnapshot_at = turn(world.scenario.resnapshot);
+    let reindex_at = turn(world.scenario.reindex);
+    let mut resnapshot = None;
+    let mut reindex: Option<tokio::task::JoinHandle<()>> = None;
+    for n in 0..world.scenario.transactions {
         world.pause(800).await;
+        if resnapshot_at == Some(n) {
+            let world = world.clone();
+            resnapshot = Some(tokio::spawn(async move {
+                let limit = Some(GC_DELETES / 2);
+                match pipeline::copy_table(world.clone(), limit).await {
+                    Ok(()) => world.count("resnapshot finished"),
+                    Err(e) => {
+                        world.count("resnapshot gave up");
+                        world.trace(|| format!("resnapshot: {e:#}"));
+                    }
+                }
+            }));
+        }
+        // The command refuses to start without a slot to version its copy by.
+        // It runs with the pipelines stopped while the writers go on.
+        if reindex_at == Some(n)
+            && resnapshot.as_ref().is_none_or(|r| r.is_finished())
+            && world.pg.lock().unwrap().slot_usable()
+        {
+            let _ = stop.send(true);
+            while processes.join_next().await.is_some() {}
+            reindex = Some(tokio::spawn(rebuild(world.clone())));
+        }
+        if reindex.as_ref().is_some_and(|r| r.is_finished()) {
+            reindex = None;
+            stop = start(world, &mut processes);
+        }
         world.pg.lock().unwrap().transaction(world);
+        world.hide_the_last_commit();
         world.pause_one();
         if world.fault(world.scenario.failovers) {
             world.pg.lock().unwrap().break_continuity(world);
@@ -285,6 +393,17 @@ async fn history(world: &Arc<World>) {
     world
         .healed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(reindex) = reindex {
+        if reindex.await.is_err() {
+            world.violation("the reindex panicked".into());
+        }
+        stop = start(world, &mut processes);
+    }
+    if let Some(resnapshot) = resnapshot
+        && resnapshot.await.is_err()
+    {
+        world.violation("the resnapshot panicked".into());
+    }
     let deadline = tokio::time::Instant::now() + DRAIN;
     loop {
         let loaded = world.loaded.load(std::sync::atomic::Ordering::Relaxed);
@@ -340,6 +459,10 @@ mod tests {
             processes: 1,
             pauses: 0,
             failovers: 0,
+            slow_commits: 0,
+            fresh_slot: false,
+            resnapshot: false,
+            reindex: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -382,6 +505,10 @@ mod tests {
             processes: 1,
             pauses: 0,
             failovers: 0,
+            slow_commits: 0,
+            fresh_slot: false,
+            resnapshot: false,
+            reindex: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -426,6 +553,10 @@ mod tests {
             processes: 1,
             pauses: 0,
             failovers: 0,
+            slow_commits: 0,
+            fresh_slot: false,
+            resnapshot: false,
+            reindex: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -464,6 +595,10 @@ mod tests {
             processes: 1,
             pauses: 0,
             failovers: 0,
+            slow_commits: 0,
+            fresh_slot: false,
+            resnapshot: false,
+            reindex: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));

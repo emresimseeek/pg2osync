@@ -25,7 +25,7 @@ for what it does and does not answer for.
 | `pg2osync_events_total{source,type}` | counter | Change events received from the source |
 | `pg2osync_batches_flushed{source}` | counter | Requests the target accepted |
 | `pg2osync_toast_readbacks_total{source}` | counter | Source rows returned to complete unchanged TOASTed columns |
-| `pg2osync_waiting_for_commit{source}` | gauge | 1 while waiting for a decoded commit to become visible in a primary snapshot, 0 otherwise |
+| `pg2osync_waiting_for_commit{source}` | gauge | 1 while waiting for a commit of the source to become visible, or before the first copy for the transactions that were open then, 0 otherwise |
 | `pg2osync_sink_errors_total{source}` | counter | Sink write failures |
 | `pg2osync_sink_auth_errors_total{source}` | counter | Sink authentication or authorization failures (HTTP 401/403) |
 | `pg2osync_sink_auth_failed{source}` | gauge | 1 while the sink is failing authentication or authorization, 0 otherwise |
@@ -96,6 +96,8 @@ otherwise `503` with `slot_lost`, `sink_auth_failed`, `lease_fenced`,
 `halted`, `stopped`). Self-completing recovery loads and sweeps keep the source
 in `starting` or `loading` (`503`); operator-blocked `sweeps_due` entries allow
 `streaming` (`200`) and remain visible in error logs and `pg2osync status`.
+While the pipeline waits for a commit of the source to become visible the body
+says `waiting_for_commit`; on its own that does not change the status.
 
 A source whose target does not answer is not halted: it waits, takes its lease
 again and continues, while the other sources run on
@@ -947,6 +949,44 @@ searchable: 1.1 seconds.
 - Past that limit nothing grows without bound. The bounded channels held memory
   at 38 MB through a paused target, and the backlog accumulated as retained WAL
   on the source instead — which is the pressure `max_slot_wal_keep_size` caps.
+
+## Commits that are not visible yet
+
+PostgreSQL writes a commit to the WAL before other sessions see it, and with
+synchronous replication it stays unseen until the standby has answered.
+
+A change therefore reaches the target only once it is visible on the source.
+With synchronous replication that is after the standby has answered. While a
+standby does not answer, the pipeline waits at that transaction and applies
+nothing after it, the replication slot holds its WAL, and
+`pg2osync_waiting_for_commit` is 1. The replication connection goes on reporting
+to the server every 10 s meanwhile, so a wait longer than `wal_sender_timeout`
+does not get it closed, as long as that setting is not below 10 s.
+
+A copy of a table (the first load, `resnapshot`, `reindex`, a table added by
+reload) is versioned with the end of the WAL at the moment it begins. Before it
+reads a row it waits for every transaction that is open at that moment and has
+written something, in any database of the server, so that every commit below
+that position is visible. The stream goes on meanwhile. A long write, a session
+left `idle in transaction` or a forgotten prepared transaction holds the copy:
+after 10 s, and then every minute, the log names each by pid or prepared
+identifier, user and database, with state and age where the role may see them
+(`pg_read_all_stats`), and `/readyz` says `waiting_for_commit`. A copy that is
+resumed waits again.
+
+### An index loaded by version 2.1.0 or earlier
+
+Those versions could copy the old state of a row, or a deleted row, when a
+commit was not visible yet, and keep it for good. It happens only to rows that
+changed while their range was being loaded, most likely with synchronous
+replication. To repair, upgrade first, then read the affected tables again:
+
+```bash
+pg2osync resnapshot -c pg2osync.toml --table public.users
+```
+
+That rewrites every row that exists. A document whose row was deleted stays;
+`pg2osync reconcile` finds it, and removes it with `--delete`.
 
 ## Large first load
 

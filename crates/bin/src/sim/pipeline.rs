@@ -20,6 +20,7 @@ use pg2osync_engine::{EngineConfig, PipelineCtx, PositionRenderer, RuleSet};
 use pg2osync_source::lsn::Lsn;
 use pg2osync_source::reconnect::ReconnectPolicy;
 use pg2osync_source::runner::{WalSource, WalSourceConfig};
+use pg2osync_source::visibility::copy_position;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,6 +28,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::recovery::{PlanOutcome, RecoverySource};
+use crate::resnapshot::PageGuard;
 use crate::run::{AttemptEnd, StreamingSince};
 
 fn stream_id() -> StreamId {
@@ -47,6 +49,65 @@ struct Process {
     durable: DurablePosition,
     shared_state: Arc<Mutex<StreamState>>,
     shutdown: watch::Receiver<bool>,
+}
+
+/// Read the table again into the index, as `resnapshot` and `reindex` do: an
+/// engine of its own that is given the copy and no stream.
+pub(crate) async fn copy_table(world: Arc<World>, page_limit: Option<Duration>) -> Result<()> {
+    // what `resnapshot` puts on its sink when it runs beside a pipeline
+    let guard = page_limit.map(PageGuard::new);
+    let (_stop, shutdown) = watch::channel(false);
+    let sink = Arc::new(ModelSink::lease_free(world.clone()));
+    let process = Process {
+        world: world.clone(),
+        id: 0,
+        sink: sink.clone(),
+        ack_tx: watch::channel(None).0,
+        durable: DurablePosition::default(),
+        shared_state: Arc::default(),
+        shutdown: shutdown.clone(),
+    };
+    if let Some(guard) = &guard {
+        sink.set_write_guard(guard.write_guard());
+    }
+    let stream = stream_id();
+    let Some(doc) = sink
+        .read_state(&pg2osync_core::stream_state::stream_state_key(&stream))
+        .await?
+    else {
+        return Ok(());
+    };
+    let state = StreamState::from_doc(&doc)?;
+    let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(1);
+    drop(events_tx);
+    let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(4);
+    let (load_done_tx, load_done_rx) = watch::channel(0u64);
+    let engine = crate::run::spawn_engine(
+        events_rx,
+        copy_rx,
+        process.context(sink.clone(), state.generation, load_done_tx),
+        stream,
+        renderer(),
+        renderer(),
+        process.durable.clone(),
+        shutdown,
+    );
+    let source = ModelSource {
+        world: world.clone(),
+        copy_tx,
+        load_done: load_done_rx,
+        marks: MarkSequence::default(),
+        shared_state: process.shared_state.clone(),
+    };
+    let copied = source
+        .copy_rows(state.version_base()?, guard.as_ref())
+        .await;
+    if copied.is_ok() {
+        source.send(ChangeEvent::LoadFinished).await?;
+    }
+    drop(source);
+    engine.await??;
+    copied
 }
 
 /// Run a process, and start it again when it gave up, as a supervisor would.
@@ -123,6 +184,8 @@ impl Process {
         since: StreamingSince,
     ) -> Result<AttemptEnd> {
         let world = self.world.clone();
+        // whether a row is refused is judged attempt by attempt
+        let refused_before = self.sink.refused.swap(false, Ordering::Relaxed);
         world.count("attempt");
         world.loaded.store(0, Ordering::Relaxed);
         let stream = stream_id();
@@ -237,7 +300,8 @@ impl Process {
             Ok::<(), anyhow::Error>(())
         };
         let replicate = async {
-            let mut wal = WalSource::new(self.wal_config(version_base));
+            let mut wal = WalSource::new(self.wal_config(version_base))
+                .with_transactions(Arc::new(pg::Server::connect(world.clone())));
             let closed = events_tx.clone();
             // as `run` does: from wherever the slot is
             // `run` compares the timeline when it plans an attempt, not when
@@ -265,7 +329,11 @@ impl Process {
         drop(copy_tx);
         // A refusal for good has to end the engine with its halt. Another
         // batch that was on its way may fail first, for a passing reason.
-        let refused = self.sink.refused.load(Ordering::Relaxed) && !*self.shutdown.borrow();
+        let refused_now = self.sink.refused.load(Ordering::Relaxed);
+        self.sink
+            .refused
+            .store(refused_before || refused_now, Ordering::Relaxed);
+        let refused = refused_now && !*self.shutdown.borrow();
         match engine.await {
             Ok(Ok(())) => {
                 if refused && !world.target.lock().unwrap().repaired {
@@ -284,6 +352,12 @@ impl Process {
         }
         if let Err(e) = result {
             world.trace(|| format!("attempt failed: {e:#}"));
+            // as `run` does
+            if e.downcast_ref::<pg2osync_source::SourceError>()
+                .is_some_and(pg2osync_source::SourceError::is_slot_lost)
+            {
+                return Ok(AttemptEnd::SlotLost { error: e });
+            }
             return Err(e);
         }
         Ok(if *self.shutdown.borrow() {
@@ -399,58 +473,41 @@ impl ModelSource {
         }
     }
 
-    async fn send(&self, event: ChangeEvent) -> Result<()> {
-        self.copy_tx
-            .send(event)
-            .await
-            .map_err(|_| anyhow::anyhow!("engine closed during the load"))
-    }
-}
-
-#[async_trait::async_trait]
-impl RecoverySource for ModelSource {
-    async fn ensure_slot(&self, _: bool) -> Result<SlotObservation> {
-        self.world.pg.lock().unwrap().ensure_slot();
-        Ok(self.slot())
-    }
-
-    async fn read_slot(&self) -> Result<SlotObservation> {
-        Ok(self.slot())
-    }
-
-    async fn refresh_for_sweep(&self, indices: &[String], sink: &dyn Sink) -> Result<()> {
-        Ok(sink.refresh(indices).await?)
-    }
-
-    async fn load_table(
-        &self,
-        table: &str,
-        generation: u64,
-        version_base: VersionBase,
-        sink: &dyn Sink,
-    ) -> Result<()> {
+    /// The range loop of the first load, which `resnapshot` and `reindex` use
+    /// too.
+    async fn copy_rows(&self, version_base: VersionBase, guard: Option<&PageGuard>) -> Result<()> {
         self.send(ChangeEvent::LoadStarted).await?;
+        let server = pg::Server::connect(self.world.clone());
+        let (_never, shutdown) = watch::channel(false);
+        // as the range loop takes it: once, before the first range
+        let position = tokio::select! {
+            position = copy_position(&server, &shutdown, None) => position?.unwrap_or_default(),
+            () = self.copy_tx.closed() => anyhow::bail!("engine closed during the load"),
+        };
+        let version = version_base.encode(position)?;
         let mut after = 0;
         let mut load_done = self.load_done.clone();
         loop {
             self.world.pause(300).await;
-            let (version, rows): (u64, Vec<(i64, pg::Row)>) = {
-                let pg = self.world.pg.lock().unwrap();
-                (
-                    version_base.encode(pg.lsn)?,
-                    pg.rows
-                        .range(after + 1..)
-                        .take(3)
-                        .map(|(id, row)| (*id, row.clone()))
-                        .collect(),
-                )
-            };
+            if let Some(guard) = guard {
+                guard.arm_range("range");
+            }
+            let rows: Vec<(i64, pg::Row)> = self
+                .world
+                .pg
+                .lock()
+                .unwrap()
+                .visible_rows()
+                .range(after + 1..)
+                .take(3)
+                .map(|(id, row)| (*id, row.clone()))
+                .collect();
             let Some(last) = rows.last().map(|(id, _)| *id) else {
                 break;
             };
             after = last;
             // the rows are read now and may reach the engine much later
-            if self.world.fault(5) {
+            if guard.is_none() && self.world.fault(5) {
                 self.world.count("loaded rows held back past gc_deletes");
                 tokio::select! {
                     _ = tokio::time::sleep(super::GC_DELETES + Duration::from_secs(5)) => {}
@@ -481,7 +538,44 @@ impl RecoverySource for ModelSource {
                 .wait_for(|written| *written >= mark)
                 .await
                 .map_err(|_| anyhow::anyhow!("engine stopped before the range was written"))?;
+            if let Some(guard) = guard {
+                guard.clear();
+            }
         }
+        Ok(())
+    }
+
+    async fn send(&self, event: ChangeEvent) -> Result<()> {
+        self.copy_tx
+            .send(event)
+            .await
+            .map_err(|_| anyhow::anyhow!("engine closed during the load"))
+    }
+}
+
+#[async_trait::async_trait]
+impl RecoverySource for ModelSource {
+    async fn ensure_slot(&self, _: bool) -> Result<SlotObservation> {
+        self.world.pg.lock().unwrap().ensure_slot();
+        Ok(self.slot())
+    }
+
+    async fn read_slot(&self) -> Result<SlotObservation> {
+        Ok(self.slot())
+    }
+
+    async fn refresh_for_sweep(&self, indices: &[String], sink: &dyn Sink) -> Result<()> {
+        Ok(sink.refresh(indices).await?)
+    }
+
+    async fn load_table(
+        &self,
+        table: &str,
+        generation: u64,
+        version_base: VersionBase,
+        sink: &dyn Sink,
+    ) -> Result<()> {
+        self.copy_rows(version_base, None).await?;
         crate::recovery::record_table_loaded(
             sink,
             &stream_id(),
