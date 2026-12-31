@@ -517,6 +517,11 @@ pub(crate) async fn run_guarded(
         None => pg2osync_core::stream_state::VersionBase::ZERO,
     };
     let mut progress_keys: Vec<String> = Vec::new();
+    // The version of every row this run copies from a streaming source, taken
+    // once, before the first range. A polling source has no stream to order
+    // against and reads the position range by range.
+    let streamed = cfg.source.mode != "poll";
+    let mut position = None;
 
     for tbl in cfg.sync.values() {
         if !scope.covers(&tbl.table) {
@@ -644,7 +649,12 @@ pub(crate) async fn run_guarded(
             second_level: second_level.as_ref(),
             policies_filter_rows: copy_session.policies_filter_rows,
             version_base,
+            position: None,
         };
+        if streamed && position.is_none() {
+            position = Some(copy_position(bounds_client, &tx, scope.waiting.as_deref()).await?);
+        }
+        let plan = RangePlan { position, ..plan };
         // Ranges are read in waves, one per reader, with a barrier at the end of
         // each. A free-running pool would be faster by the width of the skew
         // between ranges and wrong in two ways: the engine forgets its record of
@@ -764,6 +774,8 @@ struct RangePlan<'a> {
     second_level: Option<&'a tokio::sync::Mutex<tokio_postgres::Client>>,
     policies_filter_rows: bool,
     version_base: pg2osync_core::stream_state::VersionBase,
+    /// The version of a copy beside a stream, or `None` for a polling source.
+    position: Option<u64>,
 }
 
 impl RangePlan<'_> {
@@ -788,13 +800,17 @@ async fn read_range(
     range: &KeyRange,
     tx: &Sender<ChangeEvent>,
 ) -> Result<u64> {
-    // The position read before the range becomes the version of every document
-    // the range produces. A change committed after this point necessarily has a
-    // higher position, so it wins at the target whichever order the two arrive
-    // in — which is what allows the copy to run beside the stream instead of
-    // before it. It is a version only: the range's rows still never advance the
-    // checkpoint.
-    let chunk_lsn = match current_lsn(reader).await? {
+    // The version of every document the range produces. A commit the copy does
+    // not see has a higher position, so it wins at the target whichever order
+    // the two arrive in — which is what allows the copy to run beside the
+    // stream. Beside a stream that is the position the run began at, not the
+    // one now: a commit can be in the WAL and not visible yet. It is a version
+    // only: the range's rows still never advance the checkpoint.
+    let position = match plan.position {
+        Some(position) => Some(position),
+        None => current_lsn(reader).await?,
+    };
+    let chunk_lsn = match position {
         Some(lsn) => Some(plan.version_base.encode(lsn)?),
         None => None,
     };
@@ -1029,6 +1045,22 @@ async fn current_lsn(client: &tokio_postgres::Client) -> Result<Option<u64>> {
                 "cannot read the WAL position ({text:?}); loaded rows will be unversioned");
             Ok(None)
         }
+    }
+}
+
+/// [`pg2osync_source::visibility::copy_position`], given up when the engine
+/// ends.
+async fn copy_position(
+    client: &tokio_postgres::Client,
+    tx: &Sender<ChangeEvent>,
+    gauge: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<u64> {
+    let (_never, shutdown) = tokio::sync::watch::channel(false);
+    tokio::select! {
+        position = pg2osync_source::visibility::copy_position(client, &shutdown, gauge) => {
+            position?.context("stopped while waiting for open transactions")
+        }
+        () = tx.closed() => bail!("engine stopped while waiting for open transactions"),
     }
 }
 

@@ -4,6 +4,7 @@
 use super::{Scenario, World};
 use bytes::Bytes;
 use pg2osync_source::runner::ReplicationConnection;
+use pg2osync_source::visibility::{Snapshot, Transactions};
 use pgwire_replication::client::ReplicationEvent;
 use pgwire_replication::{Lsn, PgWireError};
 use serde_json::{Value, json};
@@ -45,6 +46,11 @@ pub(crate) struct Pg {
     pub(crate) slot_exists: bool,
     pub(crate) slot_lost: bool,
     initial: (BTreeMap<i64, Row>, i64),
+    /// Commits readers do not see yet, by position: what their rows were
+    /// before. Their row locks keep later transactions off those rows.
+    hidden: BTreeMap<u64, Vec<(i64, Option<Row>)>>,
+    /// The rows the last commit changed, as they were before it.
+    last_before: Vec<(i64, Option<Row>)>,
     /// The process whose replication session holds the slot.
     holder: Option<usize>,
     identity_full: bool,
@@ -100,9 +106,11 @@ impl Pg {
             lsn: 1_000,
             confirmed: 1_000,
             timeline: 1,
-            slot_exists: true,
+            slot_exists: !scenario.fresh_slot,
             slot_lost: false,
             initial: Default::default(),
+            hidden: BTreeMap::new(),
+            last_before: Vec::new(),
             holder: None,
             identity_full: scenario.identity_full,
             derived_id: scenario.derived_id,
@@ -151,12 +159,41 @@ impl Pg {
     /// and the slot at the last commit.
     pub(crate) fn drained(&self, loaded_timeline: u64) -> bool {
         loaded_timeline == self.timeline
+            && self.hidden.is_empty()
             && self.slot_exists
             && !self.slot_lost
             && self.confirmed >= self.log.last().map_or(0, |t| t.lsn + 8)
     }
 
+    fn xid(&self, lsn: u64) -> u64 {
+        self.log
+            .iter()
+            .find(|t| t.lsn == lsn)
+            .map_or(0, |t| u64::from(t.xid))
+    }
+
+    fn next_xid(&self) -> u64 {
+        self.log.len() as u64 + 700
+    }
+
+    /// The transactions running now, as `txid_current_snapshot` prints them.
+    fn snapshot(&self) -> String {
+        let running: Vec<u64> = self.hidden.keys().map(|lsn| self.xid(*lsn)).collect();
+        let xmax = self.next_xid();
+        let xmin = running.iter().min().copied().unwrap_or(xmax);
+        let list: Vec<String> = running.iter().map(u64::to_string).collect();
+        format!("{xmin}:{xmax}:{}", list.join(","))
+    }
+
+    pub(crate) fn slot_usable(&self) -> bool {
+        self.slot_exists && !self.slot_lost
+    }
+
     /// Create the slot, or replace an invalidated one.
+    ///
+    /// Unlike PostgreSQL, which waits for the writers that were open at its
+    /// earlier phases, this waits for nobody: a commit that is not visible yet
+    /// lies below the slot and is never streamed.
     pub(crate) fn ensure_slot(&mut self) {
         if !self.slot_exists || self.slot_lost {
             self.slot_exists = true;
@@ -186,6 +223,8 @@ impl Pg {
         };
         self.rows = rows;
         self.next_key = next_key;
+        // the standby shows everything it has replayed
+        self.hidden.clear();
         self.timeline += 1;
         // A failover slot is synchronised to the standby, a little behind.
         self.slot_exists = world.rng().percent(50);
@@ -245,12 +284,21 @@ impl Pg {
 
     /// Commit one transaction of random changes.
     pub(crate) fn transaction(&mut self, world: &World) {
+        // a transaction that changes nothing must not leave the last one to hide
+        self.last_before.clear();
+        let before = self.rows.clone();
+        let locked: Vec<i64> = self.hidden.values().flatten().map(|(id, _)| *id).collect();
         let mut changes = Vec::new();
         let mut touched = Vec::new();
         let count = 1 + world.rng().n(4);
         for _ in 0..count {
             let pick = world.rng().n(100);
-            let ids: Vec<i64> = self.rows.keys().copied().collect();
+            let ids: Vec<i64> = self
+                .rows
+                .keys()
+                .copied()
+                .filter(|id| !locked.contains(id))
+                .collect();
             let some = |world: &World| ids[world.rng().n(ids.len() as u64) as usize];
             match pick {
                 0..=29 => {
@@ -316,7 +364,8 @@ impl Pg {
                     self.rows.insert(b, new_b);
                     world.count("two rows swap their document id");
                 }
-                95..=99 if world.scenario.truncates => {
+                // a TRUNCATE waits for the locks of the others
+                95..=99 if world.scenario.truncates && self.hidden.is_empty() => {
                     touched.extend(
                         std::mem::take(&mut self.rows)
                             .iter()
@@ -338,6 +387,39 @@ impl Pg {
         let ops: String = changes.iter().map(|c| c[0] as char).collect();
         world.trace(|| format!("commit {ops} {touched:?}"));
         self.commit(changes, touched);
+        self.last_before = before
+            .keys()
+            .chain(self.rows.keys())
+            .filter(|id| before.get(id) != self.rows.get(id))
+            .map(|id| (*id, before.get(id).cloned()))
+            .collect();
+    }
+
+    /// Hide the last commit from readers. Returns its position.
+    pub(crate) fn hide_last(&mut self) -> Option<u64> {
+        let before = std::mem::take(&mut self.last_before);
+        let lsn = self.log.last()?.lsn;
+        if before.is_empty() {
+            return None;
+        }
+        self.hidden.insert(lsn, before);
+        Some(lsn)
+    }
+
+    pub(crate) fn reveal(&mut self, lsn: u64) {
+        self.hidden.remove(&lsn);
+    }
+
+    /// The table as a reader sees it now.
+    pub(crate) fn visible_rows(&self) -> BTreeMap<i64, Row> {
+        let mut rows = self.rows.clone();
+        for (id, before) in self.hidden.values().flatten() {
+            match before {
+                Some(row) => rows.insert(*id, row.clone()),
+                None => rows.remove(id),
+            };
+        }
+        rows
     }
 
     fn commit(&mut self, changes: Vec<Vec<u8>>, touched: Vec<String>) -> u64 {
@@ -364,6 +446,52 @@ impl Pg {
         } else {
             message(b'U', &[b"N", &new])
         }
+    }
+}
+
+/// The questions the pipeline asks the server about transactions, over one
+/// connection: it is gone once another server has taken over.
+pub(crate) struct Server {
+    world: Arc<World>,
+    timeline: u64,
+}
+
+impl Server {
+    pub(crate) fn connect(world: Arc<World>) -> Self {
+        let timeline = world.pg.lock().unwrap().timeline;
+        Self { world, timeline }
+    }
+
+    fn pg(&self) -> pg2osync_source::error::Result<std::sync::MutexGuard<'_, Pg>> {
+        let pg = self.world.pg.lock().unwrap();
+        if pg.timeline != self.timeline {
+            return Err(pg2osync_source::SourceError::connect(
+                "cannot read from the source",
+                std::io::Error::other("connection closed"),
+            ));
+        }
+        Ok(pg)
+    }
+}
+
+#[async_trait::async_trait]
+impl Transactions for Server {
+    async fn snapshot(&self) -> pg2osync_source::error::Result<Snapshot> {
+        self.world.pause(20).await;
+        let text = self.pg()?.snapshot();
+        Ok(Snapshot::parse(&text).expect("a snapshot"))
+    }
+
+    async fn next_xid(&self) -> pg2osync_source::error::Result<u64> {
+        Ok(self.pg()?.next_xid())
+    }
+
+    async fn end_of_wal(&self) -> pg2osync_source::error::Result<u64> {
+        Ok(self.pg()?.lsn)
+    }
+
+    async fn holders(&self, _: &[u64]) -> Vec<String> {
+        Vec::new()
     }
 }
 

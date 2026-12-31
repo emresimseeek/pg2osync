@@ -8,6 +8,7 @@ use crate::catalog;
 use crate::error::{Context as _, Result, SourceError};
 use crate::lsn::Lsn;
 use crate::transport::{stream_position, to_core_lsn};
+use crate::visibility::{Snapshot, Transactions, until_visible};
 use pg2osync_core::event::ChangeEvent;
 use std::collections::HashMap;
 
@@ -159,6 +160,9 @@ pub struct WalSource {
     /// Tables seen in the stream that nothing maps, so the warning is said once
     /// rather than per row.
     unmapped: std::collections::HashSet<(String, String)>,
+    /// Who is asked whether a commit is visible, when it is not the SQL
+    /// connection the stream is given.
+    transactions: Option<std::sync::Arc<dyn Transactions>>,
 }
 
 /// How many held rows and parent keys resolve in one go.
@@ -177,7 +181,14 @@ impl WalSource {
         Self {
             cfg,
             unmapped: std::collections::HashSet::new(),
+            transactions: None,
         }
+    }
+
+    /// Ask `server` rather than the SQL connection about visibility.
+    pub fn with_transactions(mut self, server: std::sync::Arc<dyn Transactions>) -> Self {
+        self.transactions = Some(server);
+        self
     }
 
     /// Whether this table is one the config asked for.
@@ -253,9 +264,10 @@ impl WalSource {
     /// from its channel, so cancelling the wait loses nothing — and on an idle
     /// stream the next frame is a keepalive seconds away, which is longer than
     /// `docker stop` gives a container.
-    /// `admin` is an ordinary SQL connection for the child re-fetch queries.
-    /// The replication connection cannot run them, which is unavoidable; a
-    /// third connection of our own was not, since the caller already holds one.
+    /// `admin` is an ordinary SQL connection, to see that a commit is visible
+    /// and for the child re-fetch queries. The replication connection cannot
+    /// run them, which is unavoidable; a third connection of our own was not,
+    /// since the caller already holds one.
     pub async fn stream(
         &mut self,
         tx: tokio::sync::mpsc::Sender<ChangeEvent>,
@@ -264,6 +276,12 @@ impl WalSource {
     ) -> Result<()> {
         use pgwire_replication::{ReplicationClient, ReplicationConfig};
 
+        // without it a transaction would pass on before anyone can see it
+        if admin.is_none() && self.transactions.is_none() {
+            return Err(SourceError::Config(
+                "streaming needs an SQL connection, to see that a commit is visible".into(),
+            ));
+        }
         let start_lsn = self.cfg.start_lsn.unwrap_or(Lsn(0));
         let mut repl_cfg = ReplicationConfig::new(
             &self.cfg.host,
@@ -367,6 +385,11 @@ impl WalSource {
             || !self.cfg.aggregates.is_empty()
             || !self.cfg.child_parents.is_empty();
         let admin_client = admin;
+        let transactions = self.transactions.clone();
+        let server: Option<&dyn Transactions> = transactions
+            .as_deref()
+            .or(admin_client.map(|client| client as &dyn Transactions));
+        let mut seen = Snapshot::default();
         if needs_admin && admin_client.is_none() {
             return Err(SourceError::Config(
                 "nested children are configured but no SQL connection was provided".into(),
@@ -407,6 +430,27 @@ impl WalSource {
                     truncated_child_parents.clear();
                     let begin_lsn = to_core_lsn(final_lsn);
                     txn_xid = (xid != 0).then_some(xid);
+                    // Nothing of a transaction goes on before it is visible,
+                    // so that no position confirmed for it can be read as a
+                    // version that a copy made meanwhile is safe at.
+                    if let Some(server) = server {
+                        let visible = tokio::select! {
+                            visible = until_visible(
+                                server,
+                                &mut seen,
+                                xid,
+                                &shutdown,
+                                self.cfg.waiting_for_commit.as_deref(),
+                            ) => visible?,
+                            // nothing is read or sent while this waits, so
+                            // the end of the engine has to be listened for
+                            () = tx.closed() => return Err(SourceError::ChannelClosed),
+                        };
+                        if !visible {
+                            client.close().await;
+                            return Ok(());
+                        }
+                    }
                     txn_version = Some(
                         self.cfg
                             .version_base

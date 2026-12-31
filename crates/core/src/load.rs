@@ -628,6 +628,9 @@ pub struct LoadScope {
     pub sweep_indices: std::collections::HashMap<String, String>,
     /// Position of the load run this scope's progress cursor belongs to.
     pub anchor: Option<String>,
+    /// Set to 1 while the load waits for transactions of the source, so that
+    /// whoever watches the process sees why nothing moves.
+    pub waiting: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Whether progress is recorded, so an interruption resumes instead of
     /// starting over.
     ///
@@ -673,6 +676,14 @@ impl LoadScope {
     }
 
     /// Take the marks of a channel something else is already loading down.
+    pub fn with_waiting_gauge(
+        mut self,
+        gauge: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.waiting = Some(gauge);
+        self
+    }
+
     pub fn with_marks(mut self, marks: MarkSequence) -> Self {
         self.marks = marks;
         self

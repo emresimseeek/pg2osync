@@ -15,6 +15,7 @@ pub mod runner;
 pub mod tls;
 pub mod transport;
 pub mod typemap;
+pub mod visibility;
 
 pub use error::SourceError;
 pub use lsn::Lsn;

@@ -252,6 +252,10 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    fn waits_for_commit(&self) -> bool {
+        self.waiting_for_commit.load(Ordering::Relaxed) != 0
+    }
+
     pub fn set_source_connected(&self, connected: bool) {
         self.source_connected
             .store(u64::from(connected), Ordering::Relaxed);
@@ -778,10 +782,35 @@ impl Registry {
             }
             let state = metrics.state();
             if state != SourceState::Streaming {
-                return Some(format!("{name}: {}", state.as_str()));
+                let waiting = if metrics.waits_for_commit() {
+                    ", waiting_for_commit"
+                } else {
+                    ""
+                };
+                return Some(format!("{name}: {}{waiting}", state.as_str()));
             }
         }
         None
+    }
+
+    /// What `/readyz` says when it answers `200`. A wait for a commit of the
+    /// source is named but does not unready: under synchronous replication it
+    /// is momentary and ordinary.
+    fn ready_text(&self, only: Option<&str>) -> String {
+        let waiting: Vec<String> = self
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| only.is_none_or(|only| only == name))
+            .filter(|(_, metrics)| metrics.waits_for_commit())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if waiting.is_empty() {
+            "ready".into()
+        } else {
+            format!("ready, waiting_for_commit: {}", waiting.join(", "))
+        }
     }
 
     /// Whether one source is currently reporting a sink authentication failure.
@@ -877,7 +906,7 @@ fn respond(request: &str, token: Option<&str>, registry: &Registry) -> Response 
     }
     if path == "/readyz" {
         return match registry.readiness_error() {
-            None => Response::text("200 OK", "ready"),
+            None => Response::text("200 OK", &registry.ready_text(None)),
             Some(reason) => Response::text("503 Service Unavailable", &reason),
         };
     }
@@ -896,7 +925,9 @@ fn respond(request: &str, token: Option<&str>, registry: &Registry) -> Response 
         }
         return match registry.readiness_of(name) {
             Some((_, true, _)) => Response::text("503 Service Unavailable", "slot_lost"),
-            Some((SourceState::Streaming, false, _)) => Response::text("200 OK", "ready"),
+            Some((SourceState::Streaming, false, _)) => {
+                Response::text("200 OK", &registry.ready_text(Some(name)))
+            }
             Some((state, false, _)) => Response::text("503 Service Unavailable", state.as_str()),
             None => Response::text(
                 "404 Not Found",

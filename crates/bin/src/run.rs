@@ -2083,6 +2083,7 @@ async fn run_postgres(
                     acked: ack_rx.clone(),
                     shared_state: shared_state.clone(),
                     lease: lease_handle.clone(),
+                    waiting: metrics.waiting_for_commit.clone(),
                 },
                 polling,
             ),
@@ -2281,6 +2282,7 @@ struct PgLoadContext<'a> {
     load_done_rx: watch::Receiver<u64>,
     marks: pg2osync_core::load::MarkSequence,
     shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
+    waiting: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct PgSlotSource<'a> {
@@ -2341,7 +2343,8 @@ impl crate::recovery::RecoverySource for PgSlotSource<'_> {
             .with_marks(ctx.marks.clone())
             .with_generation(generation)
             .with_only_tables(vec![table.to_string()])
-            .with_table_filters(table_filters(ctx.cfg)?);
+            .with_table_filters(table_filters(ctx.cfg)?)
+            .with_waiting_gauge(ctx.waiting.clone());
         crate::backfill::run_with_state(
             ctx.cfg,
             ctx.admin_url,
@@ -2743,6 +2746,7 @@ async fn attempt_postgres(
                 load_done_rx,
                 marks: marks.clone(),
                 shared_state: load_state.clone(),
+                waiting: load_metrics.waiting_for_commit.clone(),
             }),
         };
         let summary = crate::recovery::run_pending_loads_and_sweep(
@@ -4528,6 +4532,7 @@ struct PostgresSections {
     acked: watch::Receiver<Option<Position>>,
     shared_state: Arc<tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
     lease: Option<crate::lease::LeaseHandle>,
+    waiting: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// `None` under a polling source: its query names the tables it reads when the
@@ -4685,7 +4690,8 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
         &pg2osync_core::load::LoadScope::added_table(&tbl.table)
             .with_marks(load.marks.clone())
             .with_generation(current_gen)
-            .with_table_filters(table_filters(&one)?),
+            .with_table_filters(table_filters(&one)?)
+            .with_waiting_gauge(deps.waiting.clone()),
         Some(deps.shared_state.as_ref()),
     )
     .await?;
