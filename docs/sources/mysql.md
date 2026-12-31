@@ -324,13 +324,37 @@ and the two sources write the same document. The intermediate table's keys are
 sent as literals, in slices of 5,000 per statement, because a first-level
 group's elements can be many times the group itself.
 
-### Commit visibility before re-reads
+### Commit visibility
 
-The binlog dump thread can deliver a transaction before InnoDB commits it (for
-example under `rpl_semi_sync_source_wait_point = AFTER_SYNC`, or during group
-commit). Without waiting, a parent/child/aggregate query run on the second
-connection sees the pre-commit state and writes an incomplete document with no
-later event to repair it.
+A transaction is in the binlog before InnoDB makes it visible: for the length of
+its group commit, and under `rpl_semi_sync_source_wait_point = AFTER_SYNC` until
+a replica answers. In that window a second connection still reads the rows as
+they were.
+
+**A copy** (the first load, `resnapshot`, `reindex`, a table added by reload) is
+versioned with the end of the binlog at the moment it begins, and reads no row
+before everything up to there is visible:
+
+| Server | How it knows | Needs |
+|---|---|---|
+| MariaDB | `Binlog_snapshot_position` reaches that end | nothing further |
+| MySQL, `gtid_mode = ON` | the GTIDs in `gtid_owned` at that moment are gone from it | nothing further |
+| MySQL otherwise | the writing transactions in `information_schema.innodb_trx` at that moment have ended | `GRANT PROCESS ON *.*` |
+
+Without `PROCESS` the copy warns once and goes on. A commit that is slow to
+become visible just then can leave its rows stale, or a deleted row in the
+index, until the row changes again. Turn GTIDs on or grant `PROCESS`.
+While it waits `pg2osync_waiting_for_commit` is 1, and every minute the log says
+for what. A long write transaction holds the copy on a server without GTIDs.
+
+**The stream** applies a transaction only once it is visible, on MariaDB and on
+MySQL with `gtid_mode = ON`, so that a copy running beside it cannot write back
+what the stream has just removed. MySQL without GTIDs offers no cheap way to ask
+this per transaction: there a commit that stays invisible for longer than the
+target keeps deleted versions (`index.gc_deletes`, 60 s) while a copy runs can
+still bring a deleted row back.
+
+Queries that build a parent, child or aggregate document wait for the same:
 
 - **MySQL with `gtid_mode = ON` (untagged GTIDs, recommended):** before
   resolving pending parent/child/aggregate reads (both at mid-group early flush
@@ -339,13 +363,11 @@ later event to repair it.
   until the transaction enters `@@global.gtid_executed` (which follows InnoDB
   commit). Long waits expose `pg2osync_waiting_for_commit = 1` and warn every
   minute without burning `reconnect_max`.
-- **MySQL without `gtid_mode = ON` (including anonymous and tagged GTIDs), and
-  MariaDB (both primary and replica):** pg2osync runs a single locking read on
-  one InnoDB row modified by the transaction:
+- **MySQL without `gtid_mode = ON` (including anonymous and tagged GTIDs):**
+  pg2osync runs a single locking read on one InnoDB row modified by the
+  transaction:
   `SELECT 1 FROM t WHERE pk = ? LOCK IN SHARE MODE` (`READ COMMITTED`,
-  `innodb_lock_wait_timeout = 1`; wrapped in `START TRANSACTION` … `COMMIT` on
-  MariaDB because its docs state `LOCK IN SHARE MODE` has no effect under
-  `autocommit = 1`). Keyless InnoDB read-back tables (such as aggregate sources
+  `innodb_lock_wait_timeout = 1`). Keyless InnoDB read-back tables (such as aggregate sources
   or `through` junctions) lock using their configured foreign-key column(s).
   InnoDB holds exclusive locks on every changed row (including delete-marked
   and uncommitted rows) until after the transaction becomes visible in memory,

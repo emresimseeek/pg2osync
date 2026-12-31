@@ -14,6 +14,7 @@ pub mod gtid;
 pub mod json;
 pub mod load;
 pub mod packet;
+mod position;
 pub mod runner;
 pub mod typemap;
 pub mod visibility;

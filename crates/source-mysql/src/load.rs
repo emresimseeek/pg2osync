@@ -184,6 +184,9 @@ pub async fn run_with_hooks(
         .catalog_ctx(|| "cannot set the load session's isolation level".into())?;
 
     let chunk_rows = chunk_rows.max(1);
+    // The version of every row this run copies, taken once, before the first
+    // chunk that has anything to read.
+    let mut position = None;
     // One sequence for the whole load, and for anything else reading down the
     // same channel: a mark only has to be increasing, and a single sequence
     // keeps the wait condition a comparison.
@@ -358,9 +361,19 @@ pub async fn run_with_hooks(
         let mut count: u64 = 0;
         let mut chunks: u64 = 0;
         if !chunks_already_done {
+            let (file, pos) = match &position {
+                Some(taken) => taken,
+                None => {
+                    let mut server = crate::position::Server::connect(conn).await?;
+                    let taken =
+                        crate::position::copy_position(&mut server, scope.waiting.as_deref())
+                            .await?;
+                    position.insert(taken)
+                }
+            };
             loop {
-                // The position read before the chunk becomes the version of every
-                // document the chunk produces. A change committed after this point
+                // The position the copy began at becomes the version of every
+                // document a chunk produces: everything up to it can be read. A change committed after this point
                 // necessarily has a higher position, so it wins at the target
                 // whichever order the two arrive in — which is what allows the load
                 // to run beside the stream. It is a version only: these rows still
@@ -370,8 +383,7 @@ pub async fn run_with_hooks(
                     _ => "start".into(),
                 };
                 on_chunk_start(&label);
-                let (file, pos) = catalog::master_position(conn).await?;
-                let version = Some(catalog::version(version_base, &file, pos));
+                let version = Some(catalog::version(version_base, file, *pos));
                 let sql = chunk_statement(
                     schema,
                     table,

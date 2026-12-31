@@ -1005,7 +1005,9 @@ While it reconnects, `/readyz` answers `503 reconnecting` and
 
 ## Commits that are not visible yet
 
-PostgreSQL writes a commit to the WAL before other sessions see it, and with
+MySQL and MariaDB are described under
+[Commit visibility](sources/mysql.md#commit-visibility). PostgreSQL writes a commit to the WAL
+before other sessions see it, and with
 synchronous replication it stays unseen until the standby has answered.
 
 A change therefore reaches the target only once it is visible on the source.

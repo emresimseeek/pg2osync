@@ -416,6 +416,40 @@ pub async fn wait_for_tx_visible(
     wait_for_lock_probe(admin, probe, mariadb, shutdown, waiting_gauge).await
 }
 
+/// Wait until the transaction the stream has reached can be read: `gtid` on
+/// MySQL, on MariaDB the group whose first event ends at `after`.
+pub(crate) async fn wait_until_applicable(
+    admin: &mut MySqlConnection,
+    visible: &mut crate::position::Visible,
+    gtid: Option<&TxGtid>,
+    after: u64,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    waiting_gauge: Option<&AtomicU64>,
+) -> Result<WaitResult> {
+    let lost = |e| MySqlError::connect("cannot ask whether a commit is visible", e);
+    if let Some(gtid) = gtid {
+        if visible
+            .gtid(admin, &gtid.uuid, gtid.gno)
+            .await
+            .map_err(lost)?
+        {
+            return Ok(WaitResult::Visible);
+        }
+        return wait_for_gtid(admin, gtid, shutdown, waiting_gauge).await;
+    }
+    let mut waiter = VisibilityWaiter::new(
+        format!("at binlog coordinate {after}"),
+        "check rpl_semi_sync_master_wait_point=AFTER_SYNC or commit stall",
+        waiting_gauge,
+    );
+    while !visible.mariadb(admin, after).await.map_err(lost)? {
+        if waiter.sleep_or_shutdown(shutdown).await == WaitResult::Shutdown {
+            return Ok(WaitResult::Shutdown);
+        }
+    }
+    Ok(WaitResult::Visible)
+}
+
 async fn wait_for_gtid(
     admin: &mut MySqlConnection,
     gtid: &TxGtid,
