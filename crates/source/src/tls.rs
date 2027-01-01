@@ -95,6 +95,93 @@ fn apply_session_options(config: &mut tokio_postgres::Config, session: &SqlSessi
     }
 }
 
+/// The settings that decide how a value reads as text. One row has one
+/// document only while every session that makes text of it agrees: the stream,
+/// the copy and every re-read. They are PostgreSQL's defaults, set so that a
+/// role's or a database's own do not reach one session and not another.
+const TEXT_SETTINGS: [(&str, &str); 3] = [
+    ("DateStyle", "ISO"),
+    ("IntervalStyle", "postgres"),
+    ("extra_float_digits", "1"),
+];
+
+/// The time zone has no value everybody already writes in, so it is the one the
+/// first session of a database was given, kept for the life of the process.
+static TIME_ZONES: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn database_key(host: &str, port: u16, database: &str) -> String {
+    format!("{host}:{port}/{database}")
+}
+
+fn pinned_zone(key: &str) -> Option<String> {
+    TIME_ZONES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// The startup `options` that give a replication session [`TEXT_SETTINGS`] and
+/// the zone the SQL sessions of this database use.
+pub fn replication_text_options(host: &str, port: u16, database: &str) -> String {
+    let zone = pinned_zone(&database_key(host, port, database));
+    TEXT_SETTINGS
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .chain(zone.map(|zone| ("TimeZone", zone)))
+        .map(|(name, value)| {
+            format!(
+                "-c {name}={}",
+                value.replace('\\', "\\\\").replace(' ', "\\ ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Give a new session the text settings, after connecting rather than at
+/// startup so that a pooler which drops startup options still takes them.
+async fn set_text_settings(client: &Client, config: &tokio_postgres::Config) -> Result<()> {
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => host.as_str(),
+        _ => "",
+    };
+    let key = database_key(
+        host,
+        config.get_ports().first().copied().unwrap_or(5432),
+        config
+            .get_dbname()
+            .or(config.get_user())
+            .unwrap_or_default(),
+    );
+    let zone = match pinned_zone(&key) {
+        Some(zone) => zone,
+        None => {
+            let zone: String = client
+                .query_one("SELECT current_setting('TimeZone')", &[])
+                .await
+                .map_err(|e| SourceError::connect("cannot read TimeZone", e))?
+                .get(0);
+            TIME_ZONES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert(zone)
+                .clone()
+        }
+    };
+    let mut statements: String = TEXT_SETTINGS
+        .iter()
+        .map(|(name, value)| format!("SET {name} TO '{value}'; "))
+        .collect();
+    statements.push_str(&format!("SET TimeZone TO '{}'", zone.replace('\'', "''")));
+    client
+        .batch_execute(&statements)
+        .await
+        .map_err(|e| SourceError::connect("cannot set how values read as text", e))
+}
+
 /// Connect and spawn the connection task using default SQL session options.
 pub async fn connect(tls: &TlsSettings, url: &str) -> Result<Client> {
     connect_with_options(tls, url, &SqlSessionOptions::default()).await
@@ -120,6 +207,7 @@ pub async fn connect_with_options(
     notice_dead_peer(&mut config, url);
     let mut with_options = config.clone();
     apply_session_options(&mut with_options, session);
+    let target = config.clone();
 
     let client = match open(tls, with_options).await {
         Ok(client) => client,
@@ -129,7 +217,9 @@ pub async fn connect_with_options(
             if plain.get_application_name().is_none() {
                 plain.application_name(&session.application_name);
             }
-            return open(tls, plain).await;
+            let client = open(tls, plain).await?;
+            set_text_settings(&client, &target).await?;
+            return Ok(client);
         }
         Err(e) => return Err(e),
     };
@@ -143,6 +233,7 @@ pub async fn connect_with_options(
             warn_settings_not_applied("ignored them");
         }
     }
+    set_text_settings(&client, &target).await?;
     Ok(client)
 }
 

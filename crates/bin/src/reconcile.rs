@@ -13,6 +13,7 @@ use crate::keys::{self, Identity, KeyLookup};
 use anyhow::{Context as _, Result};
 use pg2osync_core::sink::{ConditionalDelete, ScannedKey, Sink};
 use pg2osync_engine::mapping::{IdTemplate, IndexTarget};
+use pg2osync_source::typemap::streamed_text;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -680,7 +681,7 @@ async fn rows_of(
     }
     let selected: String = columns
         .iter()
-        .map(|(name, _)| format!(", {}::text", quote_ident(name)))
+        .map(|(name, _)| format!(", {}", streamed_text(&quote_ident(name))))
         .collect();
     let tbl = qualify(&table.qualified);
     // the key column stays uncast, so that its index is used

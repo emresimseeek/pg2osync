@@ -178,10 +178,9 @@ fn projected_element(spec: &ChildSpec) -> String {
     format!("(to_jsonb(t) - ARRAY[{}]::text[])", names.join(", "))
 }
 
-/// Cached PostgreSQL array type names (`format_type(typarray, -1)`) keyed by
-/// `(schema, table, column)`. Keeps key lookups typed across calls without
-/// paying a catalog round trip per batch.
-pub type ColumnTypeCache = HashMap<(String, String, String), String>;
+/// Cached column types keyed by `(schema, table, column)`. Keeps key lookups
+/// typed across calls without paying a catalog round trip per batch.
+pub type ColumnTypeCache = HashMap<(String, String, String), crate::catalog::ColumnType>;
 
 /// Look up (and cache) the PostgreSQL array type matching `schema.table.column`.
 pub async fn array_type_of(
@@ -191,17 +190,103 @@ pub async fn array_type_of(
     table: &str,
     column: &str,
 ) -> Result<String> {
+    Ok(column_type_of(client, cache, schema, table, column)
+        .await?
+        .array)
+}
+
+async fn column_type_of(
+    client: &Client,
+    cache: &mut ColumnTypeCache,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<crate::catalog::ColumnType> {
     let key = (schema.to_string(), table.to_string(), column.to_string());
     if let Some(cached) = cache.get(&key) {
         return Ok(cached.clone());
     }
     let types = crate::catalog::column_types(client, schema, table, &[column.to_string()]).await?;
-    let ty = types.get(column).ok_or_else(|| {
-        SourceError::Config(format!("column {schema}.{table}.{column} not found"))
-    })?;
-    let arr = ty.array.clone();
-    cache.insert(key, arr.clone());
-    Ok(arr)
+    let ty = types
+        .get(column)
+        .ok_or_else(|| SourceError::Config(format!("column {schema}.{table}.{column} not found")))?
+        .clone();
+    cache.insert(key, ty.clone());
+    Ok(ty)
+}
+
+/// Joins rows back to the asked keys, so that a result is filed under a key as
+/// the caller wrote it: the text PostgreSQL gives back for it may differ.
+pub(crate) fn asked(column: &str, array_type: &str) -> String {
+    let scalar = array_type.strip_suffix("[]").unwrap_or(array_type);
+    format!(
+        "JOIN unnest($1::text[]) WITH ORDINALITY AS pg2osync_asked(pg2osync_key, pg2osync_ord) \
+         ON {column} = pg2osync_asked.pg2osync_key::{scalar}"
+    )
+}
+
+/// The key asked for at the ordinal a row of [`asked`] carries.
+pub(crate) fn asked_key(keys: &[Value], ord: i64) -> Result<String> {
+    usize::try_from(ord - 1)
+        .ok()
+        .and_then(|i| keys.get(i))
+        .map(key_lookup)
+        .ok_or_else(|| SourceError::protocol(format!("a key lookup returned ordinal {ord}")))
+}
+
+/// A column's text as the value the stream would have carried.
+fn streamed_value(column: &str, type_oid: u32, raw: Option<&str>) -> Result<Value> {
+    crate::typemap::convert(type_oid, raw.map(str::as_bytes))
+        .map_err(|e| SourceError::Config(format!("{column}: value conversion failed: {e}")))
+}
+
+/// Every column of a table with its type, in the order a row is read in.
+pub(crate) async fn table_columns(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<(String, u32)>> {
+    let rows = client
+        .query(
+            "SELECT a.attname::text, a.atttypid::int4 \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 \
+               AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum",
+            &[&schema, &table],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot read the columns of {schema}.{table}"))?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), r.get::<_, i32>(1) as u32))
+        .collect())
+}
+
+/// The select list that reads a row of the table aliased `t` for [`row_document`].
+pub(crate) fn row_select(columns: &[(String, u32)]) -> String {
+    columns
+        .iter()
+        .map(|(name, _)| crate::typemap::streamed_text(&format!("t.{}", pg_quote_ident(name))))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A row read with [`row_select`], whose first column is at `from`, as the
+/// document the stream or the load would have made of it.
+pub(crate) fn row_document(
+    row: &tokio_postgres::Row,
+    from: usize,
+    columns: &[(String, u32)],
+) -> Result<Value> {
+    let mut doc = serde_json::Map::new();
+    for (i, (name, oid)) in columns.iter().enumerate() {
+        let raw: Option<&str> = row.get(from + i);
+        doc.insert(name.clone(), streamed_value(name, *oid, raw)?);
+    }
+    Ok(Value::Object(doc))
 }
 
 /// Every listed parent's child array, in one query.
@@ -226,11 +311,10 @@ pub async fn fetch_many(
     let array_type =
         array_type_of(client, key_types, fk_schema, fk_table, &spec.foreign_key).await?;
     let (predicate, param) = any_predicate(&fk_ref(spec), keys, Some(&array_type));
-    // to_jsonb of the key rather than its text: the caller matches on the
-    // JSON form, so a number and its rendering cannot drift apart
     let sql = format!(
-        "SELECT to_jsonb(c.k)::text, c.agg, c.total FROM ({}) c",
+        "SELECT pg2osync_asked.pg2osync_ord, c.agg, c.total FROM ({}) c {}",
         agg_subquery(spec, Some(&predicate)),
+        asked("c.k", &array_type),
     );
     let rows = client
         .query(&sql, &[param.as_ref()])
@@ -238,7 +322,7 @@ pub async fn fetch_many(
         .catalog_ctx(|| format!("child fetch failed for {}", spec.qualified()))?;
     let mut out = HashMap::new();
     for row in rows {
-        let key: String = row.get(0);
+        let key = asked_key(keys, row.get(0))?;
         let agg: Value = row.get(1);
         let total: i64 = row.get(2);
         out.insert(key, (agg, total));
@@ -257,6 +341,18 @@ fn fk_ref(spec: &ChildSpec) -> String {
     format!("{alias}.{}", pg_quote_ident(&spec.foreign_key))
 }
 
+/// A `bytea` key as SQL reads it: the stream's documents hold base64.
+fn bytea_text(key: &str) -> String {
+    use base64::Engine as _;
+    match base64::engine::general_purpose::STANDARD.decode(key) {
+        Ok(bytes) if !key.starts_with("\\x") => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("\\x{hex}")
+        }
+        _ => key.to_string(),
+    }
+}
+
 /// Build an index-friendly `col = ANY(...)` predicate.
 ///
 /// When `array_type` (from `format_type(typarray, -1)`, e.g. `"uuid[]"`,
@@ -273,6 +369,7 @@ pub(crate) fn any_predicate(
             Box::new(
                 keys.iter()
                     .map(|k| match k {
+                        Value::String(s) if arr_ty == "bytea[]" => bytea_text(s),
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     })
@@ -452,8 +549,17 @@ pub async fn parents_of_children(
         child_keys,
         Some(&array_type),
     );
+    let fk_type = column_type_of(
+        client,
+        key_types,
+        &spec.schema,
+        &spec.table,
+        &spec.foreign_key,
+    )
+    .await?;
     let sql = format!(
-        "SELECT DISTINCT to_jsonb(c.{fk}) FROM {}.{} c WHERE {predicate} AND c.{fk} IS NOT NULL",
+        "SELECT DISTINCT {} FROM {}.{} c WHERE {predicate} AND c.{fk} IS NOT NULL",
+        crate::typemap::streamed_text(&format!("c.{fk}")),
         pg_quote_ident(&spec.schema),
         pg_quote_ident(&spec.table),
     );
@@ -461,10 +567,12 @@ pub async fn parents_of_children(
         .query(&sql, &[param.as_ref()])
         .await
         .catalog_ctx(|| format!("walk-up to the parent failed for {}", spec.qualified()))?;
-    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    rows.iter()
+        .map(|r| streamed_value(&spec.foreign_key, fk_type.oid, r.get(0)))
+        .collect()
 }
 
-/// Re-read a group of parent rows as native-typed JSON documents.
+/// Re-read a group of parent rows as the documents the stream makes of them.
 ///
 /// One query for the whole group rather than one per changed child row, keyed by
 /// the parent key so the caller can match without comparing again. A key with no
@@ -481,27 +589,24 @@ pub async fn refetch_parents(
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let quoted_pk = pg_quote_ident(pk_column);
+    let quoted_pk = format!("t.{}", pg_quote_ident(pk_column));
     let array_type = array_type_of(client, key_types, schema, table, pk_column).await?;
-    let (predicate, param) = any_predicate(&quoted_pk, keys, Some(&array_type));
+    let (_, param) = any_predicate(&quoted_pk, keys, Some(&array_type));
+    let columns = table_columns(client, schema, table).await?;
     let sql = format!(
-        "SELECT to_jsonb(t.{quoted_pk})::text, to_jsonb(t) \
-         FROM {}.{} t WHERE {predicate}",
+        "SELECT pg2osync_asked.pg2osync_ord, {} FROM {}.{} t {}",
+        row_select(&columns),
         pg_quote_ident(schema),
         pg_quote_ident(table),
+        asked(&quoted_pk, &array_type),
     );
     let rows = client
         .query(&sql, &[param.as_ref()])
         .await
         .catalog_ctx(|| format!("parent refetch failed for {schema}.{table}"))?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let key: String = r.get(0);
-            let doc: Value = r.get(1);
-            (key, doc)
-        })
-        .collect())
+    rows.iter()
+        .map(|r| Ok((asked_key(keys, r.get(0))?, row_document(r, 1, &columns)?)))
+        .collect()
 }
 
 /// The parents a group of changed child rows belongs to, in one query.
@@ -535,9 +640,17 @@ pub async fn parents_through(
         child_keys,
         Some(&array_type),
     );
+    let fk_type = column_type_of(
+        client,
+        key_types,
+        &through.schema,
+        &through.table,
+        &spec.foreign_key,
+    )
+    .await?;
     let sql = format!(
-        "SELECT DISTINCT to_jsonb(j.{}) FROM {}.{} j WHERE {predicate}",
-        pg_quote_ident(&spec.foreign_key),
+        "SELECT DISTINCT {} FROM {}.{} j WHERE {predicate}",
+        crate::typemap::streamed_text(&format!("j.{}", pg_quote_ident(&spec.foreign_key))),
         pg_quote_ident(&through.schema),
         pg_quote_ident(&through.table),
     );
@@ -545,7 +658,9 @@ pub async fn parents_through(
         .query(&sql, &[param.as_ref()])
         .await
         .catalog_ctx(|| format!("junction lookup failed for {}", through.qualified()))?;
-    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    rows.iter()
+        .map(|r| streamed_value(&spec.foreign_key, fk_type.oid, r.get(0)))
+        .collect()
 }
 
 /// Cached metadata for TOAST read-backs, keyed by PostgreSQL relation OID so
@@ -1469,7 +1584,7 @@ where
         }
         let select_exprs: Vec<String> = wanted_cols
             .iter()
-            .map(|(c, _)| format!("t.{}::text", pg_quote_ident(c)))
+            .map(|(c, _)| crate::typemap::streamed_text(&format!("t.{}", pg_quote_ident(c))))
             .collect();
         let sql = build_toast_unnest_sql(
             &schema,

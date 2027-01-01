@@ -506,7 +506,9 @@ pub fn parse_table_map(payload: &[u8]) -> Result<(u64, TableMeta, OptionalMeta),
             16 => 2,        // BIT
             17..=19 => 1,   // TIMESTAMP2/DATETIME2/TIME2 fsp
             245 => 1,       // JSON: one byte holding the length field's width
-            250..=252 => 1, // blobs
+            4 | 5 => 1,     // FLOAT / DOUBLE: the value's width
+            249..=252 => 1, // blobs
+            255 => 1,       // GEOMETRY
             _ => 0,
         }
     }
@@ -801,6 +803,21 @@ fn decode_value_inner(
                 signed_int(r, 8)
             }
         }
+        4 => {
+            let raw = r.take(4)?;
+            let value = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            // the six digits the server's text protocol gives the load, not
+            // the nearest `double` of a `float`
+            Ok(float_val(
+                format!("{value:.5e}").parse().unwrap_or(f64::from(value)),
+            ))
+        }
+        5 => {
+            let raw = r.take(8)?;
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(raw);
+            Ok(float_val(f64::from_le_bytes(bytes)))
+        }
         13 => Ok(num(r.u8v()? as u64 + 1900)), // YEAR
         10 | 14 => {
             // DATE / NEWDATE: 3-byte packed YYYMMMDDD
@@ -811,18 +828,16 @@ fn decode_value_inner(
             Ok(str_val(format!("{year:04}-{month:02}-{day:02}")))
         }
         17 => {
-            // TIMESTAMP2: BE unix seconds + LE fraction bytes
+            // TIMESTAMP2: big-endian unix seconds and fraction
             let secs_raw = r.take(4)?;
-            let secs = u32::from_be_bytes(secs_raw.try_into().unwrap());
+            let secs = u32::from_be_bytes([secs_raw[0], secs_raw[1], secs_raw[2], secs_raw[3]]);
             let fsp = *meta.first().unwrap_or(&0) as usize;
-            let frac_bytes = fsp.div_ceil(2);
-            let frac_raw = r.take(frac_bytes)?;
-            let mut frac = 0u32;
-            for (i, b) in frac_raw.iter().enumerate() {
-                frac |= (*b as u32) << (8 * i); // little-endian
-            }
-            let micros = frac * 10u32.pow((6 - fsp) as u32);
-            Ok(str_val(format_unix_ts(secs, micros)))
+            let micros = read_fraction(r, fsp)?;
+            Ok(str_val(format!(
+                "{}{}",
+                format_unix_ts(secs),
+                fraction_text(micros, fsp)
+            )))
         }
         18 => {
             // DATETIME2: 5-byte big-endian packed integer + fraction bytes.
@@ -848,50 +863,31 @@ fn decode_value_inner(
             let year = ym / 13;
             let month = ym % 13;
 
-            let frac_bytes = fsp.div_ceil(2);
-            let frac_raw = r.take(frac_bytes)?.to_vec();
-            let mut micros = 0u64;
-            for b in &frac_raw {
-                micros = (micros << 8) | *b as u64;
-            }
-            if fsp > 0 {
-                micros *= 10_u64.pow((6 - fsp) as u32);
-            }
-            let frac_str = if fsp > 0 {
-                format!(
-                    ".{:0width$}",
-                    micros / 10u64.pow((6 - fsp) as u32),
-                    width = fsp
-                )
-            } else {
-                String::new()
-            };
+            let frac_str = fraction_text(read_fraction(r, fsp)?, fsp);
             Ok(str_val(format!(
                 "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}{frac_str}"
             )))
         }
         19 => {
-            // TIME2: BE packed with inverted-sign convention
+            // TIME2: hours, minutes and seconds with the fraction behind them,
+            // one big-endian number offset so that negative ones sort first
             let fsp = *meta.first().unwrap_or(&0) as usize;
-            let nbytes = 3 + fsp.div_ceil(2);
-            let raw = r.take(nbytes)?.to_vec();
-            let negative = raw[0] & 0x80 == 0;
-            let mut v: u64 = 0;
-            for b in raw.iter() {
-                v = (v << 8)
-                    | if negative {
-                        (!b as u64) & 0xFF
-                    } else {
-                        *b as u64
-                    };
-            }
-            v &= (1 << ((nbytes * 8) - 1)) - 1;
-            let hours = v >> 24;
-            let minutes = (v >> 16) & 0xFF;
-            let seconds = (v >> 8) & 0xFF;
-            let sign = if negative { "-" } else { "" };
+            let frac_bytes = fsp.div_ceil(2);
+            let raw = r.take(3 + frac_bytes)?;
+            let number = raw.iter().fold(0i64, |v, b| (v << 8) | i64::from(*b));
+            let offset = 0x80_0000i64 << (8 * frac_bytes);
+            let value = number - offset;
+            let magnitude = value.unsigned_abs();
+            let hms = magnitude >> (8 * frac_bytes);
+            let stored = magnitude & ((1u64 << (8 * frac_bytes)) - 1);
+            let micros = stored * 10u64.pow(6 - 2 * frac_bytes as u32);
+            let sign = if value < 0 { "-" } else { "" };
             Ok(str_val(format!(
-                "{sign}{hours:02}:{minutes:02}:{seconds:02}"
+                "{sign}{:02}:{:02}:{:02}{}",
+                (hms >> 12) % 1024,
+                (hms >> 6) % 64,
+                hms % 64,
+                fraction_text(micros, fsp)
             )))
         }
         246 => {
@@ -943,7 +939,14 @@ fn decode_value_inner(
                     } else {
                         r.u8v()? as usize
                     };
-                    Ok(string_like(r.take(len)?))
+                    let bytes = r.take(len)?;
+                    // a row image drops the zeros a `binary(n)` is padded with
+                    if real == 254 && matches!(shape, Some(ValueShape::Bytes)) {
+                        let mut whole = bytes.to_vec();
+                        whole.resize(len_byte as usize, 0);
+                        return Ok(string_like(&whole));
+                    }
+                    Ok(string_like(bytes))
                 }
             }
         }
@@ -1010,6 +1013,10 @@ fn decode_value_inner(
 
 fn num(v: u64) -> Value {
     Value::Number(v.into())
+}
+
+fn float_val(v: f64) -> Value {
+    serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)
 }
 
 fn str_val(s: String) -> Value {
@@ -1126,7 +1133,26 @@ fn decode_decimal(r: &mut R, precision: usize, scale: usize) -> Result<Value, De
     }
 }
 
-fn format_unix_ts(secs: u32, micros: u32) -> String {
+/// The fraction of a temporal value of precision `fsp`, in microseconds: two
+/// digits to a byte, big-endian.
+fn read_fraction(r: &mut R, fsp: usize) -> Result<u64, DecodeError> {
+    let bytes = fsp.div_ceil(2);
+    let stored = r
+        .take(bytes)?
+        .iter()
+        .fold(0u64, |v, b| (v << 8) | u64::from(*b));
+    Ok(stored * 10u64.pow(6 - 2 * bytes as u32))
+}
+
+/// `.` and the `fsp` digits the server's text has, nothing without a precision.
+fn fraction_text(micros: u64, fsp: usize) -> String {
+    if fsp == 0 {
+        return String::new();
+    }
+    format!(".{:0fsp$}", micros / 10u64.pow(6 - fsp as u32))
+}
+
+fn format_unix_ts(secs: u32) -> String {
     let days = secs as i64 / 86_400;
     let rem = secs as i64 % 86_400;
     let z = days + 719_468;
@@ -1139,13 +1165,8 @@ fn format_unix_ts(secs: u32, micros: u32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    let frac = if micros > 0 {
-        format!(".{micros:06}")
-    } else {
-        String::new()
-    };
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}{frac}",
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
@@ -1444,9 +1465,12 @@ mod tests {
         // BINARY: the STRING code, whose metadata hides the real type
         let mut image = vec![3];
         image.extend_from_slice(&bytes);
+        let mut padded = bytes.to_vec();
+        padded.resize(16, 0);
         assert_eq!(
             streamed(254, &[254, 16], &shape, &image),
-            loaded(&shape, &bytes)
+            loaded(&shape, &padded),
+            "a binary(16) reads whole, though its row image drops the zeros"
         );
 
         // BLOB

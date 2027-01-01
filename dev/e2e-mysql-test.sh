@@ -499,7 +499,7 @@ else
 fi
 stop_sync
 
-say "13. the load and the stream agree on every column type"
+say "13. every path reads one row as one document"
 stop_sync
 TCONFIG=$(mktemp /tmp/pg2osync-mysql-types.XXXXXX)
 cat > "$TCONFIG" <<TOML
@@ -518,10 +518,16 @@ bind = "127.0.0.1:$((PORT_BASE + 14))"
 [sync.types]
 table = "sourcedb.types_probe"
 index = "e2e_mysql_types"
+
+[[sync.types.children]]
+table = "sourcedb.types_child"
+field = "kids"
+foreign_key = "parent"
 TOML
 types_cleanup() {
   sync_kill
-  my "DROP TABLE IF EXISTS types_probe;" > /dev/null 2>&1 || true
+  my "DROP TABLE IF EXISTS types_probe, types_child;" > /dev/null 2>&1 || true
+  curl -s -XDELETE "$OS/e2e_mysql_types*" > /dev/null 2>&1 || true
   rm -f "$TCONFIG"
 }
 trap 'cleanup; resume_cleanup; types_cleanup' EXIT
@@ -532,7 +538,7 @@ trap 'cleanup; resume_cleanup; types_cleanup' EXIT
 # main config now converts one to a number, and the rule that a decimal keeps
 # its declared scale needs a column nothing transforms. Row 1 arrives through
 # the initial load and row 2 through the binlog, from identical values.
-my "DROP TABLE IF EXISTS types_probe;
+my "DROP TABLE IF EXISTS types_probe, types_child;
     CREATE TABLE types_probe(
       id     bigint PRIMARY KEY,
       txt    text,
@@ -541,8 +547,22 @@ my "DROP TABLE IF EXISTS types_probe;
       bits   bit(16),
       grade  enum('low','medium','high'),
       tags   set('a','b','c'),
-      amount decimal(10,2));"
-my "INSERT INTO types_probe VALUES (1,'hello',0x00FF10,0x0102,b'0000000011111111','medium','a,c',8.50);"
+      amount decimal(10,2),
+      ch     char(8),
+      vch    varchar(8),
+      fixed  binary(4),
+      tiny   tinyint,
+      big    bigint unsigned,
+      f      float,
+      dbl    double,
+      d      date,
+      dt     datetime(6),
+      ts     timestamp(6),
+      t      time(3),
+      y      year,
+      doc    json);
+    CREATE TABLE types_child(id bigint AUTO_INCREMENT PRIMARY KEY, parent bigint NOT NULL, v int);"
+my "INSERT INTO types_probe VALUES (1,'hello',0x00FF10,0x0102,b'0000000011111111','medium','a,c',8.50,'c ','v ',0x01,-7,9000000000000000001,0.1,1.0/3,'2026-01-02','2026-01-02 03:04:05.000001','2026-01-02 03:04:05.5','03:04:05.5',2026,'{\"b\": 1, \"a\": [1.50, null]}');"
 curl -s -XDELETE "$OS/e2e_mysql_types" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/checkpoint-mysql-990003" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/load-mysql-990003-sourcedb_types_probe" > /dev/null
@@ -554,14 +574,14 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 # same values again, this time reaching the target through the binlog
-my "INSERT INTO types_probe VALUES (2,'hello',0x00FF10,0x0102,b'0000000011111111','medium','a,c',8.50);"
+my "INSERT INTO types_probe VALUES (2,'hello',0x00FF10,0x0102,b'0000000011111111','medium','a,c',8.50,'c ','v ',0x01,-7,9000000000000000001,0.1,1.0/3,'2026-01-02','2026-01-02 03:04:05.000001','2026-01-02 03:04:05.5','03:04:05.5',2026,'{\"b\": 1, \"a\": [1.50, null]}');"
 for _ in $(seq 1 60); do
   refresh
   [ "$(os_count e2e_mysql_types)" = "2" ] && break
   sleep 0.5
 done
 check "both rows arrived" "$(os_count e2e_mysql_types)" "2"
-for col in txt bin blb bits grade tags amount; do
+for col in txt bin blb bits grade tags amount ch vch fixed tiny big f dbl d dt ts t y doc; do
   loaded=$(os_field e2e_mysql_types 1 $col)
   streamed=$(os_field e2e_mysql_types 2 $col)
   if [ "$loaded" = "$streamed" ]; then
@@ -578,7 +598,35 @@ check "a two-byte bit is a number" "$(os_field e2e_mysql_types 1 bits)" "255"
 check "an enum is its label" "$(os_field e2e_mysql_types 1 grade)" "medium"
 check "a set is its labels" "$(os_field e2e_mysql_types 1 tags)" "['a', 'c']"
 check "a decimal keeps its declared scale" "$(os_field e2e_mysql_types 1 amount)" "8.50"
+# the other paths, against what the load made of row 1
+whole_doc() {
+  curl -s "$OS/$1/_doc/1" | python3 -I -c '
+import json, sys
+doc = json.load(sys.stdin).get("_source", {})
+doc.pop("kids", None)
+print(json.dumps(doc, sort_keys=True))'
+}
+loaded=$(whole_doc e2e_mysql_types)
+my "INSERT INTO types_child(parent, v) VALUES (1, 1);"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_len e2e_mysql_types 1 kids)" = "1" ] && break
+  sleep 0.5
+done
+check "a child change reaches the row" "$(os_len e2e_mysql_types 1 kids)" "1"
+check "re-read after a child change" "$(whole_doc e2e_mysql_types)" "$loaded"
 stop_sync
+# the index and not the document: a delete by hand leaves a marker one version
+# up, which a load with no change in between does not pass
+curl -s -XDELETE "$OS/e2e_mysql_types" > /dev/null
+$BIN resnapshot -c "$TCONFIG" --table sourcedb.types_probe >> "$LOG" 2>&1
+refresh
+check "resnapshot" "$(whole_doc e2e_mysql_types)" "$loaded"
+sed -i.bak 's/index = "e2e_mysql_types"/index = "e2e_mysql_types_rebuilt"/' "$TCONFIG"
+$BIN reindex -c "$TCONFIG" --table sourcedb.types_probe --alias e2e_mysql_types_alias >> "$LOG" 2>&1
+refresh
+check "reindex" "$(whole_doc e2e_mysql_types_alias)" "$loaded"
+rm -f "$TCONFIG.bak"
 
 say "14. re-snapshot one table on demand"
 # The MySQL loader is a separate implementation from PostgreSQL's, so the command

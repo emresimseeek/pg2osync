@@ -83,6 +83,16 @@ pub enum TypeError {
     },
 }
 
+/// SQL that reads `column` as the text the stream carries it in, which is its
+/// type's output function. A cast to `text` is not that for every type:
+/// `boolean` reads `true`, `inet` gains `/32`, `char(n)` loses its padding.
+pub fn streamed_text(column: &str) -> String {
+    // not `IS NULL`, which a composite value of NULL fields would pass
+    format!(
+        "CASE WHEN {column} IS NOT DISTINCT FROM NULL THEN NULL ELSE format('%s', {column}) END"
+    )
+}
+
 /// Convert one column value to JSON. `raw == None` means SQL NULL.
 pub fn convert(type_oid: u32, raw: Option<&[u8]>) -> Result<Value, TypeError> {
     let Some(bytes) = raw else {

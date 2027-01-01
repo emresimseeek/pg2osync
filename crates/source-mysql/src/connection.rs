@@ -141,6 +141,11 @@ impl MySqlConnection {
             query_timeout: None,
         };
         connection.finish_authentication(cfg, &nonce).await?;
+        // a `timestamp` reads in the session's zone, and the binlog holds it in
+        // UTC: every read has to give what the stream does
+        connection
+            .query_text_rows("SET time_zone = '+00:00'")
+            .await?;
         Ok(connection)
     }
 

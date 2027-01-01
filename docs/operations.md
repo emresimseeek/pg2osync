@@ -1043,6 +1043,52 @@ pg2osync resnapshot -c pg2osync.toml --table public.users
 That rewrites every row that exists. A document whose row was deleted stays;
 `pg2osync reconcile` finds it, and removes it with `--delete`.
 
+## How a value reads
+
+A column is read as its type's output function writes it, which is what the
+replication stream carries, by every path: the first load, the stream, the
+re-read after a change to a child row, `resnapshot` and `reindex`. Every session
+pg2osync opens sets `DateStyle` to `ISO`, `IntervalStyle` to `postgres` and
+`extra_float_digits` to `1`, so a role or a database cannot set them for one
+session and not another. The time zone is the one the role of
+`source.url` is given when the process starts, and every session then uses it.
+Change a role's `timezone` only with a restart, and read the tables that hold
+`timestamptz` values again afterwards.
+
+### An index written by version 2.1.0 or earlier
+
+Some paths wrote values another way. **Load these again** with `resnapshot`,
+then remove the documents under the old ids with `reconcile --delete`:
+
+- a table whose primary key is `inet`, `char(n)` or a domain over `boolean`:
+  one row has two documents, and the older one is never updated or deleted.
+
+`resnapshot` alone rewrites these, which are otherwise corrected only as each
+row changes:
+
+- `inet`, `char(n)` and domain-over-`boolean` columns;
+- tables with `children` or `aggregates`: after a child change their own
+  `numeric`, timestamp and `bytea` columns were written as `to_jsonb` writes
+  them, and a parent keyed by `bytea`, a timestamp, a `numeric` or a domain over
+  `boolean` did not get its children at all;
+- everything, if the role or database sets `DateStyle`, `IntervalStyle` or
+  `extra_float_digits` to something other than the values above.
+
+### A MySQL index written by version 2.1.0 or earlier
+
+The stream of those versions read some values wrongly. Read these tables again
+with `resnapshot`:
+
+- a `timestamp` or `datetime` with a fraction of a second, and any `time`
+  column, on a row a change event wrote;
+- `binary(n)` columns ending in zero bytes. Where one is the primary key, a row
+  has two documents: also run `reindex`, since `reconcile` does not read MySQL;
+- `timestamp` columns if the server's time zone is not UTC: every session now
+  reads them in UTC, which is how the binlog holds them, so the first load's
+  values move.
+
+A table with a `float` or `double` column could not be streamed at all.
+
 ## Large first load
 
 pg2osync never modifies `number_of_replicas` or `refresh_interval`, so a crash

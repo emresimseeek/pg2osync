@@ -4635,5 +4635,13 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+say "one row has one document, whichever path reads it"
+if PG2OSYNC_BIN=$BIN OS_URL=$OS TARGET_FLAVOR=$TARGET_FLAVOR PG_CONTAINER=$PG_CONTAINER PG_PORT=$PG_PORT \
+  E2E_PORT_BASE=$PORT_BASE E2E_LOG=${LOG%.log}-load-stream.log python3 -I dev/e2e-load-stream.py; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+fi
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
