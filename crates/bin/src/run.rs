@@ -2404,6 +2404,14 @@ async fn attempt_postgres(
     let children = &*children;
     let src_cfg = &src_cfg;
 
+    // the stream reads values in the zone its own role is given, which every
+    // other session has to share, so it is asked before any of them
+    if source_url != admin_url {
+        pg2osync_source::tls::connect(tls, source_url)
+            .await
+            .context("cannot connect to source PostgreSQL")?;
+    }
+
     // One SQL connection per attempt, shared by the checkpoint check, the
     // initial load and child re-fetch. Opening it here rather than once at
     // startup means a connection lost during an outage is replaced by the

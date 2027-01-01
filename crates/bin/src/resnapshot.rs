@@ -550,6 +550,12 @@ async fn postgres(
     shared_state: Option<&tokio::sync::Mutex<pg2osync_core::stream_state::StreamState>>,
 ) -> Result<()> {
     let tls = cfg.tls_settings(source_url)?;
+    // the zone rows read in is the one the stream's role is given
+    if source_url != admin_url {
+        pg2osync_source::tls::connect(&tls, source_url)
+            .await
+            .context("cannot connect to source PostgreSQL")?;
+    }
     let admin = pg2osync_source::tls::connect_with_options(
         &tls,
         admin_url,

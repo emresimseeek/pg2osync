@@ -110,9 +110,12 @@ fn copy_statement(
     filter: Option<&str>,
     table_filter: Option<&pg2osync_core::filter::Filter>,
 ) -> String {
+    // No cast: `COPY` writes a column as its type's output function does, which
+    // is what the stream carries. `::text` is another function for some types,
+    // and would give one row two ids.
     let mut selected: Vec<String> = cols
         .iter()
-        .map(|c| format!("p.{}::text", quote_ident(&c.name)))
+        .map(|c| format!("p.{}", quote_ident(&c.name)))
         .collect();
     let mut joins = String::new();
     let mut totals: Vec<String> = Vec::new();
@@ -1510,7 +1513,7 @@ mod tests {
         assert_eq!(
             sql,
             concat!(
-                "COPY (SELECT p.\"id\"::text, p.\"name\"::text ",
+                "COPY (SELECT p.\"id\", p.\"name\" ",
                 "FROM \"public\".\"users\" p) TO STDOUT (FORMAT text)"
             )
         );

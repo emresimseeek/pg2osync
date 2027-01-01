@@ -118,7 +118,9 @@ pub(crate) async fn alias_pairs(
     let columns = crate::reconcile::template_columns(&client, table, &template.columns()).await?;
     let selected = columns
         .iter()
-        .map(|(name, _)| format!("{}::text", crate::reconcile::quote_ident(name)))
+        .map(|(name, _)| {
+            pg2osync_source::typemap::streamed_text(&crate::reconcile::quote_ident(name))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(

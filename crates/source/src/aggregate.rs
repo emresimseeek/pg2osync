@@ -9,7 +9,8 @@
 pub use pg2osync_core::aggregate::{AggregateSpec, apply_count};
 
 use crate::children::{
-    ColumnTypeCache, any_predicate, array_type_of, key_lookup, pg_quote_ident, pg_quote_literal,
+    ColumnTypeCache, any_predicate, array_type_of, asked, asked_key, key_lookup, pg_quote_ident,
+    pg_quote_literal,
 };
 use crate::error::{Context as _, Result};
 use serde_json::Value;
@@ -88,24 +89,18 @@ pub async fn fetch_counts(
         keys,
         Some(&array_type),
     );
-    // to_jsonb of the key rather than its text: the caller matches on the JSON
-    // form, so a number and its rendering cannot drift apart
     let sql = format!(
-        "SELECT to_jsonb(c.k)::text, c.n FROM ({}) c",
+        "SELECT pg2osync_asked.pg2osync_ord, c.n FROM ({}) c {}",
         count_subquery(spec, Some(&predicate)),
+        asked("c.k", &array_type),
     );
     let rows = client
         .query(&sql, &[param.as_ref()])
         .await
         .catalog_ctx(|| format!("aggregate read failed for {}", spec.qualified()))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let key: String = row.get(0);
-            let n: i64 = row.get(1);
-            (key, n)
-        })
-        .collect())
+    rows.iter()
+        .map(|row| Ok((asked_key(keys, row.get(0))?, row.get(1))))
+        .collect()
 }
 
 /// Attach every configured aggregate to a group of parent documents.

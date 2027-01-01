@@ -365,6 +365,11 @@ impl WalSource {
             self.cfg.publication.clone(),
         )
         .with_port(self.cfg.port)
+        .with_options(crate::tls::replication_text_options(
+            &self.cfg.host,
+            self.cfg.port,
+            &self.cfg.database,
+        ))
         .with_start_lsn(pgwire_replication::Lsn(start_lsn.0))
         .with_tls(crate::tls::replication_config(&self.cfg.tls));
         if self.cfg.durable.is_some() {
@@ -1889,9 +1894,11 @@ async fn refresh_all_parents(
                     (clause, ps)
                 }
             };
+        let columns = crate::children::table_columns(admin, &table.0, &table.1).await?;
         let sql = format!(
-            "SELECT to_jsonb(t), {key_select} FROM {quoted_table} t{where_clause} \
-             ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}"
+            "SELECT {}, {key_select} FROM {quoted_table} t{where_clause} \
+             ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}",
+            crate::children::row_select(&columns),
         );
         if crate::children::begin_verified_read_tx(
             admin,
@@ -1920,13 +1927,13 @@ async fn refresh_all_parents(
             let last = rows.last().expect("checked non-empty above");
             let next_cursor = Some(
                 (0..pk_cols.len())
-                    .map(|i| last.get::<_, String>(i + 1))
+                    .map(|i| last.get::<_, String>(columns.len() + i))
                     .collect(),
             );
             let fetched_len = rows.len();
             emitted.reserve(fetched_len);
             for row in rows {
-                let doc: serde_json::Value = row.get(0);
+                let doc = crate::children::row_document(&row, 0, &columns)?;
                 let pk = if pk_cols.len() == 1 {
                     doc.get(&pk_cols[0])
                         .cloned()
