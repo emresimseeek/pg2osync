@@ -20,7 +20,7 @@ so a regression there would ship unnoticed.
 | OpenSearch | 2.19.6 | every pull request |
 | OpenSearch | 3.10.0 | nightly, full suite |
 | OpenSearch | other 2.x, 3.x | not tested |
-| [Quorix](sinks/quorix.md) | 1.2.1 | nightly, full suite |
+| [Quorix](sinks/quorix.md) | 1.3.0 | nightly, full suite |
 | Elasticsearch | 8.19.20 | nightly, full suite |
 | Elasticsearch | 7.x | not tested, known gaps |
 
