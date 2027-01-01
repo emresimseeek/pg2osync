@@ -2308,6 +2308,23 @@ else
   bad "it versioned below the 1.x generation ($resnapshotted, 1.x at $LEGACY_VERSION)"
 fi
 
+# A stream that never ran has no checkpoint: what is deleted while a table is
+# read would never be taken out of the index.
+FCONFIG=$(mktemp /tmp/pg2osync-mysql-fresh.XXXXXX)
+sed -e 's/^server_id = .*/server_id = 990099/' "$CONFIG" > "$FCONFIG"
+if fresh_refusal=$($BIN resnapshot -c "$FCONFIG" --table sourcedb.shop_users 2>&1); then
+  bad "a re-snapshot without a checkpoint was accepted"
+else
+  ok "a re-snapshot without a checkpoint is refused"
+fi
+echo "$fresh_refusal" >> "$LOG"
+if grep -qF 'no checkpoint' <<< "$fresh_refusal" && ! grep -q "re-reading" <<< "$fresh_refusal"; then
+  ok "before it reads anything, saying why"
+else
+  bad "the refusal of a re-snapshot without a checkpoint does not say why"
+fi
+rm -f "$FCONFIG"
+
 
 say "31. a second level of children, nested inside each element"
 # The MySQL half of section 41 of the PostgreSQL suite: the same tables, rows

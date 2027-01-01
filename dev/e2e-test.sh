@@ -2834,7 +2834,7 @@ echo -e "\n\033[1m== 31. the load obeys a rate limit the operator asked for ==\0
 # primary does not mean waiting for the night. It is enforced once, at the
 # engine's intake of load rows, which is where both sources and all three
 # commands that run a load converge — so a re-snapshot is the cheapest way to
-# see it, and it needs no slot and no pipeline.
+# see it, and it needs a slot but no pipeline.
 RTCONFIG=$(mktemp /tmp/pg2osync-e2e-rate.XXXXXX)
 RTLOG=/tmp/pg2osync-e2e-rate-$TAG.log
 : > "$RTLOG"
@@ -2856,6 +2856,7 @@ table = "public.rate_probe"
 index = "e2e_rate"
 TOML
 rate_cleanup() {
+  pg "SELECT pg_drop_replication_slot('pg2osync_e2e_rate') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e_rate');" > /dev/null 2>&1 || true
   pg "DROP TABLE IF EXISTS rate_probe;" > /dev/null 2>&1 || true
   curl -s -XDELETE "$OS/e2e_rate" > /dev/null 2>&1 || true
   rm -f "$RTCONFIG" "$RTLOG"
@@ -2865,6 +2866,20 @@ trap 'cleanup; resume_cleanup; reject_cleanup; conc_cleanup; rename_cleanup; wor
 pg "DROP TABLE IF EXISTS rate_probe; CREATE TABLE rate_probe(id bigint primary key, v text);" > /dev/null 2>&1
 pg "INSERT INTO rate_probe SELECT g, 'v' || g FROM generate_series(1, 200) g;" > /dev/null
 curl -s -XDELETE "$OS/e2e_rate" > /dev/null 2>&1
+
+# before the stream has a slot, what is deleted while the table is read would
+# never be taken out again
+rate_code=0
+rate_refusal=$($BIN resnapshot -c "$RTCONFIG" --table public.rate_probe 2>&1) || rate_code=$?
+echo "$rate_refusal" >> "$RTLOG"
+refresh
+if [ "$rate_code" -ne 0 ] && grep -qF 'does not exist' <<< "$rate_refusal"; then
+  ok "a re-snapshot without a replication slot is refused"
+else
+  bad "a re-snapshot without a replication slot was accepted"
+fi
+check "and it wrote nothing" "$(os_status e2e_rate 1)" "404"
+pg "SELECT pg_create_logical_replication_slot('pg2osync_e2e_rate', 'pgoutput');" > /dev/null
 
 started=$SECONDS
 $BIN resnapshot -c "$RTCONFIG" --table public.rate_probe >> "$RTLOG" 2>&1

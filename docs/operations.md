@@ -783,6 +783,14 @@ pg2osync resnapshot -c pg2osync.toml --table public.users
 pg2osync resnapshot -c pg2osync.toml --table public.users --where "tenant_id = 42"
 ```
 
+`resnapshot` refuses to run while the source has no position the stream goes on
+from: on PostgreSQL in WAL mode a replication slot that is missing, invalidated
+or not this stream's, on MySQL no checkpoint. A row deleted while the table is
+read would keep its document for good. Start `pg2osync run`, which loads the
+tables. Poll mode is not affected by the refusal, since it does not see deletes.
+`reindex` needs no such check: it holds the stream lease throughout, and a start
+that finds the slot gone loads and sweeps.
+
 On non-templated versioned targets that keep delete tombstones (OpenSearch,
 Elasticsearch, Quorix), `resnapshot` can run while the pipeline is streaming,
 and it never moves the checkpoint: its rows carry the version of the position
