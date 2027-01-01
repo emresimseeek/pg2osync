@@ -8,8 +8,9 @@ One table per key type and mapping. While index and tables agree, neither the
 report nor `--delete` may name or change a document. Then each table loses a
 row: that document is named and removed, or counted as one that cannot be
 told, and no other moves. Where the key field cannot be sorted the command
-refuses, and changes nothing. A quarantined document of a `bytea` key is
-replayed last, which deletes it when its row is not found.
+refuses, and changes nothing. Quarantined documents are replayed last: of
+a `bytea` key, of a key the document does not hold as the table does, and of a
+key with a backslash. Each replay deletes the document when it finds no row.
 
 Environment: PG2OSYNC_BIN, OS_URL, TARGET_FLAVOR, PG_CONTAINER, PG_PORT,
 E2E_LOG, E2E_PORT_BASE, as for e2e-test.sh.
@@ -141,11 +142,11 @@ def config(path, chosen, engine=()):
     ]
     for table in chosen:
         lines += [f'[sync.{table.name}]', f'table = "public.{table.name}"',
-                  f'index = "{table.name}"', *table.extra]
-        if table.column is None or table.name.endswith("_templated"):
-            pass
-        else:
+                  f'index = "{table.name}"']
+        if table.column is not None and not table.name.endswith("_templated"):
             lines.append('primary_key = "k"')
+        # last, as it may open a table of its own under the section
+        lines += table.extra
     with open(path, "w") as file:
         file.write("\n".join(lines) + "\n")
 
@@ -203,10 +204,11 @@ def reconcile(path, delete):
     return done.returncode, named, left, done.stdout + done.stderr
 
 
-def replay(workdir):
-    table = Table("rk_rejected", "bytea", None, "keyword")
-    pg(f"""CREATE TABLE {table.name}(k bytea PRIMARY KEY, v text);
-           INSERT INTO {table.name} VALUES ('\\x0102', '1');
+def replay(workdir, table, create, expected):
+    """One row whose change the target refuses; a replay must keep its
+    document, whether it writes the row again or says it cannot."""
+    pg(f"""DROP TABLE IF EXISTS {table.name};
+           {create}
            SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
              WHERE slot_name = '{SLOT}' AND NOT active;
            DROP PUBLICATION {SLOT}_pub;
@@ -214,9 +216,10 @@ def replay(workdir):
     # a target that has never seen another generation, so that the version of
     # a delete the replay makes is not below the document's
     http("DELETE", ".pg2osync_meta")
+    http("DELETE", ".pg2osync_rejects")
     http("DELETE", table.name)
     http("PUT", table.name, {"mappings": {"properties": {"v": {"type": "integer"}}}})
-    path = os.path.join(workdir, "rejected.toml")
+    path = os.path.join(workdir, f"{table.name}.toml")
     config(path, [table], ['[engine]', 'on_permanent_rejection = "quarantine"'])
     pipeline = Pipeline(path)
     try:
@@ -229,9 +232,35 @@ def replay(workdir):
     done = subprocess.run([BIN, "rejects", "-c", path, "--replay"],
                           capture_output=True, text=True, timeout=300)
     if documents(table.name) != before:
-        fail(f"replay removed the document of a row that is there: {done.stdout[-300:]}")
-    if "still refused 1" not in done.stdout:
-        fail(f"replay did not try the row again: {(done.stdout + done.stderr)[-300:]}")
+        fail(f"{table.name}: replay removed the document of a row that is there: "
+             f"{done.stdout[-300:]}")
+    if expected not in done.stdout + done.stderr:
+        fail(f"{table.name}: replay did not say {expected!r}: "
+             f"{(done.stdout + done.stderr)[-300:]}")
+
+
+def replays(workdir):
+    replay(workdir, Table("rk_rejected", "bytea", None, "keyword"),
+           "CREATE TABLE rk_rejected(k bytea PRIMARY KEY, v text);"
+           "INSERT INTO rk_rejected VALUES ('\\x0102', '1');",
+           "still refused 1")
+    # the id is made of another column, and the key is rewritten on its way
+    replay(workdir,
+           Table("rk_rejected_id", "text", None, "keyword",
+                 ['id = "{sku}"', "[sync.rk_rejected_id.transform]", 'k = "hash"']),
+           "CREATE TABLE rk_rejected_id(k text PRIMARY KEY, sku text, v text);"
+           "ALTER TABLE rk_rejected_id REPLICA IDENTITY FULL;"
+           "INSERT INTO rk_rejected_id VALUES ('Abc', 'sku-1', '1');",
+           "cannot replay")
+    # a backslash is an escape in a literal on such a server
+    pg("ALTER ROLE postgres SET standard_conforming_strings = off;")
+    try:
+        replay(workdir, Table("rk_rejected_slash", "text", None, "keyword"),
+               "CREATE TABLE rk_rejected_slash(k text PRIMARY KEY, v text);"
+               "INSERT INTO rk_rejected_slash VALUES (E'a\\\\b', '1');",
+               "still refused 1")
+    finally:
+        pg("ALTER ROLE postgres RESET standard_conforming_strings;")
 
 
 def main():
@@ -244,7 +273,7 @@ def main():
     pg(f"""SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
            WHERE slot_name = '{SLOT}' AND NOT active;
            DROP PUBLICATION IF EXISTS {SLOT}_pub;
-           {"".join(f"DROP TABLE IF EXISTS {n};" for n in names + ["rk_rejected"])}
+           {"".join(f"DROP TABLE IF EXISTS {n};" for n in names + ["rk_rejected", "rk_rejected_id", "rk_rejected_slash"])}
            DROP TYPE IF EXISTS mood; DROP DOMAIN IF EXISTS posint; DROP DOMAIN IF EXISTS hash;
            DROP COLLATION IF EXISTS ci;
            CREATE TYPE mood AS ENUM ({", ".join(f"'m{i:02d}'" for i in range(100))});
@@ -331,7 +360,7 @@ def main():
             fail(f"{name}: a document that stays was written")
 
     print("== a quarantined document replayed")
-    replay(workdir)
+    replays(workdir)
 
     for name in sorted(refused):
         print(f"  {name}: cannot be paged")

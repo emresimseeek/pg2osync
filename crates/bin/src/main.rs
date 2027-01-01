@@ -1430,12 +1430,21 @@ fn pk_sql_literal(flavor: &str, value: &serde_json::Value) -> Result<String> {
         serde_json::Value::Number(n) => Ok(n.to_string()),
         serde_json::Value::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.into()),
         serde_json::Value::String(s) => {
-            if flavor == "mysql" {
-                let escaped = s.replace('\\', "\\\\").replace('\'', "''");
-                Ok(format!("'{escaped}'"))
-            } else {
-                Ok(format!("'{}'", s.replace('\'', "''")))
-            }
+            let quoted = s.replace('\'', "''");
+            Ok(match flavor {
+                // what a backslash means there is the server's `sql_mode`, so
+                // the bytes are written out instead; as a literal, because the
+                // result of `CONVERT` has a collation of its own and cannot be
+                // compared with a column of another one
+                "mysql" if s.contains('\\') => {
+                    let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
+                    format!("_utf8mb4 X'{hex}'")
+                }
+                // `E''` reads a backslash one way whatever
+                // `standard_conforming_strings` says
+                "postgres" if s.contains('\\') => format!("E'{}'", quoted.replace('\\', "\\\\")),
+                _ => format!("'{quoted}'"),
+            })
         }
         other => bail!("unsupported primary key value for replay: {other}"),
     }
@@ -1465,63 +1474,16 @@ fn pk_filter_sql(
     Ok(parts.join(" AND "))
 }
 
-/// Extract the primary-key columns of a quarantined record.
-fn pk_values_for_reject(
-    table_cfg: &config::TableSync,
-    pk_cols: &[String],
-    reject: &pg2osync_core::sink::Rejection,
-) -> Result<Vec<(String, serde_json::Value)>> {
-    use pg2osync_core::sink::DocumentOp;
-    match &reject.op {
-        DocumentOp::Upsert { doc, .. } => {
-            let mut out = Vec::with_capacity(pk_cols.len());
-            for col in pk_cols {
-                let val = doc
-                    .get(col)
-                    .cloned()
-                    .or_else(|| {
-                        (pk_cols.len() == 1 && table_cfg.id.is_none())
-                            .then(|| serde_json::Value::String(reject.doc_id.clone()))
-                    })
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "cannot determine primary key column {col} for {}/{}; refusing to replay",
-                            reject.index,
-                            reject.doc_id
-                        )
-                    })?;
-                out.push((col.clone(), val));
-            }
-            Ok(out)
-        }
-        DocumentOp::Delete { .. } if pk_cols.len() == 1 && table_cfg.id.is_none() => Ok(vec![(
-            pk_cols[0].clone(),
-            serde_json::Value::String(reject.doc_id.clone()),
-        )]),
-        DocumentOp::DeleteChildren { .. } => bail!(
-            "cannot replay cascade delete for {}/{}: re-read the parent and run reconcile",
-            reject.index,
-            reject.doc_id
-        ),
-        DocumentOp::Delete { .. } => bail!(
-            "cannot determine primary key for deleted {}/{}; refusing to replay",
-            reject.index,
-            reject.doc_id
-        ),
-    }
-}
-
 /// The filter that finds the row of a quarantined document. A replay deletes
-/// the document when the load it narrows finds nothing, so the values have to
-/// be shown to be the row's key, not only read out of the document.
+/// the document when the load it narrows finds nothing, so the key has to be
+/// one that is certain to find the row: [`keys::Identity`] says which is.
 async fn replay_filter(
     cfg: &config::AppConfig,
     source_url: &str,
     table_cfg: &config::TableSync,
     reject: &pg2osync_core::sink::Rejection,
 ) -> Result<String> {
-    let columns = run::pk_columns_for(table_cfg);
-    let mut pairs = pk_values_for_reject(table_cfg, &columns, reject)?;
+    use pg2osync_core::sink::DocumentOp;
     let refuse = |why: &str| {
         anyhow::anyhow!(
             "cannot replay {}/{}: {why}, so its row may be there and not be found; \
@@ -1531,69 +1493,101 @@ async fn replay_filter(
             table_cfg.table
         )
     };
-    let shown = match (&table_cfg.id, &reject.op) {
-        (Some(spec), pg2osync_core::sink::DocumentOp::Upsert { doc, .. }) => {
-            pg2osync_engine::mapping::IdTemplate::parse(spec, &columns)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", table_cfg.table))?
-                .render(doc)
-                .is_ok_and(|id| id == reject.doc_id)
-        }
-        (Some(_), _) => false,
-        (None, _) => {
-            let pk = match pairs.as_slice() {
-                [(_, one)] => one.clone(),
-                many => serde_json::Value::Object(many.iter().cloned().collect()),
-            };
-            pg2osync_engine::pk_to_id(&pk) == reject.doc_id
-        }
+    let source = match &reject.op {
+        DocumentOp::Upsert { doc, .. } => Some(doc),
+        DocumentOp::Delete { .. } => None,
+        DocumentOp::DeleteChildren { .. } => bail!(
+            "cannot replay cascade delete for {}/{}: re-read the parent and run reconcile",
+            reject.index,
+            reject.doc_id
+        ),
     };
-    if !shown {
-        return Err(refuse("its key is not what its id was made of"));
-    }
-    let mut binary = std::collections::BTreeSet::new();
+    let declared = run::pk_columns_for(table_cfg);
     let (schema, table) = backfill::split_qualified(&table_cfg.table);
-    if cfg.source.flavor == "mysql" {
+    // each key column with the way its value is read back, and whether the
+    // document holds it as base64
+    let mut binary = std::collections::BTreeSet::new();
+    let mut numbers = std::collections::BTreeSet::new();
+    let lookups: Vec<(String, keys::KeyLookup)> = if cfg.source.flavor == "mysql" {
         use pg2osync_source_mysql::typemap::ValueShape;
         let src_cfg = run::mysql_config_for(cfg, source_url, None)?;
-        let source = pg2osync_source_mysql::runner::MySqlSource::new(src_cfg);
-        let mut conn = source.admin_connection().await?;
+        let mysql = pg2osync_source_mysql::runner::MySqlSource::new(src_cfg);
+        let mut conn = mysql.admin_connection().await?;
         let read =
             pg2osync_source_mysql::catalog::table_schema(&mut conn, schema, table, false).await?;
-        for (column, _) in &pairs {
-            match read
-                .columns
-                .iter()
-                .find(|c| c.name == *column)
-                .map(|c| &c.shape)
-            {
-                Some(ValueShape::Bytes) => {
-                    binary.insert(column.clone());
-                }
-                Some(ValueShape::Float) | None => {
-                    return Err(refuse("its key column cannot be compared for equality"));
-                }
-                Some(_) => {}
-            }
-        }
+        let columns = if read.pk_columns.is_empty() {
+            declared
+        } else {
+            read.pk_columns.clone()
+        };
+        columns
+            .into_iter()
+            .map(|column| {
+                let shape = read
+                    .columns
+                    .iter()
+                    .find(|c| c.name == column)
+                    .map(|c| &c.shape);
+                let lookup = match shape {
+                    Some(ValueShape::Float) | None => keys::KeyLookup::Unsafe("float".into()),
+                    Some(shape) => {
+                        if matches!(shape, ValueShape::Bytes) {
+                            binary.insert(column.clone());
+                        }
+                        if matches!(shape, ValueShape::Int | ValueShape::Bits) {
+                            numbers.insert(column.clone());
+                        }
+                        keys::KeyLookup::AsIs
+                    }
+                };
+                (column, lookup)
+            })
+            .collect()
     } else {
         let client = connect_pg(cfg, source_url).await?;
         let catalog = backfill::columns_of(&client, &table_cfg.table).await?;
-        for (column, value) in &mut pairs {
-            let Some(found) = catalog.iter().find(|c| c.name == *column) else {
+        let polled = cfg.source.mode == "poll";
+        let mut columns: Vec<String> = catalog
+            .iter()
+            .filter(|c| c.is_pk)
+            .map(|c| c.name.clone())
+            .collect();
+        if polled || columns.is_empty() {
+            columns = declared;
+        }
+        let mut found = Vec::new();
+        for column in columns {
+            let Some(meta) = catalog.iter().find(|c| c.name == column) else {
                 return Err(refuse("the table has no such key column"));
             };
-            let lookup =
-                keys::lookup_of(&client, found.type_oid, cfg.source.mode == "poll").await?;
-            let text = match &*value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
-            *value = serde_json::Value::String(
-                lookup
-                    .sql_text(&text)
-                    .ok_or_else(|| refuse("its key cannot be read back from the document"))?,
-            );
+            let lookup = keys::lookup_of(&client, meta.type_oid, polled).await?;
+            found.push((column, lookup));
         }
+        found
+    };
+    let columns: Vec<String> = lookups.iter().map(|(c, _)| c.clone()).collect();
+    let template = table_cfg
+        .id
+        .as_deref()
+        .map(|spec| pg2osync_engine::mapping::IdTemplate::parse(spec, &columns))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", table_cfg.table))?;
+    let mut pairs = Vec::with_capacity(lookups.len());
+    for (column, lookup) in &lookups {
+        let identity = keys::Identity {
+            columns: &columns,
+            template: template.as_ref(),
+            column,
+            lookup,
+        };
+        let text = identity
+            .key(&reject.doc_id, source)
+            .map_err(|why| refuse(&why))?;
+        let value = match text.parse::<serde_json::Number>() {
+            Ok(number) if numbers.contains(column) => serde_json::Value::Number(number),
+            _ => serde_json::Value::String(text),
+        };
+        pairs.push((column.clone(), value));
     }
     pk_filter_sql(&cfg.source.flavor, &pairs, &binary)
 }
@@ -4527,7 +4521,7 @@ mod tests {
                 &Default::default()
             )
             .unwrap(),
-            "`tenant` = 'a''b\\\\c' AND `id` = 42"
+            "`tenant` = _utf8mb4 X'6127625c63' AND `id` = 42"
         );
         assert_eq!(
             pk_filter_sql(
@@ -4537,6 +4531,15 @@ mod tests {
             )
             .unwrap(),
             "p.\"id\" = 'o''neil'"
+        );
+        assert_eq!(
+            pk_filter_sql(
+                "postgres",
+                &[("id".into(), serde_json::json!("a\\b"))],
+                &Default::default()
+            )
+            .unwrap(),
+            "p.\"id\" = E'a\\\\b'"
         );
     }
 
