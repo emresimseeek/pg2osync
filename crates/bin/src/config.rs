@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub target: TargetConfig,
     pub sync: BTreeMap<String, TableSync>,
     #[serde(default)]
+    pub verify: VerifyConfig,
+    #[serde(default)]
     pub engine: pg2osync_engine::EngineConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -338,6 +340,78 @@ pub struct MetricsConfig {
 
 fn default_bind() -> String {
     "127.0.0.1:9100".into()
+}
+
+/// Comparing the index with the tables while the pipeline runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerifyConfig {
+    pub enabled: bool,
+    /// `false` only reports what differs.
+    pub repair: bool,
+    pub rows_per_sec: u64,
+    /// Rows read, compared and settled at a time.
+    pub chunk_rows: u64,
+    /// The earliest start of a pass after the one before started.
+    pub pass_interval: String,
+    /// Warn when no pass has completed for this long.
+    pub max_pass_age: String,
+    /// Pause while the pipeline is further behind than this.
+    pub max_lag: String,
+    /// A wrong configuration shows as everything differing: beyond this many
+    /// repairs a pass goes on counting and writes nothing.
+    pub max_repairs_per_pass: u64,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repair: true,
+            rows_per_sec: 5_000,
+            chunk_rows: 5_000,
+            pass_interval: "24h".into(),
+            max_pass_age: "7d".into(),
+            max_lag: "30s".into(),
+            max_repairs_per_pass: 1_000,
+        }
+    }
+}
+
+/// A duration written as a number and one of `s`, `m`, `h` or `d`.
+pub fn parse_duration(text: &str) -> Option<std::time::Duration> {
+    let unit = text.chars().last()?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        _ => return None,
+    };
+    let number: u64 = text[..text.len() - 1].parse().ok()?;
+    number
+        .checked_mul(seconds)
+        .map(std::time::Duration::from_secs)
+}
+
+impl VerifyConfig {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("pass_interval", &self.pass_interval),
+            ("max_pass_age", &self.max_pass_age),
+            ("max_lag", &self.max_lag),
+        ] {
+            if parse_duration(value).is_none_or(|d| d.is_zero()) {
+                anyhow::bail!(
+                    "[verify] {name} = {value:?} is not a duration like \"30s\", \"5m\", \"24h\" or \"7d\""
+                );
+            }
+        }
+        if self.rows_per_sec == 0 || self.chunk_rows == 0 {
+            anyhow::bail!("[verify] rows_per_sec and chunk_rows must be at least 1");
+        }
+        Ok(())
+    }
 }
 
 /// The read-your-writes endpoint. Off by default: it is a surface applications
@@ -1075,6 +1149,7 @@ impl AppConfig {
     /// Structural validation. Connection checks happen in `validate` command;
     /// this function never touches the network.
     pub fn validate(&self) -> Result<()> {
+        self.verify.validate()?;
         const SOURCE_FLAVORS: [&str; 3] = ["postgres", "postgresql", "mysql"];
         const SOURCE_MODES: [&str; 2] = ["wal", "poll"];
 

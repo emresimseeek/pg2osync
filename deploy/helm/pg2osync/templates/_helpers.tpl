@@ -83,7 +83,7 @@ Validate `targetCa` and return the mounted PEM path, or empty when unset.
 
 {{/*
 Render one config tree as TOML. Helm has no toToml, so tables are emitted
-explicitly: [source], [target], [engine], [metrics], [api], [log] and one
+explicitly: [source], [target], [engine], [verify], [metrics], [api], [log] and one
 [sync.<key>] per table. Anything else belongs in that tree's extraConfig.
 
 Takes `dict "tree" <tree> "targetCaPath" <path> "extraConfig" <raw>` so one
@@ -106,7 +106,7 @@ overrides without emitting that key into TOML.
 {{- if and $inject (not $target) (regexMatch "(?m)^[[:space:]]*\\[target\\]" $extra) -}}
 {{- fail "targetCa is set, but [target] comes from extraConfig; move [target] into structured values or set targetCa: false on this entry" -}}
 {{- end -}}
-{{- range $section := list "source" "target" "engine" "metrics" "api" "log" }}
+{{- range $section := list "source" "target" "engine" "verify" "metrics" "api" "log" }}
 {{- with index $tree $section }}
 [{{ $section }}]
 {{- range $k, $v := . }}

@@ -915,6 +915,68 @@
       ],
       "title": "Transform unconverted (5m)",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 49 },
+      "id": 22,
+      "panels": [],
+      "title": "Verify",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Documents a pass found to differ from the tables. Absent unless [verify] is enabled.",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 50 },
+      "id": 23,
+      "options": {},
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (source, table, kind) (increase(pg2osync_verify_differences_total{instance=~\"$instance\", source=~\"$source\"}[1h]))",
+          "legendFormat": "{{source}} {{table}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Differences found (1h)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Documents written or deleted to match the tables.",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 50 },
+      "id": 24,
+      "options": {},
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (source, table) (increase(pg2osync_verify_repairs_total{instance=~\"$instance\", source=~\"$source\"}[1h]))",
+          "legendFormat": "{{source}} {{table}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Repairs (1h)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Time since a pass last completed.",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 50 },
+      "id": 25,
+      "options": {},
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "time() - pg2osync_verify_last_completed_timestamp_seconds{instance=~\"$instance\", source=~\"$source\"}",
+          "legendFormat": "{{source}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Since the last complete pass",
+      "type": "timeseries"
     }
   ],
   "preload": false,

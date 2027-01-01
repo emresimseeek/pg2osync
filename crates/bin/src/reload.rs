@@ -358,6 +358,8 @@ const WHY_SOURCE: &str = "the stream, the slot and the connection to the source 
                           value is kept — restart to change it";
 const WHY_TARGET: &str = "the target's client and the checkpoint it holds are built when the \
                           pipeline starts, so the running value is kept — restart to change it";
+const WHY_VERIFY: &str = "the comparing task is started with them, so the running value is kept \
+                          — restart to change it";
 const WHY_LISTENER: &str = "the listener is bound once and an environment variable is fixed when \
                             the process is executed, so the running value is kept — restart to \
                             change it";
@@ -456,6 +458,24 @@ pub fn classify(old: &AppConfig, new: &AppConfig) -> Plan {
         "engine",
         WHY_ENGINE,
         [write_concurrency, on_permanent_rejection, max_rejects,]
+    );
+
+    refuse_changed!(
+        refusals,
+        old.verify,
+        new.verify,
+        "verify",
+        WHY_VERIFY,
+        [
+            enabled,
+            repair,
+            rows_per_sec,
+            chunk_rows,
+            pass_interval,
+            max_pass_age,
+            max_lag,
+            max_repairs_per_pass,
+        ]
     );
 
     let mut sections = Vec::new();

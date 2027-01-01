@@ -17,7 +17,8 @@ use pg2osync_core::error::CoreError;
 use pg2osync_core::position::Position;
 use pg2osync_core::sink::{
     ConditionalDelete, ConditionalDeleteOutcome, DocumentOp, Health, IndexSpec, LeaseToken, LsnOp,
-    Rejection, ScannedKey, Sink, SinkAck, StoredReject, WriteGuard, index_matches_pattern,
+    Rejection, ScannedKey, Sink, SinkAck, StoredDocument, StoredReject, WriteGuard,
+    index_matches_pattern,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -535,13 +536,14 @@ pub(crate) fn degraded_settings_warnings(body: &Value, data_nodes: u64) -> Vec<S
     warnings
 }
 
-/// Validate an `_mget` response and return `_source` documents in request order.
-fn check_mget_docs(
+/// Validate an `_mget` response and return its items in request order. An
+/// item of a missing index is `None`, as is a missing document.
+fn mget_docs<'a>(
     status: u16,
     what: &str,
-    body: &Value,
+    body: &'a Value,
     expected: usize,
-) -> Result<Vec<Option<Value>>, CoreError> {
+) -> Result<Vec<Option<&'a Value>>, CoreError> {
     if !(200..300).contains(&status) {
         return Err(status_error(status, what, body));
     }
@@ -565,9 +567,53 @@ fn check_mget_docs(
             }
             return Err(CoreError::Sink(format!("{what}: item error {error}")));
         }
-        out.push(doc.get("_source").cloned());
+        out.push(doc.get("_source").is_some().then_some(doc));
     }
     Ok(out)
+}
+
+/// The `_source` documents of an `_mget` response.
+fn check_mget_docs(
+    status: u16,
+    what: &str,
+    body: &Value,
+    expected: usize,
+) -> Result<Vec<Option<Value>>, CoreError> {
+    Ok(mget_docs(status, what, body, expected)?
+        .into_iter()
+        .map(|doc| doc.map(|doc| doc["_source"].clone()))
+        .collect())
+}
+
+/// The documents of an `_mget` response with their versions and routing. One
+/// that lacks a version is an error: a repair built on a guess could overwrite
+/// a newer document.
+fn check_mget_stored(
+    status: u16,
+    what: &str,
+    body: &Value,
+    expected: usize,
+) -> Result<Vec<Option<StoredDocument>>, CoreError> {
+    mget_docs(status, what, body, expected)?
+        .into_iter()
+        .map(|doc| {
+            doc.map(|doc| {
+                let number = |field: &str| {
+                    doc[field].as_u64().ok_or_else(|| {
+                        CoreError::Sink(format!("{what}: a document without {field}"))
+                    })
+                };
+                Ok(StoredDocument {
+                    source: doc["_source"].clone(),
+                    version: number("_version")?,
+                    routing: doc["_routing"].as_str().map(str::to_string),
+                    seq_no: number("_seq_no")?,
+                    primary_term: number("_primary_term")?,
+                })
+            })
+            .transpose()
+        })
+        .collect()
 }
 
 /// Validate a single-document GET response and return its `_source`.
@@ -2330,11 +2376,12 @@ impl OpenSearchSink {
     /// The position rather than the id: there is exactly one bulk action per
     /// operation, in order, so the position identifies the operation even when a
     /// batch holds two writes for the same document.
-    async fn bulk_once(&self, batch: &[LsnOp]) -> Result<BulkAttempt, CoreError> {
+    async fn bulk_once(&self, batch: &[LsnOp], repairs: bool) -> Result<BulkAttempt, CoreError> {
         let mut ceiling = self
             .source_lsn_ceiling
             .load(std::sync::atomic::Ordering::Relaxed);
-        if ceiling > 0 {
+        // repairs carry versions of documents, which say nothing about the source
+        if ceiling > 0 && !repairs {
             let max_batch_ver = batch
                 .iter()
                 .filter_map(|op| match &op.op {
@@ -2359,10 +2406,14 @@ impl OpenSearchSink {
             .collect::<Result<Vec<_>, _>>()?;
 
         let (status, body) = run_guarded(&self.write_guard, self.send_bulk(ops)).await?;
-        let ceiling = self
-            .source_lsn_ceiling
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(ceiling);
+        // a ceiling of zero checks nothing
+        let ceiling = if repairs {
+            0
+        } else {
+            self.source_lsn_ceiling
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(ceiling)
+        };
         let halt_on_rejection = self
             .halt_on_rejection
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -2399,6 +2450,7 @@ impl OpenSearchSink {
         &self,
         batch: &[LsnOp],
         retry: &RetryPolicy,
+        repairs: bool,
     ) -> Result<(Option<Position>, Vec<(usize, String)>), CoreError> {
         let observer = lock(&self.auth_observer).clone();
         let halt_on_rejection = self
@@ -2409,7 +2461,7 @@ impl OpenSearchSink {
         let mut pending: Vec<(usize, &[LsnOp])> = vec![(0, batch)];
         while let Some((offset, slice)) = pending.pop() {
             match retry_transient_guarded(retry, observer.as_ref(), Some(&self.write_guard), || {
-                self.bulk_once(slice)
+                self.bulk_once(slice, repairs)
             })
             .await?
             {
@@ -3109,6 +3161,90 @@ fn report_mapping(index: &str, configured: &Value, live: &Value) -> Result<(), C
     Ok(())
 }
 
+impl OpenSearchSink {
+    /// The one write path. `repairs` leaves the source ceiling out, for writes
+    /// that expect to lose to a newer version.
+    async fn write_batch(&self, batch: Vec<LsnOp>, repairs: bool) -> Result<SinkAck, CoreError> {
+        if batch.is_empty() {
+            return Err(CoreError::Sink(
+                "engine must never send empty batches".into(),
+            ));
+        }
+        self.ensure_batch_indexes(&batch).await?;
+        let claimer = lock(&self.index_claimer).clone();
+        // A cascade is not a bulk action, and it has to run after the parent's
+        // own delete and before anything that follows it, so the batch is
+        // written in the runs between cascades, in order. Claim right before
+        // each run/cascade so a halting rejection never claims later indices.
+        let halt_on_rejection = self
+            .halt_on_rejection
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut permanent = Vec::new();
+        let mut start = 0;
+        for (nth, op) in batch.iter().enumerate() {
+            let DocumentOp::DeleteChildren {
+                index,
+                field,
+                parent_name,
+                parent_id,
+                version,
+            } = &op.op
+            else {
+                continue;
+            };
+            if nth > start {
+                if let Some(claimer) = &claimer {
+                    claimer(collect_batch_indices(&batch[start..nth])).await?;
+                }
+                let (_, perm) = self
+                    .bulk_with_retry(&batch[start..nth], &self.retry, repairs)
+                    .await?;
+                // a rejection is paired with its operation by position, so a
+                // run's positions have to be put back where the batch has them
+                permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
+                if halt_on_rejection && !permanent.is_empty() {
+                    return Ok(SinkAck {
+                        max_position: None,
+                        rejected: rejections(&batch, permanent)?,
+                    });
+                }
+            }
+            if let Some(claimer) = &claimer {
+                claimer(vec![index.clone()]).await?;
+            }
+            self.delete_children(
+                index,
+                field,
+                parent_name,
+                parent_id,
+                external_version(*version)?,
+            )
+            .await?;
+            start = nth + 1;
+        }
+        if start < batch.len() {
+            if let Some(claimer) = &claimer {
+                claimer(collect_batch_indices(&batch[start..])).await?;
+            }
+            let (_, perm) = self
+                .bulk_with_retry(&batch[start..], &self.retry, repairs)
+                .await?;
+            permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
+        }
+        // the batch is non-empty, checked above
+        let max_position = if halt_on_rejection && !permanent.is_empty() {
+            None
+        } else {
+            pg2osync_core::sink::max_position(&batch)
+        };
+        let rejected = rejections(&batch, permanent)?;
+        Ok(SinkAck {
+            max_position,
+            rejected,
+        })
+    }
+}
+
 #[async_trait]
 impl Sink for OpenSearchSink {
     fn set_retry_policy(
@@ -3211,82 +3347,31 @@ impl Sink for OpenSearchSink {
         check_mget_docs(status, "mget", &body, ids.len())
     }
 
+    async fn get_stored(
+        &self,
+        index: &str,
+        ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<StoredDocument>>, CoreError> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let resp = self
+            .client
+            .mget(opensearch::MgetParts::Index(index))
+            .body(mget_body(ids))
+            .send()
+            .await
+            .map_err(http_err)?;
+        let (status, body) = read_opensearch_response(resp, "mget").await?;
+        check_mget_stored(status, "mget", &body, ids.len())
+    }
+
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
-        if batch.is_empty() {
-            return Err(CoreError::Sink(
-                "engine must never send empty batches".into(),
-            ));
-        }
-        self.ensure_batch_indexes(&batch).await?;
-        let claimer = lock(&self.index_claimer).clone();
-        // A cascade is not a bulk action, and it has to run after the parent's
-        // own delete and before anything that follows it, so the batch is
-        // written in the runs between cascades, in order. Claim right before
-        // each run/cascade so a halting rejection never claims later indices.
-        let halt_on_rejection = self
-            .halt_on_rejection
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let mut permanent = Vec::new();
-        let mut start = 0;
-        for (nth, op) in batch.iter().enumerate() {
-            let DocumentOp::DeleteChildren {
-                index,
-                field,
-                parent_name,
-                parent_id,
-                version,
-            } = &op.op
-            else {
-                continue;
-            };
-            if nth > start {
-                if let Some(claimer) = &claimer {
-                    claimer(collect_batch_indices(&batch[start..nth])).await?;
-                }
-                let (_, perm) = self
-                    .bulk_with_retry(&batch[start..nth], &self.retry)
-                    .await?;
-                // a rejection is paired with its operation by position, so a
-                // run's positions have to be put back where the batch has them
-                permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
-                if halt_on_rejection && !permanent.is_empty() {
-                    return Ok(SinkAck {
-                        max_position: None,
-                        rejected: rejections(&batch, permanent)?,
-                    });
-                }
-            }
-            if let Some(claimer) = &claimer {
-                claimer(vec![index.clone()]).await?;
-            }
-            self.delete_children(
-                index,
-                field,
-                parent_name,
-                parent_id,
-                external_version(*version)?,
-            )
-            .await?;
-            start = nth + 1;
-        }
-        if start < batch.len() {
-            if let Some(claimer) = &claimer {
-                claimer(collect_batch_indices(&batch[start..])).await?;
-            }
-            let (_, perm) = self.bulk_with_retry(&batch[start..], &self.retry).await?;
-            permanent.extend(perm.into_iter().map(|(i, why)| (start + i, why)));
-        }
-        // the batch is non-empty, checked above
-        let max_position = if halt_on_rejection && !permanent.is_empty() {
-            None
-        } else {
-            pg2osync_core::sink::max_position(&batch)
-        };
-        let rejected = rejections(&batch, permanent)?;
-        Ok(SinkAck {
-            max_position,
-            rejected,
-        })
+        self.write_batch(batch, false).await
+    }
+
+    async fn write_repairs(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+        self.write_batch(batch, true).await
     }
 
     async fn truncate_index(

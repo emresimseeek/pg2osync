@@ -301,7 +301,7 @@ async fn handle(state: &ApiState, request: &str) -> (&'static str, String) {
     }
 
     let started = Instant::now();
-    let reached = wait_for_position(&source, &requested, timeout)
+    let reached = wait_for_position(&source.acked, source.nudge.as_ref(), &requested, timeout)
         .instrument(wait.clone())
         .await;
     wait.record("synced", reached);
@@ -346,24 +346,20 @@ async fn handle(state: &ApiState, request: &str) -> (&'static str, String) {
 /// Under traffic the position moves by itself and the grace period is all that
 /// is spent. On a quiet database nothing would ever close the gap, so a marker
 /// is written once and the wait resumes.
-async fn wait_for_position(
-    source: &SourceEndpoints,
+pub async fn wait_for_position(
+    acked: &watch::Receiver<Option<Position>>,
+    nudge: Option<&StreamNudge>,
     requested: &Position,
     timeout: Duration,
 ) -> bool {
     let grace = GRACE_BEFORE_NUDGE.min(timeout);
-    if wait_for(source.acked.clone(), requested, grace).await {
+    if wait_for(acked.clone(), requested, grace).await {
         return true;
     }
-    if let Some(nudge) = &source.nudge {
+    if let Some(nudge) = nudge {
         nudge().await;
     }
-    wait_for(
-        source.acked.clone(),
-        requested,
-        timeout.saturating_sub(grace),
-    )
-    .await
+    wait_for(acked.clone(), requested, timeout.saturating_sub(grace)).await
 }
 /// Wait until the acknowledged position passes `requested`.
 ///

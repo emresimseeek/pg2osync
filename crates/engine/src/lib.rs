@@ -270,6 +270,25 @@ pub struct RuleSet {
     pub append_only: crate::mapping::AppendOnly,
 }
 
+impl RuleSet {
+    fn rules(&self) -> Rules<'_> {
+        Rules {
+            projections: &self.projections,
+            transforms: &self.transforms,
+            renames: &self.renames,
+            flattens: &self.flattens,
+            constants: &self.constants,
+            id_templates: &self.id_templates,
+            fan_outs: &self.fan_outs,
+            joins: &self.joins,
+            filters: &self.filters,
+            pipelines: &self.pipelines,
+            routings: &self.routings,
+            append_only: &self.append_only,
+        }
+    }
+}
+
 /// Runtime handles shared by all pipeline tasks.
 pub struct PipelineCtx {
     pub sink: Arc<dyn Sink>,
@@ -819,20 +838,7 @@ pub async fn run(
                 }
                 ctx.metrics.incr_event_by("row", rows.len() as u64);
                 let batch = batch_span.get_or_insert_with(new_batch_span).clone();
-                let rules = Rules {
-                    projections: &active.projections,
-                    transforms: &active.transforms,
-                    renames: &active.renames,
-                    flattens: &active.flattens,
-                    constants: &active.constants,
-                    id_templates: &active.id_templates,
-                    fan_outs: &active.fan_outs,
-                    joins: &active.joins,
-                    filters: &active.filters,
-                    pipelines: &active.pipelines,
-                    routings: &active.routings,
-                    append_only: &active.append_only,
-                };
+                let rules = active.rules();
                 // The engine's share of decoding a change: the source hands over
                 // what the replication protocol carried, and what it could not —
                 // an unchanged TOASTed column — is read back from the target
@@ -2734,6 +2740,29 @@ pub struct Rules<'a> {
     pub pipelines: &'a crate::mapping::Pipelines,
     pub routings: &'a crate::mapping::Routings,
     pub append_only: &'a crate::mapping::AppendOnly,
+}
+
+/// The operations the pipeline would write for one row, for a caller that
+/// compares them with the target instead: the row goes through the same
+/// filter, projections, transforms, id, index and routing rules.
+pub fn row_operations(
+    active: &RuleSet,
+    row: &pg2osync_core::event::RowChange,
+) -> Result<Vec<LsnOp>, CoreError> {
+    let Some(target) = active.mapping.target_for(&row.schema, &row.table) else {
+        return Err(CoreError::Sink(format!(
+            "no index is configured for {}.{}",
+            row.schema, row.table
+        )));
+    };
+    materialize(
+        target,
+        (&row.schema, &row.table),
+        &row.kind,
+        &active.rules(),
+        row.version,
+        &mut Vec::new(),
+    )
 }
 
 /// What the row really is once the table's filter has judged its new state.

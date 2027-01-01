@@ -353,6 +353,13 @@ fn bytea_text(key: &str) -> String {
     }
 }
 
+/// The [`agg_subquery`] filter that narrows a collection to the parents whose
+/// keys `keys` selects, so reading a few parents does not aggregate the whole
+/// child table.
+pub fn of_parents(spec: &ChildSpec, keys: &str) -> String {
+    format!("{} IN ({keys})", fk_ref(spec))
+}
+
 /// Build an index-friendly `col = ANY(...)` predicate.
 ///
 /// When `array_type` (from `format_type(typarray, -1)`, e.g. `"uuid[]"`,

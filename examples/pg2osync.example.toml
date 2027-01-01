@@ -46,6 +46,15 @@ tls_verify = true
 # sslrootcert = "/etc/pg2osync-ca/ca.crt" # PEM bundle of private CA certs
 # api_key_env = "ES_API_KEY"             # Elasticsearch API key
 
+# Compare the indices with the tables while the pipeline runs, and repair what
+# differs. PostgreSQL only; off by default.
+# [verify]
+# enabled = true
+# repair = true                 # false: report only
+# rows_per_sec = 5000
+# pass_interval = "24h"
+# max_repairs_per_pass = 1000
+
 [engine]
 batch_size = 500
 batch_max_bytes = 10485760

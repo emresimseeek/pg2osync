@@ -46,6 +46,9 @@ pub struct ConfigTree {
     pub engine: Option<Table>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "opaque_table")]
+    pub verify: Option<Table>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "opaque_table")]
     pub metrics: Option<Table>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "opaque_table")]
@@ -345,10 +348,11 @@ impl ConfigTree {
     }
 
     fn validate(&self, file: &str) -> Result<(), Invalid> {
-        let sections: [(&str, &Option<Table>); 6] = [
+        let sections: [(&str, &Option<Table>); 7] = [
             ("source", &self.source),
             ("target", &self.target),
             ("engine", &self.engine),
+            ("verify", &self.verify),
             ("metrics", &self.metrics),
             ("api", &self.api),
             ("log", &self.log),

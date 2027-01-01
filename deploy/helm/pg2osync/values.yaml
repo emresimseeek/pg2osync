@@ -26,6 +26,10 @@ config:
     # which is also why /metrics is worth a token here
     bind: 0.0.0.0:9100
     # token_env: PG2OSYNC_METRICS_TOKEN
+  # Compare the indices with the tables while the pipeline runs, and repair
+  # what differs; off unless enabled.
+  # verify:
+  #   enabled: true
   # One entry per table. Left empty on purpose: Helm merges maps, so a default
   # table here would survive your override and sync something you never asked
   # for.
