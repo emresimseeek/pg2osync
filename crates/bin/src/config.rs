@@ -191,6 +191,12 @@ fn default_auto_recover_lost_slot() -> bool {
 }
 
 impl SourceConfig {
+    /// The publication the stream reads through, which decides what a row
+    /// holds; `None` where the table itself is read for every change.
+    pub fn carried_by(&self) -> Option<&str> {
+        (self.mode != "poll").then_some(self.publication.as_str())
+    }
+
     /// Session timeouts and `application_name` for ordinary PostgreSQL SQL
     /// connections. Call `.for_copy()` on COPY readers.
     pub fn sql_session_options(&self) -> pg2osync_source::tls::SqlSessionOptions {

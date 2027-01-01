@@ -758,6 +758,44 @@ pub async fn preflight(
     })
 }
 
+/// The generated columns of a table that the replication stream does not
+/// carry. No document holds them: a value only a load could write would be lost
+/// at the row's next change.
+///
+/// A virtual column is never carried, a stored one only through a publication
+/// with `publish_generated_columns = 'stored'`, which PostgreSQL 18 added.
+/// `publication` is `None` for a source that reads the table every time, which
+/// has them all.
+pub async fn left_out_columns(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    publication: Option<&str>,
+) -> Result<Vec<String>> {
+    let Some(publication) = publication else {
+        return Ok(Vec::new());
+    };
+    let rows = client
+        .query(
+            // a publication that is not there yet is one pg2osync creates,
+            // and it publishes them where the server can
+            "SELECT a.attname::text FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 \
+               AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> '' \
+               AND (a.attgenerated = 'v' OR NOT COALESCE( \
+                   (SELECT to_jsonb(p) ->> 'pubgencols' = 's' FROM pg_publication p \
+                    WHERE p.pubname = $3), \
+                   current_setting('server_version_num')::int >= 180000)) \
+             ORDER BY a.attnum",
+            &[&schema, &table, &publication],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect the generated columns of {schema}.{table}"))?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
 /// Properties of an existing publication, collected before comparing them
 /// against what logical replication requires.
 #[derive(Debug, Clone, PartialEq, Eq)]

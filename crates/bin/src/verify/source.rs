@@ -101,7 +101,7 @@ impl TableReader {
         let (schema, name) = backfill::split_qualified(&table.table);
         let owner = (schema.to_string(), name.to_string());
         let mut children = run::child_specs_for(cfg)?;
-        run::resolve_child_order(&mut children, &client).await?;
+        run::resolve_child_order(&mut children, &client, cfg.source.carried_by()).await?;
         let child_specs = children.remove(&owner).unwrap_or_default();
         let agg_specs = run::aggregate_specs_for(cfg)?
             .remove(&owner)
@@ -115,7 +115,14 @@ impl TableReader {
         } else {
             None
         };
-        let cols = backfill::load_columns(&client, &table.table, &child_specs, &agg_specs).await?;
+        let cols = backfill::load_columns(
+            &client,
+            &table.table,
+            &child_specs,
+            &agg_specs,
+            cfg.source.carried_by(),
+        )
+        .await?;
         let keys: Vec<String> = cols
             .iter()
             .filter(|c| c.is_pk)

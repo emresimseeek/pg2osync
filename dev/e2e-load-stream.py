@@ -7,6 +7,9 @@ out the same five times. The role has a zone of its own, and changes how dates, 
 read before the last two paths. Parents keyed by types whose text a path could write
 another way then take a child change: it has to reach their one document.
 
+A stored generated column, which a server older than 18 leaves out of the stream,
+is in none of those documents, and a `where` that names it is refused.
+
 Environment: PG2OSYNC_BIN, OS_URL, TARGET_FLAVOR, PG_CONTAINER, PG_PORT,
 E2E_LOG, E2E_PORT_BASE, as for e2e-test.sh.
 """
@@ -231,6 +234,7 @@ def main():
            CREATE DOMAIN ls_dflag AS bool;
            CREATE DOMAIN ls_code AS char(4);
            CREATE TABLE ls_all(id int PRIMARY KEY, touched int DEFAULT 0,
+                c_generated int GENERATED ALWAYS AS (id * 3) STORED,
                 {", ".join(f"{c} {t}" for c, t, _ in COLUMNS)});
            CREATE TABLE ls_all_ch(id serial PRIMARY KEY, parent int NOT NULL, v int);
            ALTER TABLE ls_all_ch REPLICA IDENTITY FULL;
@@ -259,6 +263,8 @@ def main():
         pipeline.wait_for("the load", lambda: "1" in documents("ls_all")
                           and all(documents(f"ls_{n}") for n, _, _ in KEYS))
         loaded = documents("ls_all")["1"]
+        if "c_generated" in loaded:
+            fail("the load holds a column the stream does not carry")
         pg(f"INSERT INTO ls_all(id, {names}) VALUES (2, {values});")
         pg("UPDATE ls_all SET touched = 1 WHERE id = 1;")
         pipeline.wait_for("the changes", confirmed())
@@ -295,6 +301,16 @@ def main():
                     fail(f"ls_{name}/{doc_id}: the re-read wrote its columns another way: {doc}")
     finally:
         pipeline.stop()
+
+    refused = os.path.join(workdir, "refused.toml")
+    config(refused, keyed=False)
+    with open(refused) as file:
+        text = file.read()
+    with open(refused, "w") as file:
+        file.write(text.replace('index = "ls_all"', 'index = "ls_all"\nwhere = "c_generated > 0"'))
+    done = subprocess.run([BIN, "validate", "-c", refused], capture_output=True, text=True)
+    if done.returncode == 0 or "c_generated" not in done.stdout + done.stderr:
+        fail("validate accepted a `where` on a column the stream does not carry")
 
     print("== resnapshot and reindex")
     # settings changed since the load, which must not reach how a value reads

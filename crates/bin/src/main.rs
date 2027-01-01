@@ -3046,6 +3046,7 @@ async fn pg_junction(
 
 async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<()> {
     let client = connect_pg(cfg, source_url).await?;
+    run::check_generated_columns(cfg, &client).await?;
     let tls = cfg.tls_settings(source_url)?;
     println!("✓ connected to PostgreSQL (sslmode={})", tls.mode.as_str());
     report_client_certificate(&client, &tls).await;
