@@ -50,7 +50,11 @@ bad()   { printf "  \033[31m✗ %s\033[0m\n" "$1"; FAIL=$((FAIL + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1 (got '$2', want '$3')"; fi }
 
 pg()      { docker exec "$PG_CONTAINER" psql -U postgres -d sourcedb -v ON_ERROR_STOP=1 -qtAc "$1"; }
-refresh() { curl -s -XPOST "$OS/_refresh" > /dev/null; }
+# The state index is hidden, which a refresh of everything leaves out.
+refresh() {
+  curl -s -XPOST "$OS/_refresh" > /dev/null
+  curl -s -XPOST "$OS/.pg2osync_meta/_refresh" > /dev/null
+}
 synced()  { curl -s "http://127.0.0.1:$API/synced?timeout=20000" > /dev/null; refresh; }
 os()      { curl -s -X"$1" "$OS/$2" -H 'content-type: application/json' ${3:+-d "$3"} > /dev/null; }
 
