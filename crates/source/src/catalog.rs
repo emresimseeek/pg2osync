@@ -1753,6 +1753,34 @@ fn validate_slot_owner(slot_name: &str, current_db: &str, state: &SlotState) -> 
     Ok(())
 }
 
+/// Refuse to read a table beside a stream whose slot does not hold the changes
+/// that follow: a row deleted before there is a usable slot is never streamed,
+/// and the document read for it would stay.
+pub async fn check_slot_follows(client: &Client, slot_name: &str) -> Result<()> {
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .await
+        .catalog_ctx(|| "cannot read the current database".into())?
+        .get(0);
+    let refused = |why: String| {
+        SourceError::Config(format!(
+            "{why}, so rows deleted while a table is read would keep their documents. Start \
+             `pg2osync run`, which loads the tables"
+        ))
+    };
+    match slot_continuity_info(client, slot_name).await? {
+        None => Err(refused(format!(
+            "replication slot {slot_name} does not exist"
+        ))),
+        Some(state) if state.is_lost() => Err(refused(format!(
+            "replication slot {slot_name} has been invalidated"
+        ))),
+        Some(state) => {
+            validate_slot_owner(slot_name, &database, &state).map_err(|e| refused(e.to_string()))
+        }
+    }
+}
+
 fn slot_create_sql(failover: bool) -> &'static str {
     if failover {
         "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)"

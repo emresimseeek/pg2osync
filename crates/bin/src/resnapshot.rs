@@ -308,6 +308,22 @@ pub async fn run_for(
     }
 
     let sink = run::build_sink(cfg, target_password.clone())?;
+    // Before anything is read or written: without a position the stream goes on
+    // from, what is deleted during the read is never taken out again. Polling
+    // has no such position to begin with.
+    if cfg.source.flavor == "mysql" {
+        // says so itself where only the checkpoint 1.x left is there
+        mysql_version_base(sink.as_ref(), &cfg.stream_id()).await?;
+        if sink.read_checkpoint(&cfg.stream_id()).await?.is_none() {
+            bail!(
+                "this stream has no checkpoint, so rows deleted while a table is read would keep \
+                 their documents. Start `pg2osync run`, which loads the tables"
+            );
+        }
+    } else if cfg.source.mode != "poll" {
+        let client = crate::connect_pg(cfg, source_url).await?;
+        pg2osync_source::catalog::check_slot_follows(&client, &cfg.source.slot_name).await?;
+    }
     let specs: Vec<IndexSpec> = run::index_specs(cfg)?
         .into_iter()
         .filter(|spec| spec.name == pattern)
@@ -315,11 +331,6 @@ pub async fn run_for(
     let pattern_for_run = pattern.clone();
     let do_resnapshot = |sink: Arc<dyn pg2osync_core::sink::Sink>,
                          page_guard: Option<PageGuard>| async move {
-        // The load asks the same question later; asked here, a refusal comes before
-        // the command has created a mapping or said it is re-reading anything.
-        if cfg.source.flavor == "mysql" {
-            mysql_version_base(sink.as_ref(), &cfg.stream_id()).await?;
-        }
         // So a config pointed at a *new* index name gets its mapping first, which is
         // what the re-index recipe does before switching an alias onto it. The
         // mapping may belong to a different section feeding this index, so the
