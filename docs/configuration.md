@@ -1380,13 +1380,11 @@ startup for the same reason.
   load refuses to start rather than shadow a real column.
 - **Give child tables `REPLICA IDENTITY FULL`**
   (`ALTER TABLE public.orders REPLICA IDENTITY FULL`). Without it a DELETE
-  carries no foreign key, so the parent cannot be located; pg2osync warns at
-  startup and fails on such a delete rather than silently going stale.
+  carries no foreign key, so the parent cannot be located; `run` refuses to
+  start, and halts if it is taken away while it runs.
 - **An UPDATE that moves a child to another parent re-reads both.** The parent
   it left is named only by the row's before-image, which PostgreSQL sends with
-  the foreign key under `REPLICA IDENTITY FULL` — the same setting as above.
-  Without it only the new parent is re-read, and the old one keeps the child in
-  its array until something else changes it. A child whose foreign key is set
+  the foreign key under `REPLICA IDENTITY FULL` — the same setting as above. A child whose foreign key is set
   to NULL belongs to no parent from then on: the one it left is re-read under
   the same condition, and a row inserted or deleted with a NULL foreign key
   touches no parent at all.
@@ -1459,7 +1457,7 @@ never part of that level.
 - PostgreSQL: the junction needs `foreign_key` in its replica identity for a
   junction DELETE to find the parent, which the usual `(book_id, author_id)`
   primary key already gives it; only a junction keyed some other way needs
-  `REPLICA IDENTITY FULL`, and pg2osync warns at startup when that is the case.
+  `REPLICA IDENTITY FULL`, and `run` refuses to start without it.
   The **child** table needs nothing: it is located by its own primary key.
 - The child needs a single-column primary key, refused at startup otherwise:
   it is what `through_key` points at.

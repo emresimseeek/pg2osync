@@ -679,6 +679,34 @@ impl WalSource {
                                     .map_err(|_| SourceError::ChannelClosed)?;
                                 }
                             }
+                            // before any row of it: what follows would be
+                            // applied without what the sections need
+                            if let Some(refusal) = self
+                                .cfg
+                                .tables
+                                .snapshot()
+                                .old_rows
+                                .get(&table_key)
+                                .and_then(|needs| {
+                                    needs.refusal(
+                                        &format!("{}.{}", rel.schema, rel.name),
+                                        rel.replica_identity
+                                            == crate::pgoutput::ReplicaIdentity::Full,
+                                        |column| {
+                                            rel.columns
+                                                .iter()
+                                                .any(|c| c.name == column && c.in_replica_identity)
+                                        },
+                                    )
+                                })
+                            {
+                                // said apart from a start's refusal: after
+                                // the ALTER TABLE it is still the slot's
+                                return Err(SourceError::Config(format!(
+                                    "a change in the slot was logged without what it needs. \
+                                     {refusal}"
+                                )));
+                            }
                             if self.is_configured(&rel.schema, &rel.name)
                                 && !self.cfg.child_parents.contains_key(&table_key)
                             {

@@ -25,6 +25,76 @@ pub struct TableSet {
     /// update or delete on one is an error rather than a document nothing
     /// can find.
     pub append_only: HashSet<(String, String)>,
+    /// What each table's sections need of a row as it was before a change.
+    pub old_rows: HashMap<(String, String), OldRow>,
+}
+
+/// What the configuration needs an update or delete to carry of the old row.
+///
+/// Asked at a start, when a reload adds a section, and of every description of
+/// a table the stream sends: the replica identity can be changed under a
+/// running pipeline, and a change read without what is needed here cannot be
+/// applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OldRow {
+    /// What needs the whole old row, which only REPLICA IDENTITY FULL sends.
+    pub whole: Vec<String>,
+    /// Columns the replica identity has to hold, each with what needs it.
+    pub columns: Vec<(String, String)>,
+}
+
+impl OldRow {
+    pub fn merge(&mut self, other: OldRow) {
+        for what in other.whole {
+            if !self.whole.contains(&what) {
+                self.whole.push(what);
+            }
+        }
+        for column in other.columns {
+            if !self.columns.contains(&column) {
+                self.columns.push(column);
+            }
+        }
+    }
+
+    /// Why a table with this identity cannot be replicated, if it cannot.
+    /// `full` is whether it is REPLICA IDENTITY FULL, `carries` whether the
+    /// identity holds a column.
+    pub fn refusal(
+        &self,
+        table: &str,
+        full: bool,
+        carries: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        if full {
+            return None;
+        }
+        let mut needs: Vec<String> = Vec::new();
+        if !self.whole.is_empty() {
+            needs.push(format!(
+                "its {} needs the whole old row",
+                self.whole.join(" and ")
+            ));
+        }
+        for (column, what) in &self.columns {
+            if !carries(column) {
+                needs.push(format!(
+                    "{what} needs the old value of {column}, which the identity does not hold"
+                ));
+            }
+        }
+        (!needs.is_empty()).then(|| {
+            format!(
+                "{table} is not REPLICA IDENTITY FULL, but {}: deletes and updates could not \
+                 find the documents they replace. Run: ALTER TABLE {table} REPLICA IDENTITY \
+                 FULL. If it was changed while the pipeline ran, the slot still holds changes \
+                 without the old row, which cannot be applied: after the ALTER TABLE, run \
+                 `pg2osync drop-slot` and start again, which reads the tables again and \
+                 removes what is stale",
+                needs.join("; ")
+            )
+        })
+    }
 }
 
 impl TableSet {
@@ -81,13 +151,25 @@ impl SharedTables {
     }
 
     /// Admit `(schema, table)`, with everything the decoder needs for it.
-    pub fn add(&self, schema: &str, table: &str, key_columns: Vec<String>, append_only: bool) {
+    pub fn add(
+        &self,
+        schema: &str,
+        table: &str,
+        key_columns: Vec<String>,
+        append_only: bool,
+        old_row: OldRow,
+    ) {
         let key = (schema.to_string(), table.to_string());
         self.edit(|set| {
             if !set.contains(schema, table) {
                 set.tables.push(key.clone());
             }
             set.key_columns.insert(key.clone(), key_columns);
+            if old_row == OldRow::default() {
+                set.old_rows.remove(&key);
+            } else {
+                set.old_rows.insert(key.clone(), old_row);
+            }
             if append_only {
                 set.append_only.insert(key);
             } else {
@@ -102,6 +184,7 @@ impl SharedTables {
         self.edit(|set| {
             set.tables.retain(|entry| entry != &key);
             set.key_columns.remove(&key);
+            set.old_rows.remove(&key);
             set.append_only.remove(&key);
         });
     }
@@ -126,7 +209,13 @@ mod tests {
         let stream = SharedTables::new(set_of(&[("public", "users")]));
         let reload = stream.clone();
         assert!(!stream.contains("public", "orders"));
-        reload.add("public", "orders", vec!["id".into()], false);
+        reload.add(
+            "public",
+            "orders",
+            vec!["id".into()],
+            false,
+            Default::default(),
+        );
         assert!(stream.contains("public", "orders"));
         assert_eq!(
             stream.snapshot().key_columns.get(&k("orders")),
@@ -138,7 +227,7 @@ mod tests {
     fn a_snapshot_taken_before_a_swap_is_the_set_it_was_taken_from() {
         let tables = SharedTables::new(set_of(&[("public", "users")]));
         let deciding = tables.snapshot();
-        tables.add("public", "orders", Vec::new(), false);
+        tables.add("public", "orders", Vec::new(), false, Default::default());
         assert!(
             !deciding.contains("public", "orders"),
             "a reader must never see half an edit"
@@ -148,7 +237,7 @@ mod tests {
     #[test]
     fn removing_a_table_forgets_what_was_known_about_it() {
         let tables = SharedTables::new(set_of(&[("public", "users")]));
-        tables.add("public", "events", Vec::new(), true);
+        tables.add("public", "events", Vec::new(), true, Default::default());
         tables.remove("public", "events");
         let set = tables.snapshot();
         assert!(!set.contains("public", "events"));

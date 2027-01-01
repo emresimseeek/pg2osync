@@ -556,6 +556,8 @@ gate a write.
 | `publication … covers X but config wants Y` | You changed the table list | Drop and recreate the publication, or align the config. Drift is never auto-applied |
 | `… changed shape: added/removed/retyped …` | A column changed under the running pipeline | Nothing breaks, but documents written earlier keep the old shape. Re-index when you want them to agree. Also counted as `pg2osync_schema_drift_total{table}`, on both sources |
 | `table … has REPLICA IDENTITY NOTHING` | Updates/deletes cannot be replicated | Run the `ALTER TABLE … REPLICA IDENTITY FULL` from the message |
+| `… is not REPLICA IDENTITY FULL, but …` | A section needs more of the old row than the table sends: a derived id or index, routing, `fan_out`, a join child, or an embedded or counted table. Asked at a start, on a reload and of the stream | Run the `ALTER TABLE` from the message. If it was changed while the pipeline ran, see [below](#a-replica-identity-changed-under-a-running-pipeline) |
+| `binlog_row_image is not FULL for the session that wrote it` | A session changed its own `binlog_row_image` | `SET GLOBAL binlog_row_image = FULL`, reconnect the writers, delete the checkpoint document and restart, which loads the tables again |
 | `child row carries NULL <fk>` | Child table lacks `REPLICA IDENTITY FULL` | Set it; a delete without the key cannot find its parent |
 | `row of … carries NULL <fk>; cannot locate the … row it is nested in` | A second-level table lacks `REPLICA IDENTITY FULL` | Set it on that table too; see [below](#nested-children-and-replica-identity) |
 | `… and the levels below can embed … nested objects in one document` | A section with a second level allows more than 10,000 nested objects per document, counting every collection together, or a level is unbounded | Cap each level, or index the subtree on its own with a join field; every changed row below the root rewrites the whole document |
@@ -639,8 +641,8 @@ child row's foreign key is what names its parent, so every table embedded under
 
 | Table | Without `FULL` |
 |---|---|
-| a first-level child | a DELETE cannot find its parent and fails; an UPDATE that moves it to another parent leaves the old one stale |
-| a second-level child | the same, one level down: a DELETE cannot find the child row it was nested in, and a move between two child rows leaves the first one's parent stale |
+| a first-level child | a DELETE cannot find its parent, and neither can an UPDATE that moves it to another one |
+| a second-level child | the same, one level down |
 | a junction | only needed when its key does not contain `foreign_key` |
 
 ```sql
@@ -648,9 +650,25 @@ ALTER TABLE public.order_lines  REPLICA IDENTITY FULL;
 ALTER TABLE public.line_options REPLICA IDENTITY FULL;
 ```
 
-The run warns at startup about each embedded table that lacks it. MySQL and
+`run` refuses to start while an embedded or counted table lacks it. MySQL and
 MariaDB need nothing here: `binlog_row_image = FULL`, already required, puts
 every column in both images.
+
+### A replica identity changed under a running pipeline
+
+The stream describes a table again before the first change made under another
+identity, and the pipeline halts there if a section needs what no longer
+comes. The change is in the replication slot as it was logged, without the old
+row, so setting `FULL` again is not enough: the pipeline halts on it once more.
+
+```sh
+psql -c "ALTER TABLE public.users REPLICA IDENTITY FULL"
+pg2osync drop-slot -c pg2osync.toml
+pg2osync run -c pg2osync.toml
+```
+
+The start finds the slot missing, reads the tables again into a new
+generation and removes the documents no row owns.
 
 ## What retries and what does not
 

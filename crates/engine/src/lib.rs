@@ -2976,7 +2976,9 @@ fn filter_out<'a>(
             ..
         } if !filter.matches(completed.unwrap_or(doc)) => Cow::Owned(RowKind::Delete {
             pk: previous_pk.clone().unwrap_or_else(|| pk.clone()),
-            before: before.clone().or_else(|| Some(doc.clone())),
+            // never the new row in its place: what it names need not be
+            // where the document is
+            before: before.clone(),
         }),
         _ => Cow::Borrowed(kind),
     }
@@ -3353,14 +3355,18 @@ fn materialize(
             // after both): when both routings land on the same shard (always
             // with one primary shard), external_gte accepts the equal version
             // and a trailing delete wipes the new document.
+            let unnamed = |what: &str| {
+                halt(format!(
+                    "the configured {what} needs columns outside the primary key, but this \
+                     update carries no before-image, so the document the row had cannot be \
+                     told; the table needs REPLICA IDENTITY FULL"
+                ))
+            };
             if fan.is_some() {
                 // the diff against the before-image: every document the row
-                // owned that its new state no longer produces is removed. The
-                // startup check required a before-image for fanned tables, so
-                // its absence means a source that broke its promise rather
-                // than a delete nobody asked for; lingering stale documents
-                // are the reconcile tool's to find.
-                if let Some(before) = before {
+                // owned that its new state no longer produces is removed
+                let before = before.ok_or_else(|| unnamed("fan-out"))?;
+                {
                     let old_base = derived_id(table, old_pk, None, Some(before), rules)?;
                     let old_index = rendered_index(target, table, old_pk, None, Some(before))?;
                     let old_alias = rendered_alias(target, old_pk, Some(before), version);
@@ -3402,15 +3408,16 @@ fn materialize(
                 // and a changed parent that it moved to a different shard;
                 // in every case the target will not overwrite the old copy,
                 // which still holds the previous version and has to be
-                // removed, or nothing will ever collect it. An old name that
-                // cannot be told is taken to be the current one, which is
-                // what leaving it alone has always meant.
+                // removed, or nothing will ever collect it. Where the old name
+                // needs the old row and none came, it is not guessed at: the
+                // document it names would stay for good. An old row that
+                // renders no name never filed a document.
                 let old_id = match rules.id_templates.for_table(table.0, table.1) {
                     None => previous_pk.as_ref().map(pk_to_id),
                     Some(t) if t.is_pk_only() => {
                         previous_pk.as_ref().and_then(|p| t.render_from_pk(p).ok())
                     }
-                    Some(t) => before.and_then(|b| t.render(b).ok()),
+                    Some(t) => t.render(before.ok_or_else(|| unnamed("id template"))?).ok(),
                 }
                 .unwrap_or_else(|| base.clone());
                 let old_named = match before {
@@ -3418,7 +3425,7 @@ fn materialize(
                     None if target.is_pk_only() => {
                         target.render_from_pk(old_pk).ok().map(|name| (name, None))
                     }
-                    None => None,
+                    None => return Err(unnamed("index template")),
                 };
                 // the alias comes from the values that named the old index, so
                 // only an old name taken to be the current one borrows the
@@ -6081,6 +6088,34 @@ mod pipeline_tests {
         sink: Arc<RecordingSink>,
         script: Vec<ChangeEvent>,
     ) -> Arc<RecordingSink> {
+        try_drive_rules_at(
+            batch_size,
+            ids,
+            fan,
+            renames,
+            constants,
+            filters,
+            pipelines,
+            sink.clone(),
+            script,
+        )
+        .await
+        .expect("engine ran");
+        sink
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_drive_rules_at(
+        batch_size: usize,
+        ids: crate::mapping::IdTemplates,
+        fan: crate::mapping::FanOuts,
+        renames: crate::mapping::Renames,
+        constants: crate::mapping::Constants,
+        filters: crate::mapping::Filters,
+        pipelines: crate::mapping::Pipelines,
+        sink: Arc<RecordingSink>,
+        script: Vec<ChangeEvent>,
+    ) -> Result<(), CoreError> {
         let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
@@ -6138,8 +6173,7 @@ mod pipeline_tests {
             shutdown_rx,
         ));
         drop(events_tx);
-        engine.await.expect("task joined").expect("engine ran");
-        sink
+        engine.await.expect("task joined")
     }
 
     fn users_ids(spec: &str, pk_columns: &[&str]) -> crate::mapping::IdTemplates {
@@ -6748,6 +6782,40 @@ mod pipeline_tests {
         )
         .await;
         assert_eq!(sink.events(), vec!["write[delete:user-42]"]);
+    }
+
+    /// The replica identity can be set back under a running pipeline. Taking
+    /// the current name for the old one would leave the old document for good.
+    #[tokio::test]
+    async fn an_update_without_a_before_image_halts_where_the_old_id_needs_it() {
+        let sink = Arc::new(RecordingSink::default());
+        let update = ChangeEvent::Row(RowChange {
+            schema: "public".into(),
+            table: "users".into(),
+            kind: RowKind::Update {
+                pk: json!(42),
+                previous_pk: None,
+                doc: json!({"id": 42, "tenant": "globex"}),
+                unchanged_toast_columns: Vec::new(),
+                before: None,
+            },
+            version: Some(0x100),
+        });
+        let outcome = try_drive_rules_at(
+            500,
+            users_ids("{tenant}-user-{id}", &["id"]),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            sink.clone(),
+            vec![update, commit(0x100)],
+        )
+        .await;
+        let message = outcome.expect_err("the old id cannot be told").to_string();
+        assert!(message.contains("REPLICA IDENTITY FULL"), "{message}");
+        assert!(sink.events().is_empty(), "{:?}", sink.events());
     }
 
     #[tokio::test]
