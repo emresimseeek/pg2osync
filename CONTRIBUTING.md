@@ -176,6 +176,35 @@ squash-merged, so the title — not your commit subjects — is what lands on `m
 and what the changelog is written from. A check fails the pull request if it does
 not parse.
 
+`crates/bin/src/sim` drives the real decoder, stream loop, engine, bulk
+answers, lease and recovery against a modelled PostgreSQL and target, on virtual
+time. Each history draws its faults: lost, repeated and partly refused
+requests, broken and silent connections, paused and second processes,
+promotions and lost slots, commits seen late, `TRUNCATE`, `resnapshot`,
+`reindex`, and columns added, dropped, renamed and retyped. At the end every
+row equals its document, or the run has stopped and said why. Histories of
+`verify` passes run beside the same pipeline. `cargo test` runs a few hundred;
+for a long run:
+
+```sh
+SIM_SEEDS=2000000 cargo test --release -p pg2osync --bin pg2osync sim:: -- --nocapture
+SIM_SEED=1234 cargo test -p pg2osync --bin pg2osync random_histories -- --nocapture  # one, with its trace
+```
+
+With each repair taken out again, a history finds, within the count given: a
+copy that does not wait for open transactions (2), a silent source (2), swapped
+document ids (3), a recovery that loads or sweeps nothing and versions that
+ignore the generation (6), unread bulk answers (8), a load taken as done (16), a
+`TRUNCATE` overtaking writes (17), two writers (22), a position confirmed too
+early (151), a late `resnapshot` page (597), a commit passed on before it is
+visible (2,031) and a `resnapshot` that does not notice a `TRUNCATE` (105,028).
+A delay with no wrong end state is not found. The last long run went over
+2,000,000 histories and 20,000 with `verify`, none failing.
+
+Not in it: MySQL, the SQL side of reads (unchanged large columns, row level
+security, timelines), `reconcile`, `rejects --replay`, routing, and a
+configuration reload.
+
 Every bug fix needs a regression test that fails without the fix. Protocol
 decoders (`pgoutput.rs`, `binlog.rs`) are tested with byte-level vectors — add
 one for the case you fix rather than only testing through the pipeline.

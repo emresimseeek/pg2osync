@@ -60,6 +60,9 @@ struct Process {
     shutdown: watch::Receiver<bool>,
 }
 
+/// What `resnapshot` ends with when only a rebuilt index is certain to be right.
+pub(crate) const REBUILD: &str = "rebuild the index";
+
 /// Read the table again into the index, as `resnapshot` and `reindex` do: an
 /// engine of its own that is given the copy and no stream.
 pub(crate) async fn copy_table(world: Arc<World>, page_limit: Option<Duration>) -> Result<()> {
@@ -87,6 +90,9 @@ pub(crate) async fn copy_table(world: Arc<World>, page_limit: Option<Duration>) 
         return Ok(());
     };
     let state = StreamState::from_doc(&doc)?;
+    let generation = state.generation;
+    // what `resnapshot` compares after its last write
+    let emptied_before = world.pg.lock().unwrap().truncations;
     let (events_tx, events_rx) = pg2osync_core::event_channel(1, queue_bytes(&world));
     drop(events_tx);
     let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, queue_bytes(&world));
@@ -116,7 +122,24 @@ pub(crate) async fn copy_table(world: Arc<World>, page_limit: Option<Duration>) 
     }
     drop(source);
     engine.await??;
-    copied
+    copied?;
+    // as the load of the real commands does: the table is recorded as loaded,
+    // which tells a later start that the stream has been at work
+    let shared_state = Mutex::new(state);
+    crate::recovery::record_table_loaded(
+        sink.as_ref(),
+        &stream_id(),
+        TABLE,
+        INDEX,
+        generation,
+        None,
+        &shared_state,
+    )
+    .await?;
+    if guard.is_some() && world.pg.lock().unwrap().truncations != emptied_before {
+        anyhow::bail!("{TABLE} was truncated while resnapshot ran: {REBUILD}");
+    }
+    Ok(())
 }
 
 /// Run a process, and start it again when it gave up, as a supervisor would.
@@ -502,6 +525,7 @@ impl ModelSource {
             () = self.copy_tx.closed() => anyhow::bail!("engine closed during the load"),
         };
         let version = version_base.encode(position)?;
+        self.world.trace(|| format!("copy at {position}"));
         let mut after = 0;
         let mut load_done = self.load_done.clone();
         loop {
@@ -509,36 +533,31 @@ impl ModelSource {
             if let Some(guard) = guard {
                 guard.arm_range("range");
             }
-            let rows: Vec<(i64, pg::Row)> = self
-                .world
-                .pg
-                .lock()
-                .unwrap()
-                .visible_rows()
-                .range(after + 1..)
-                .take(3)
-                .map(|(id, row)| (*id, row.clone()))
-                .collect();
+            let rows: Vec<(i64, serde_json::Value)> = {
+                let pg = self.world.pg.lock().unwrap();
+                pg.visible_rows()
+                    .range(after + 1..)
+                    .take(3)
+                    .map(|(id, row)| (*id, pg.row_doc(*id, row)))
+                    .collect()
+            };
             let Some(last) = rows.last().map(|(id, _)| *id) else {
                 break;
             };
             after = last;
             // the rows are read now and may reach the engine much later
-            if guard.is_none() && self.world.fault(5) {
+            if self.world.fault(5) {
                 self.world.count("loaded rows held back past gc_deletes");
                 tokio::select! {
                     _ = tokio::time::sleep(super::GC_DELETES + Duration::from_secs(5)) => {}
                     _ = self.copy_tx.closed() => anyhow::bail!("engine closed during the load"),
                 }
             }
-            for (id, row) in rows {
+            for (id, doc) in rows {
                 self.send(ChangeEvent::Row(RowChange {
                     schema: "public".into(),
                     table: "posts".into(),
-                    kind: RowKind::Insert {
-                        pk: json!(id),
-                        doc: json!({"id": id, "slot": row.slot, "body": row.body}),
-                    },
+                    kind: RowKind::Insert { pk: json!(id), doc },
                     version: Some(version),
                 }))
                 .await?;

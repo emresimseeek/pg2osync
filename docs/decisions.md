@@ -732,6 +732,30 @@ checkpointing a lie: a tagged GTID event, which MySQL 8.4 gives a type of its
 own, and an anonymous transaction under `gtid_mode = ON_PERMISSIVE`, which has
 no GTID to record at all.
 
+**Two writes of one transaction share its version.** The version is the commit's
+position, so a transaction that writes one document twice sends two writes the
+target cannot order. In one request they are applied in order. Split over two,
+because the transaction is larger than a batch, and with the first request given
+up by the client but carried out by the target after its retry and after the
+second one, `external_gte` accepts the earlier write over the later: an old
+value, or no document where the earlier write was a delete. Accepted as a limit:
+it needs all of these at once, and `verify` finds and repairs both results.
+Versioning by the position of each change instead would move the load borders,
+the delete markers and the derived documents, which is not worth it for this.
+Folding writes within a batch would not close it, since the split is what opens
+it.
+
+**A request carried out after a sweep brings a deleted row's document back.**
+A sweep removes what no row wrote with a conditional delete, whose marker
+carries only the version after the one it found. A later write that had not
+arrived yet outranks it: a request given up before the new generation, which the
+target carries out after the whole sweep, writes the document of a row deleted
+since. It needs that much delay, and there is no bound to rely on. The marker
+expiring after `index.gc_deletes` only removes the last refusal, a full write
+queue holds a request for as long as it takes, and the client giving up does not
+recall it. Accepted as a limit: `verify` finds such a document and removes it,
+where it can judge documents without a row.
+
 **A write the stream has already removed is dropped, not offered.** Versioning
 alone does not make the overlap safe, and this is the one place it does not. A
 versioned delete leaves a tombstone carrying the delete's version, the target

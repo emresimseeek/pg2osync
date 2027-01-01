@@ -33,12 +33,7 @@ impl Live {
         let pg = self.world.pg.lock().unwrap();
         pg.visible_rows()
             .iter()
-            .map(|(id, row)| {
-                (
-                    pg.doc_id(*id, row),
-                    json!({"id": id, "slot": row.slot, "body": row.body}),
-                )
-            })
+            .map(|(id, row)| (pg.doc_id(*id, row), pg.row_doc(*id, row)))
             .collect()
     }
 
@@ -76,7 +71,9 @@ impl Live {
             // absent, which is no harm; a value the row does not hold is, and
             // so is a removal that left a row without its document.
             let harmed = match live.get(&id) {
-                Some(document) => expected.get(&id) != Some(document),
+                Some(document) => !expected
+                    .get(&id)
+                    .is_some_and(|row| super::same_row(row, document)),
                 None => removes && expected.contains_key(&id),
             };
             if harmed {
@@ -230,8 +227,8 @@ fn scenario(seed: u64) -> Scenario {
     // a refused row halts the pipeline a pass waits for
     scenario.failovers = 0;
     scenario.reindex = false;
-    scenario.resnapshot = false;
     scenario.poison = false;
+    // a pass runs inside a pipeline, which has its slot by then
     scenario.fresh_slot = false;
     scenario.truncates = rng.percent(30);
     scenario.transactions = 10 + rng.n(20);
@@ -304,7 +301,7 @@ const SEEDS: u64 = 300;
 fn passes_beside_the_pipeline_leave_the_index_as_the_rows() {
     let mut total = std::collections::BTreeMap::new();
     let mut failed = Vec::new();
-    for seed in 1..=SEEDS {
+    for seed in super::seeds(SEEDS) {
         let (violations, counters) = run(seed, false);
         for (name, n) in counters {
             *total.entry(name).or_insert(0) += n;
@@ -340,4 +337,62 @@ fn a_repair_sent_as_an_ordinary_write_would_stop_the_pass() {
             .any(|violation| violation.starts_with("a pass failed"))
     });
     assert!(failed, "no history had a repair refused above the ceiling");
+}
+
+/// The one limit of versions that are commit positions: two writes of one
+/// document in one transaction cannot be told apart, so a late delivery of the
+/// earlier one leaves an old value, or no document at all. A pass repairs both.
+#[test]
+fn passes_repair_what_a_late_write_of_the_same_transaction_left() {
+    let quiet = Scenario {
+        wire_faults: 0,
+        stream_breaks: 0,
+        transactions: 12,
+        truncates: false,
+        poison: false,
+        processes: 1,
+        pauses: 0,
+        failovers: 0,
+        slow_commits: 0,
+        fresh_slot: false,
+        silences: 0,
+        ddl: false,
+        resnapshot: false,
+        reindex: false,
+        derived_id: false,
+        ..scenario(1)
+    };
+    block_on(async {
+        let world = World::with(1, Some(quiet));
+        let sink = ModelSink::lease_free(world.clone());
+        sink.stale_ceiling();
+        let mut live = Live {
+            world: world.clone(),
+            sink,
+            ordinary_write: false,
+            written: Vec::new(),
+        };
+        drive(&world).await;
+        let ids: Vec<String> = live.expected().into_keys().take(2).collect();
+        let [older, gone] = ids.as_slice() else {
+            panic!("two rows: {ids:?}");
+        };
+        {
+            let mut target = world.target.lock().unwrap();
+            target.repeat(older, Some(json!({"id": 0, "slot": 0, "body": "b0"})));
+            target.repeat(gone, None);
+        }
+        world.check_index();
+        assert_eq!(world.violations.lock().unwrap().len(), 2);
+        world.violations.lock().unwrap().clear();
+
+        // the delete left a marker, which a pass waits out
+        tokio::time::sleep(GC_DELETES * 2).await;
+        for _ in 0..3 {
+            live.pass().await.expect("a pass");
+        }
+        world.check_index();
+        let violations = world.violations.lock().unwrap().clone();
+        assert!(violations.is_empty(), "{violations:#?}");
+    });
 }

@@ -690,6 +690,20 @@ refusal, because every attempt would get the same one: a missing table, a
 `REPLICA IDENTITY` the table does not have, a publication that does not match,
 an index the target will not create, or credentials the server rejects. Those
 halt the source immediately with the message that says what to fix.
+One thing a retry cannot put right. A transaction that writes the same document
+more than once, in more than one request, writes it at one version each time. If
+the target carries out a request that pg2osync had given up, after the later
+ones, the document is left as the earlier write had it, or missing. Nothing
+reports it. `[verify]` with `repair` finds and rewrites it on its next pass; see
+[Verify](configuration.md#verify).
+
+The same delay can undo a recovery. A request given up before a lost slot or a
+failover, carried out by the target only after the sweep that followed, brings
+back the document of a row that is deleted. How late a target may carry out a
+request has no bound pg2osync can set. `[verify]` with `repair` removes such a
+document, except where it leaves documents without a row alone: composite keys,
+`fan_out`, shared indices, `append_only` tables.
+
 A **target** that does not answer at startup, or answers `429`, `502`, `503` or
 `504`, is waited for without limit: it does not count towards `reconnect_max`
 (unless that is `0`), and one warning says so.

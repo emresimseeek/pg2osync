@@ -4,8 +4,9 @@
 //! sweeps, and the reconnect loop. Modelled: PostgreSQL, the wire to the target
 //! and the target itself. One thread, virtual time, no sockets.
 //!
-//! `SIM_SEEDS` sets how many seeds [`tests::random_histories`] runs and
-//! `SIM_SEED` runs one of them with its trace.
+//! `SIM_SEEDS` sets how many seeds [`tests::random_histories`] and the passes of
+//! `verify` beside it run, from `SIM_FROM` on, so that a long run can be spread
+//! over cores. `SIM_SEED` runs one of the former with its trace.
 
 mod pg;
 mod pipeline;
@@ -75,6 +76,9 @@ pub(crate) struct Scenario {
     pub(crate) silences: u64,
     /// The server has `wal_sender_timeout = 0` and asks for no reply.
     pub(crate) mute_walsender: bool,
+    /// Columns are added, dropped, renamed and retyped, and the replica
+    /// identity changed, while the pipeline runs.
+    pub(crate) ddl: bool,
     /// The table is read again beside the running pipeline.
     pub(crate) resnapshot: bool,
     /// The pipelines are stopped, the index is built again, and they go on.
@@ -102,10 +106,12 @@ impl Scenario {
             fresh_slot: rng.percent(40),
             silences: [0, 0, 1][rng.n(3) as usize],
             mute_walsender: rng.percent(20),
-            // Not beside a failover or a TRUNCATE. A `resnapshot` that lives
-            // across either has pages in flight that neither the new
-            // generation's sweep nor the truncate's deletes can reach.
-            resnapshot: rng.percent(40) && failovers == 0 && !truncates,
+            // Not beside a failover. A `resnapshot` that lives across one has
+            // pages in flight that the new generation's sweep cannot reach.
+            // not beside a promotion, whose standby has its own history of the
+            // table
+            ddl: failovers == 0 && rng.percent(40),
+            resnapshot: rng.percent(40) && failovers == 0,
             // a failover would take the slot away while nothing recreates it
             reindex: rng.percent(15) && failovers == 0,
         }
@@ -264,19 +270,29 @@ impl World {
 
     /// Every row has its document and nothing else is in the index.
     fn check_index(&self) {
-        let expected = self.pg.lock().unwrap().documents(&self.scenario);
-        let (mut found, revived) = {
+        let mut expected = self.pg.lock().unwrap().documents(&self.scenario);
+        let (mut found, revived, overtaken) = {
             let target = self.target.lock().unwrap();
-            (target.live(), target.revived.clone())
+            (
+                target.live(),
+                target.revived.clone(),
+                target.overtaken.clone(),
+            )
         };
         found.retain(|id, _| expected.contains_key(id) || !revived.contains(id));
-        if expected == found {
+        expected.retain(|id, _| !overtaken.contains(id));
+        found.retain(|id, _| !overtaken.contains(id));
+        if expected.len() == found.len()
+            && expected
+                .iter()
+                .all(|(id, doc)| found.get(id).is_some_and(|have| same_row(doc, have)))
+        {
             return;
         }
         for (id, doc) in &expected {
             match found.get(id) {
                 None => self.violation(format!("row lost: {id} is not in the index")),
-                Some(have) if have != doc => {
+                Some(have) if !same_row(doc, have) => {
                     self.violation(format!("stale document {id}: {have}, the row is {doc}"));
                 }
                 Some(_) => {}
@@ -286,6 +302,30 @@ impl World {
             self.violation(format!("deleted row is back: {id}"));
         }
     }
+}
+
+/// Whether a document is the row. One written before an `ALTER TABLE` keeps
+/// the shape of then: it may lack the added column, or hold it under an old
+/// name or type, or after it was dropped. The column's value is always the one
+/// written with the body, so any other is a value of an older row.
+fn same_row(row: &serde_json::Value, document: &serde_json::Value) -> bool {
+    let core = ["id", "slot", "body"];
+    let text = |v: &serde_json::Value| v.to_string().trim_matches('"').to_string();
+    let written = row["body"].as_str().and_then(|b| b.strip_prefix('b'));
+    core.iter().all(|key| row.get(key) == document.get(key))
+        && document.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .filter(|(key, _)| !core.contains(&key.as_str()))
+                .all(|(_, v)| v.is_null() || written.is_none_or(|n| text(v) == n))
+        })
+}
+
+/// The seeds a run goes over.
+pub(crate) fn seeds(default: u64) -> std::ops::Range<u64> {
+    let set = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
+    let from = set("SIM_FROM").unwrap_or(1);
+    from..from + set("SIM_SEEDS").unwrap_or(default)
 }
 
 pub(crate) struct Outcome {
@@ -347,6 +387,7 @@ async fn rebuild(world: Arc<World>) {
 }
 
 async fn history(world: &Arc<World>) {
+    world.trace(|| format!("{:?}", world.scenario));
     drive(world).await;
     world.check_index();
 }
@@ -370,15 +411,24 @@ async fn drive(world: &Arc<World>) {
     let mut reindex: Option<tokio::task::JoinHandle<()>> = None;
     for n in 0..world.scenario.transactions {
         world.pause(800).await;
-        if resnapshot_at == Some(n) {
+        // it repairs a pipeline that runs, which has its slot
+        if resnapshot_at == Some(n) && world.pg.lock().unwrap().slot_usable() {
             let world = world.clone();
+            world.trace(|| "resnapshot starts".into());
             resnapshot = Some(tokio::spawn(async move {
                 let limit = Some(GC_DELETES / 2);
                 match pipeline::copy_table(world.clone(), limit).await {
-                    Ok(()) => world.count("resnapshot finished"),
+                    Ok(()) => {
+                        world.count("resnapshot finished");
+                        false
+                    }
                     Err(e) => {
                         world.count("resnapshot gave up");
                         world.trace(|| format!("resnapshot: {e:#}"));
+                        // the errors that send the operator to `reindex`
+                        let text = format!("{e:#}");
+                        text.contains(pipeline::REBUILD)
+                            || text.contains(crate::resnapshot::PAGE_EXPIRED_MARKER)
                     }
                 }
             }));
@@ -389,6 +439,7 @@ async fn drive(world: &Arc<World>) {
             && resnapshot.as_ref().is_none_or(|r| r.is_finished())
             && world.pg.lock().unwrap().slot_usable()
         {
+            world.trace(|| "reindex starts".into());
             let _ = stop.send(true);
             while processes.join_next().await.is_some() {}
             reindex = Some(tokio::spawn(rebuild(world.clone())));
@@ -416,12 +467,25 @@ async fn drive(world: &Arc<World>) {
         }
         stop = start(world, &mut processes);
     }
+    let mut rebuild_needed = false;
     if let Some(resnapshot) = resnapshot {
         match tokio::time::timeout(DRAIN, resnapshot).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(needed)) => rebuild_needed = needed,
             Ok(Err(e)) => world.violation(format!("the resnapshot panicked: {e}")),
             Err(_) => world.violation("the resnapshot never ended".into()),
         }
+    }
+    // the operator does as the message says
+    if rebuild_needed && world.pg.lock().unwrap().slot_usable() {
+        let _ = stop.send(true);
+        while processes.join_next().await.is_some() {}
+        if tokio::time::timeout(DRAIN, rebuild(world.clone()))
+            .await
+            .is_err()
+        {
+            world.violation("the reindex never ended".into());
+        }
+        stop = start(world, &mut processes);
     }
     let deadline = tokio::time::Instant::now() + DRAIN;
     loop {
@@ -455,13 +519,6 @@ async fn drive(world: &Arc<World>) {
 mod tests {
     use super::*;
 
-    fn seeds(default: u64) -> u64 {
-        std::env::var("SIM_SEEDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default)
-    }
-
     /// The lease is fenced and taken again while no synced table changes: the
     /// slot still has to reach the last commit.
     #[test]
@@ -481,6 +538,7 @@ mod tests {
             fresh_slot: false,
             silences: 0,
             mute_walsender: false,
+            ddl: false,
             resnapshot: false,
             reindex: false,
         };
@@ -532,6 +590,7 @@ mod tests {
             fresh_slot: false,
             silences: 0,
             mute_walsender: false,
+            ddl: false,
             resnapshot: false,
             reindex: false,
         };
@@ -582,6 +641,7 @@ mod tests {
             fresh_slot: false,
             silences: 0,
             mute_walsender: false,
+            ddl: false,
             resnapshot: false,
             reindex: false,
         };
@@ -626,6 +686,7 @@ mod tests {
             fresh_slot: false,
             silences: 0,
             mute_walsender: false,
+            ddl: false,
             resnapshot: false,
             reindex: false,
         };
@@ -662,8 +723,9 @@ mod tests {
         }
         let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut failed = Vec::new();
-        let count = seeds(100);
-        for seed in 1..=count {
+        let seeds = super::seeds(100);
+        let count = seeds.end - seeds.start;
+        for seed in seeds {
             let outcome = run_seed(seed);
             for (name, n) in outcome.counters {
                 *total.entry(name).or_default() += n;
