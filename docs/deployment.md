@@ -142,7 +142,7 @@ Key values:
 |---|---|---|
 | `config` | see `values.yaml` | Rendered into `pg2osync.toml` in a ConfigMap |
 | `configs` | `{}` | One entry per source database, each a whole `config` tree; rendered as `<name>.toml` and run with `--config-dir` |
-| `extraConfig` | `""` | Raw TOML appended — use it for `[[sync.x.children]]` |
+| `extraConfig` | `""` | Raw TOML appended, for what is easier to write as TOML |
 | `secrets` | `{}` | Rendered into a Secret; dev convenience only |
 | `existingSecret` | `""` | Name of a Secret you manage; wins over `secrets` |
 | `command` / `args` | `[]` | Override the entrypoint, e.g. to source a file a Vault Agent rendered |
@@ -161,8 +161,23 @@ for.
 The chart hashes the rendered config into a pod annotation, so
 `helm upgrade` restarts the pod when the configuration changes.
 
-Repeated TOML tables (nested children) cannot be expressed in the values tree;
-put them in `extraConfig`:
+Tables and lists of tables can stand in the values tree too, and the chart
+writes them as inline TOML:
+
+```yaml
+config:
+  sync:
+    customers:
+      table: public.customers
+      transform:
+        created_at: { op: date, from: "%Y-%m-%d %H:%M:%S%.f%#z" }
+      children:
+        - { table: public.orders, field: orders, foreign_key: customer_id }
+```
+
+The same can be written as TOML in `extraConfig`, but one key in one place only:
+a section's `children` cannot stand both in `config.sync` and in
+`[[sync.x.children]]` there.
 
 ```yaml
 extraConfig: |

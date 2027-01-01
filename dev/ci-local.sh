@@ -683,6 +683,7 @@ job_docker() {
 job_helm() {
   helm lint deploy/helm/pg2osync || return 1
   helm template pg2osync deploy/helm/pg2osync --set config.sync.users.table=public.users || return 1
+  dev/chart-config.sh || return 1
   kubectl kustomize deploy/kubernetes || return 1
   kubectl kustomize deploy/operator || return 1
 }

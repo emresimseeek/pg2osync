@@ -892,7 +892,7 @@ structured:
 | `json` | — | a string holding JSON | that JSON value, an object or a bare number alike |
 | `split` | `by`, required and non-empty | a delimited string | an array of its trimmed, non-empty pieces: `"a, b ,c"` → `["a","b","c"]`, `""` → `[]` |
 | `number` | — | a string holding a number | a JSON number: an integer when it is one, otherwise a double |
-| `date` | `from`, a `strptime`-style format, required and non-empty | a string in that format | ISO 8601: `YYYY-MM-DD` for a date, `YYYY-MM-DDTHH:MM:SS` for a date-time, RFC 3339 with the offset kept when the format carries one |
+| `date` | `from`, a `strptime`-style format, required and non-empty | a string in that format | ISO 8601: `YYYY-MM-DD` for a date, `YYYY-MM-DDTHH:MM:SS` for a date-time without an offset (with the fraction of a second when there is one), RFC 3339 with the offset kept when the format carries one |
 | `lookup` | `map`, required and non-empty; `default`, optional | a value whose text form is a key of `map` | that key's label; a value the map does not name keeps its own, or becomes `default` |
 
 NULL is left alone by every op, and so is a value already in the target shape:

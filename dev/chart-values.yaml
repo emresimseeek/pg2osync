@@ -1,0 +1,38 @@
+# Every key of the configuration that holds a table or a list of tables, for
+# dev/chart-config.sh: the chart has to write each one as TOML the loader reads.
+config:
+  source: { url_env: PG2OSYNC_SOURCE_URL }
+  target: { url: "http://opensearch:9200" }
+  sync:
+    users:
+      table: public.users
+      transform:
+        email: redact
+        created_at: { op: date, from: "%Y-%m-%d %H:%M:%S%.f%#z" }
+        tags: { op: split, by: "," }
+        status: { op: lookup, map: { "1": active, "on hold": "paused" }, default: other }
+        phone: { op: pseudonym, key_env: PG2OSYNC_PSEUDONYM_KEY, scope: phone }
+      fields: { "full name": name }
+      constants: { note: 'a "quoted" \ <b> & ü', version: 3 }
+    orders:
+      table: public.orders
+      children:
+        - table: public.order_items
+          field: items
+          foreign_key: order_id
+          fields: { sku: code }
+          children:
+            - { table: public.item_notes, field: notes, foreign_key: item_id }
+      aggregates:
+        - { table: public.payments, field: payments, foreign_key: order_id, op: count, where: "state = 'paid'" }
+    lines:
+      table: public.lines
+      fan_out: { field: items, by: ",", id: "{id}-{items}" }
+    questions:
+      table: public.questions
+      index: forum
+      join: { field: relation, name: question }
+    answers:
+      table: public.answers
+      index: forum
+      join: { field: relation, name: answer, parent: question_id }

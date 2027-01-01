@@ -212,7 +212,7 @@ and the format description of a file resumed into the middle of) move nothing.
 | `TINYINT`…`BIGINT`, `YEAR` | number |
 | `DECIMAL`/`NUMERIC` | **string**, with the declared scale preserved (`8.50` stays `8.50`); `transform = "number"` converts it if you accept float precision |
 | `FLOAT`, `DOUBLE` | number |
-| `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` | string |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` | string as MySQL writes it; `TIMESTAMP` in UTC. See [Timestamps](#timestamps) |
 | `CHAR`, `VARCHAR`, `TEXT` family | string |
 | `BINARY`, `VARBINARY`, `BLOB` family, `GEOMETRY` and the spatial subtypes | base64 string |
 | `BIT` | number (MySQL caps it at 64 bits) |
@@ -236,6 +236,30 @@ Decimals stay strings on purpose: a float round-trip loses precision on money.
 A decimal *inside* a `JSON` document is the exception: MySQL renders it as a
 bare number in the JSON text the initial load reads, so the streamed value
 matches that rather than the column rule.
+
+### Timestamps
+
+A `DATETIME` or `TIMESTAMP` value reads `2025-04-08 00:00:01.500000`, with a
+space and no offset. A field mapped `date` refuses that under its default format,
+which wants a `T`, and every such document is a permanent rejection. Without a
+mapping the field becomes `text`, and range queries and date histograms do not
+work on it. For a `date` field, convert the column with the
+[`date`](../configuration.md#transforms) transform:
+
+```toml
+[sync.orders.transform]
+created_at = { op = "date", from = "%Y-%m-%d %H:%M:%S%.f" }
+```
+
+The result is `2025-04-08T00:00:01.500`, without a fraction when it is zero. A
+`DATE` column needs no transform. A zero date (`0000-00-00 00:00:00`) is not
+read: it is sent as it is and counted in
+`pg2osync_transform_unconverted_total`, the `date` field refuses the document,
+and `on_permanent_rejection` decides whether the pipeline halts (the default) or
+sets it aside.
+
+Add the transform before the first load. An index that already holds the other
+form has to be rebuilt to change it.
 
 ## JSON columns
 

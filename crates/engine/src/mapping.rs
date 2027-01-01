@@ -256,7 +256,7 @@ fn apply_op(op: &TransformOp, v: &serde_json::Value, ctx: &OpCtx<'_>) -> Applied
                 if let Ok(dt) = chrono::DateTime::<chrono::FixedOffset>::parse_from_str(s, from) {
                     Applied::Converted(Value::String(dt.to_rfc3339()))
                 } else if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, from) {
-                    Applied::Converted(Value::String(dt.format("%Y-%m-%dT%H:%M:%S").to_string()))
+                    Applied::Converted(Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
                 } else if let Ok(d) = chrono::NaiveDate::parse_from_str(s, from) {
                     Applied::Converted(Value::String(d.format("%Y-%m-%d").to_string()))
                 } else {
@@ -1744,6 +1744,50 @@ mod tests {
         assert_eq!(doc["word"], json!("abc"));
         assert_eq!(doc["done"], json!(7));
         assert_eq!(left, vec!["huge", "nan", "word"]);
+    }
+
+    /// The two formats the source pages name for a `date` field, against what
+    /// PostgreSQL and MySQL write.
+    #[test]
+    fn the_documented_date_formats_read_what_the_databases_write() {
+        const ZONED: &str = "%Y-%m-%d %H:%M:%S%.f%#z";
+        const PLAIN: &str = "%Y-%m-%d %H:%M:%S%.f";
+        let read = |from: &str, value: &str| {
+            let t = users_transforms(&[("at", TransformOp::Date { from: from.into() })]);
+            let mut doc = json!({ "at": value });
+            let unread = !t.apply_except("public", "users", &mut doc, &[]).is_empty();
+            (doc["at"].as_str().unwrap().to_owned(), unread)
+        };
+        for (value, iso) in [
+            ("2025-04-08 00:00:01+00", "2025-04-08T00:00:01+00:00"),
+            ("2025-04-08 00:00:01.5+00", "2025-04-08T00:00:01.500+00:00"),
+            (
+                "2025-04-08 00:00:01.123456+05:30",
+                "2025-04-08T00:00:01.123456+05:30",
+            ),
+            ("2025-04-08 00:00:01-03", "2025-04-08T00:00:01-03:00"),
+        ] {
+            assert_eq!(read(ZONED, value), (iso.to_owned(), false));
+        }
+        for (value, iso) in [
+            ("2025-04-08 00:00:01", "2025-04-08T00:00:01"),
+            ("2025-04-08 00:00:01.000000", "2025-04-08T00:00:01"),
+            ("2025-04-08 00:00:01.5", "2025-04-08T00:00:01.500"),
+            ("2025-04-08 00:00:01.123456", "2025-04-08T00:00:01.123456"),
+        ] {
+            assert_eq!(read(PLAIN, value), (iso.to_owned(), false));
+        }
+        for value in [
+            "infinity",
+            "-infinity",
+            "0044-03-15 12:00:00+00 BC",
+            "12025-01-01 00:00:00+00",
+            "1879-04-08 00:00:01+01:56:52",
+        ] {
+            assert_eq!(read(ZONED, value), (value.to_owned(), true));
+        }
+        let zero = "0000-00-00 00:00:00";
+        assert_eq!(read(PLAIN, zero), (zero.to_owned(), true));
     }
 
     #[test]
