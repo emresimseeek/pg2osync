@@ -17,7 +17,7 @@ use pg2osync_engine::{
     EngineConfig, PipelineCtx, PositionProjection, PositionRenderer, RuleSet, run,
 };
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing_subscriber::layer::SubscriberExt;
 
 struct NoopSink;
@@ -248,8 +248,8 @@ async fn run_script(batch_size: usize, script: Vec<ChangeEvent>) {
         checkpoint_interval_ms: 100,
         ..EngineConfig::default()
     };
-    let (events_tx, events_rx) = mpsc::channel(1024);
-    let (copy_tx, copy_rx) = mpsc::channel(1024);
+    let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
     drop(copy_tx);
     let (ack_tx, _ack_rx) = watch::channel(None);
     let (load_done_tx, _load_done_rx) = watch::channel(0u64);

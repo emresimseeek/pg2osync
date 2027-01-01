@@ -1859,6 +1859,15 @@ Defaults are production-sane; tune only against measurements.
 | `on_permanent_rejection` | `"halt"` | `"halt"` stops the pipeline on a document the target will never accept. `"quarantine"` records it in a hidden `.pg2osync_rejects` index, with its position, and carries on |
 | `max_rejects` | `100` | Quarantined documents allowed before the pipeline halts anyway. Counted against what the store holds, so a restart does not reset it |
 
+**Memory.** What waits between the source and the target is bounded by bytes,
+not only by count: 32 MiB of the stream, 16 MiB of the load, and towards the
+target `write_concurrency` + 1 requests of `batch_max_bytes`. A single row above
+one of these goes alone. The replication client reads 64 messages ahead of
+that, whatever they weigh. So what a backlog of the stream holds does not grow
+with its length. In the Linux image, on 20,000 rows of 30 kB and 200 of 1 MB,
+the peak was 60 MiB for the initial load and 183 MiB for the same rows as a
+backlog. One open transaction is bounded by `txn_buffer_cap_mb` instead.
+
 `checkpoint_interval_ms` is the ceiling on replayed work after a crash: a lower
 value means less replay and more writes to the target.
 
@@ -1936,11 +1945,10 @@ A duration is a number and one of `s`, `m`, `h` or `d`.
 
 **Memory.** A pass holds at most 8 MiB of documents of a range, and up to four
 copies of them while it settles what differs; a single row above that is taken
-alone. Measured on 20,000 rows of 30 kB and 200 rows of 1 MB, the peak resident
-memory of the process was 15 MiB streaming without `verify`, 113 MiB during a
-pass, and 133 MiB during a pass where every document differed. Plan for about
-120 MiB on top of what the pipeline needs, more where single documents are
-many megabytes.
+alone. Measured in the Linux image on 20,000 rows of 30 kB and 200 rows of 1 MB,
+the process peaked at 47 MiB during a pass over an equal index and at 48 MiB
+during one that wrote every document again. Plan for more where single documents
+are many megabytes.
 
 ## `[api]`
 

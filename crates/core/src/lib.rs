@@ -11,6 +11,7 @@ pub mod event;
 pub mod filter;
 pub mod load;
 pub mod position;
+pub mod queue;
 pub mod sink;
 pub mod stream_state;
 pub mod tables;
@@ -24,5 +25,6 @@ pub mod testkit;
 pub use checkpoint::{Checkpoint, StreamId};
 pub use error::CoreError;
 pub use position::Position;
+pub use queue::{EventReceiver, EventSender, event_channel};
 
 pub use event::{ChangeEvent, RowKind, TransactionBoundary};

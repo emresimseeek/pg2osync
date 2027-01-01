@@ -18,7 +18,7 @@ use pg2osync_engine::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 #[derive(Default)]
 struct ModelStore {
@@ -303,8 +303,8 @@ fn row_event(kind: RowKind, v: u64) -> ChangeEvent {
 
 async fn attempt(sink: &Arc<ModelSink>, mode: Mode, log: &[Txn], copy: Vec<ChangeEvent>) {
     let cfg = EngineConfig::default();
-    let (tx, rx) = mpsc::channel(1024);
-    let (copy_tx, copy_rx) = mpsc::channel(1024);
+    let (tx, rx) = pg2osync_core::event_channel(1024, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
     let (ack_tx, _ack_rx) = watch::channel(None);
     let (load_done_tx, _load_rx) = watch::channel(0u64);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -867,8 +867,8 @@ async fn run_shard_sim(
         txn_buffer_cap_mb,
         ..EngineConfig::default()
     };
-    let (tx, rx) = mpsc::channel(4096);
-    let (copy_tx, copy_rx) = mpsc::channel(64);
+    let (tx, rx) = pg2osync_core::event_channel(4096, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(64, usize::MAX);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1558,8 +1558,8 @@ async fn run_full_attempt(
         txn_buffer_cap_mb: 256,
         ..EngineConfig::default()
     };
-    let (tx, rx) = mpsc::channel(1024);
-    let (copy_tx, copy_rx) = mpsc::channel(16);
+    let (tx, rx) = pg2osync_core::event_channel(1024, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(16, usize::MAX);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2193,8 +2193,8 @@ async fn fuzz_review_orders_a_to_d() {
 async fn committed_buffer_flushes_on_deadline_and_shutdown() {
     let sink = Arc::new(FullTargetSink::default());
     let cfg = EngineConfig::default();
-    let (tx, rx) = mpsc::channel(32);
-    let (copy_tx, copy_rx) = mpsc::channel(32);
+    let (tx, rx) = pg2osync_core::event_channel(32, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(32, usize::MAX);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3176,8 +3176,8 @@ async fn run_item_attempt(
         txn_buffer_cap_mb: 256,
         ..EngineConfig::default()
     };
-    let (tx, rx) = mpsc::channel(1024);
-    let (copy_tx, copy_rx) = mpsc::channel(16);
+    let (tx, rx) = pg2osync_core::event_channel(1024, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(16, usize::MAX);
     drop(copy_tx);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
@@ -3345,8 +3345,8 @@ async fn fuzz_widened_review_faults() {
 async fn silence_after_commit_then_begin_flushes_committed_buffer() {
     let sink = Arc::new(ItemCrashTargetSink::default());
     let cfg = EngineConfig::default();
-    let (tx, rx) = mpsc::channel(32);
-    let (copy_tx, copy_rx) = mpsc::channel(32);
+    let (tx, rx) = pg2osync_core::event_channel(32, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(32, usize::MAX);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3876,8 +3876,8 @@ async fn review_88de271_point3_same_row_never_asks_other_row_halts_on_uncertain(
     });
     let run_with = |sink: Arc<ShardCheckSink>, rules: Arc<RuleSet>, evs: Vec<ChangeEvent>| async move {
         let cfg = EngineConfig::default();
-        let (tx, rx) = mpsc::channel(32);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (tx, rx) = pg2osync_core::event_channel(32, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _) = watch::channel(None);
         let (load_done_tx, _) = watch::channel(0u64);
@@ -4015,8 +4015,8 @@ async fn review_88de271_point4_deadline_checked_under_continuous_events() {
         batch_max_bytes: 10 * 1024 * 1024,
         ..EngineConfig::default()
     };
-    let (tx, rx) = mpsc::channel(64);
-    let (copy_tx, copy_rx) = mpsc::channel(4);
+    let (tx, rx) = pg2osync_core::event_channel(64, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
     drop(copy_tx);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
@@ -4120,8 +4120,8 @@ async fn review_88de271_point5_copy_row_behind_commit_keeps_checkpoint() {
         batch_max_bytes: 10 * 1024 * 1024,
         ..EngineConfig::default()
     };
-    let (tx, rx) = mpsc::channel(32);
-    let (copy_tx, copy_rx) = mpsc::channel(32);
+    let (tx, rx) = pg2osync_core::event_channel(32, usize::MAX);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(32, usize::MAX);
     let (ack_tx, _) = watch::channel(None);
     let (load_done_tx, _) = watch::channel(0u64);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);

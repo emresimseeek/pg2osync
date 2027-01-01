@@ -336,7 +336,7 @@ impl TableReader {
             from: None,
             to: None,
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = pg2osync_core::event_channel(1, run::COPY_QUEUE_BYTES);
         let read = async move { backfill::read_range(&plan, &self.client, &whole, &tx).await };
         // A row that cannot be rendered does not stop the reader: the `COPY` is
         // drained to its end, or the connection is left inside its transaction.

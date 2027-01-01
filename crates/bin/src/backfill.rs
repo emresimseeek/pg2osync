@@ -30,7 +30,6 @@ use pg2osync_core::load::{
 use pg2osync_source::Lsn;
 use pg2osync_source::children::ChildSpec;
 use std::collections::HashMap;
-use tokio::sync::mpsc::Sender;
 
 use crate::config::AppConfig;
 
@@ -424,7 +423,7 @@ pub async fn run_with_state(
     admin: &tokio_postgres::Client,
     children: &HashMap<(String, String), Vec<ChildSpec>>,
     aggregates: &HashMap<(String, String), Vec<AggregateSpec>>,
-    tx: Sender<ChangeEvent>,
+    tx: pg2osync_core::EventSender,
     sink: &dyn pg2osync_core::sink::Sink,
     stream: &StreamId,
     load_done: tokio::sync::watch::Receiver<u64>,
@@ -459,7 +458,7 @@ pub(crate) async fn run_guarded(
     admin: &tokio_postgres::Client,
     children: &HashMap<(String, String), Vec<ChildSpec>>,
     aggregates: &HashMap<(String, String), Vec<AggregateSpec>>,
-    tx: Sender<ChangeEvent>,
+    tx: pg2osync_core::EventSender,
     sink: &dyn pg2osync_core::sink::Sink,
     stream: &StreamId,
     mut load_done: tokio::sync::watch::Receiver<u64>,
@@ -843,7 +842,7 @@ pub(crate) async fn read_range(
     plan: &RangePlan<'_>,
     reader: &tokio_postgres::Client,
     range: &KeyRange,
-    tx: &Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
 ) -> Result<u64> {
     // The version of every document the range produces. A commit the copy does
     // not see has a higher position, so it wins at the target whichever order
@@ -964,7 +963,7 @@ pub(crate) async fn read_range(
 async fn send_nested(
     plan: &RangePlan<'_>,
     held: &mut Vec<pg2osync_core::event::RowChange>,
-    tx: &Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     key_types: &mut pg2osync_source::children::ColumnTypeCache,
 ) -> Result<()> {
     if held.is_empty() {
@@ -1106,7 +1105,7 @@ async fn current_lsn(client: &tokio_postgres::Client) -> Result<Option<u64>> {
 /// ends.
 async fn copy_position(
     client: &tokio_postgres::Client,
-    tx: &Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     gauge: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<u64> {
     let (_never, shutdown) = tokio::sync::watch::channel(false);
@@ -1120,7 +1119,7 @@ async fn copy_position(
 
 /// A boundary with no position: it flushes the batch without advancing the
 /// checkpoint, because backfill rows have no WAL position of their own.
-async fn send_boundary(tx: &Sender<ChangeEvent>) -> Result<()> {
+async fn send_boundary(tx: &pg2osync_core::EventSender) -> Result<()> {
     tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
         position: None,
         commit_ts_micros: 0,

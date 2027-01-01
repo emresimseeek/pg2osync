@@ -135,7 +135,7 @@ impl MySqlSource {
     /// Stream committed row changes until error or shutdown signal fires.
     pub async fn stream(
         &mut self,
-        tx: tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let mut admin = self.admin_connection().await?;
@@ -939,7 +939,7 @@ async fn flush_visible_pending(
     pending: &mut pg2osync_core::children::Pending,
     admin: &mut MySqlConnection,
     mariadb: bool,
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     version: Option<u64>,
     current_gtid: Option<&crate::visibility::TxGtid>,
     lock_probe: Option<&crate::visibility::RowLockProbe>,
@@ -991,7 +991,7 @@ fn column_names(
 /// what makes the drift alertable, since the change is never applied and the
 /// index keeps the shape it had.
 async fn report_drift(
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     schema: &str,
     table: &str,
     detail: String,
@@ -1198,7 +1198,7 @@ async fn flush_pending(
     cfg: &MySqlSourceConfig,
     pending: &mut pg2osync_core::children::Pending,
     conn: &mut MySqlConnection,
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     version: Option<u64>,
 ) -> Result<()> {
     if pending.is_empty() {

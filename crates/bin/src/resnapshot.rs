@@ -19,11 +19,10 @@
 //! safe to run against a live pipeline.
 
 use anyhow::{Context as _, Result, bail};
-use pg2osync_core::event::ChangeEvent;
 use pg2osync_core::load::LoadScope;
 use pg2osync_core::sink::IndexSpec;
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::config::AppConfig;
 use crate::run;
@@ -439,11 +438,12 @@ async fn load_one_guarded(
     page_guard: Option<&PageGuard>,
 ) -> Result<()> {
     let stream_id = cfg.stream_id();
-    let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(1);
+    let (events_tx, events_rx) = pg2osync_core::event_channel(1, run::COPY_QUEUE_BYTES);
     // no source stream in this process: closing it leaves the engine reading only
     // the copy channel
     drop(events_tx);
-    let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(run::COPY_CHANNEL_DEPTH);
+    let (copy_tx, copy_rx) =
+        pg2osync_core::event_channel(run::COPY_CHANNEL_DEPTH, run::COPY_QUEUE_BYTES);
     let (load_done_tx, load_done_rx) = watch::channel(0u64);
     let (ack_tx, _ack_rx) = watch::channel(None);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -541,7 +541,7 @@ async fn postgres(
     cfg: &AppConfig,
     source_url: &str,
     admin_url: &str,
-    copy_tx: &mpsc::Sender<ChangeEvent>,
+    copy_tx: &pg2osync_core::EventSender,
     sink: &dyn pg2osync_core::sink::Sink,
     stream_id: &pg2osync_core::checkpoint::StreamId,
     load_done: watch::Receiver<u64>,
@@ -588,7 +588,7 @@ async fn postgres(
 async fn mysql(
     cfg: &AppConfig,
     source_url: &str,
-    copy_tx: &mpsc::Sender<ChangeEvent>,
+    copy_tx: &pg2osync_core::EventSender,
     sink: &dyn pg2osync_core::sink::Sink,
     stream_id: &pg2osync_core::checkpoint::StreamId,
     load_done: watch::Receiver<u64>,
