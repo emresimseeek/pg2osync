@@ -762,6 +762,7 @@ impl MySqlSource {
                         continue;
                     };
                     let set = binlog::parse_rows(h.event_type, body, &rt.meta)?;
+                    check_row_images(rt, &set, self.cfg.server_id)?;
                     let version = version_at(&current_file, end_pos);
                     let table = (rt.schema.clone(), rt.table.clone());
                     let qualified = format!("{}.{}", rt.schema, rt.table);
@@ -1342,6 +1343,30 @@ async fn wait_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+/// `binlog_row_image` is a session's own setting and is only checked at a
+/// start. A row written under anything but FULL lacks columns: the document
+/// would be replaced without them, and the one an old key or id names could not
+/// be told.
+fn check_row_images(rt: &RegisteredTable, set: &binlog::RowsRowSet, server_id: u32) -> Result<()> {
+    let partial = set.rows.iter().any(|row| {
+        [row.before.as_ref(), row.after.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|image| image.iter().any(Option::is_none))
+    });
+    if !partial {
+        return Ok(());
+    }
+    Err(MySqlError::Config(format!(
+        "{}.{}: a change was logged without some of its columns, so binlog_row_image is not \
+         FULL for the session that wrote it. Run: SET GLOBAL binlog_row_image = FULL, set it in \
+         my.cnf, and reconnect the writers. The binlog keeps the change as it was logged and it \
+         cannot be applied: delete the checkpoint document \
+         .pg2osync_meta/_doc/mysql-{server_id} and start again, which loads the tables again",
+        rt.schema, rt.table
+    )))
 }
 
 /// Turn one decoded binlog row into a change event with named columns.

@@ -25,6 +25,8 @@ not — it needs `log_bin` in the configuration file (or `--log-bin` on the
 command line) and a restart. `binlog_format`/`binlog_row_image` are usually
 already `ROW`/`FULL`. Put the settings in `my.cnf` as well — `SET GLOBAL` does
 not survive a restart.
+Each session can set its own `binlog_row_image`. A change logged without all its
+columns halts the pipeline; the message says how to go on.
 `binlog_row_value_options = PARTIAL_JSON` is refused; see
 [JSON columns](#json-columns).
 

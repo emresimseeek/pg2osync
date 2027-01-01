@@ -8,6 +8,7 @@ use pg2osync_core::Position;
 use pg2osync_core::checkpoint::{Checkpoint, StreamId};
 use pg2osync_core::event::ChangeEvent;
 use pg2osync_core::sink::{IndexSpec, Sink};
+use pg2osync_core::tables::OldRow;
 use pg2osync_engine::mapping::{
     Constants, DurablePosition, Flattens, IndexTarget, JoinParent, JoinRule, Joins, ParentId,
     Projection, Projections, Rename, Renames, TableMapping, Transforms,
@@ -954,15 +955,19 @@ fn table_set(
     cfg: &AppConfig,
     admitted: &[(String, String)],
     key_columns: HashMap<(String, String), Vec<String>>,
+    old_rows: HashMap<(String, String), OldRow>,
 ) -> pg2osync_core::tables::TableSet {
     pg2osync_core::tables::TableSet {
         tables: admitted.to_vec(),
         key_columns,
+        old_rows,
         append_only: append_only_tables(cfg),
     }
 }
 
-/// Refuse to start a pipeline whose derived identity the source cannot supply.
+/// Refuse to start a pipeline whose sections need more of the old row than the
+/// source sends, and return what they need, which the stream asks again of
+/// every description of a table.
 ///
 /// An `id` or an `index` that references columns outside the key, and a
 /// `fan_out` whose deletes and update-diffs need the row's old values, all
@@ -978,8 +983,32 @@ fn table_set(
 async fn check_derived_identity_requirements(
     cfg: &AppConfig,
     admin: &tokio_postgres::Client,
-) -> Result<()> {
+) -> Result<HashMap<(String, String), OldRow>> {
+    let mut old_rows: HashMap<(String, String), OldRow> = HashMap::new();
+    let mut add = |qualified: &str, needs: OldRow| {
+        let (schema, table) = split_qualified(qualified);
+        old_rows
+            .entry((schema.to_string(), table.to_string()))
+            .or_default()
+            .merge(needs);
+    };
     for (key, tbl) in &cfg.sync {
+        // Rows of these tables are not documents: an update or delete has to
+        // say which parent to build again, and a row that moved between
+        // parents only the old row can say. A direct child and an aggregated
+        // table are located by their foreign key, a junction too; a through
+        // child by its own primary key, which every identity holds.
+        for child in &tbl.children {
+            let located = child.through.as_ref().unwrap_or(&child.table);
+            add(located, column_need(&child.foreign_key, "its parent"));
+            for grand in &child.children {
+                add(&grand.table, column_need(&grand.foreign_key, "its parent"));
+            }
+        }
+        for agg in &tbl.aggregates {
+            let what = format!("the count of {}", agg.field);
+            add(&agg.table, column_need(&agg.foreign_key, &what));
+        }
         // no update or delete ever reaches an append-only table, so nothing
         // on it is ever rendered from a before-image
         if tbl.append_only {
@@ -1055,51 +1084,53 @@ async fn check_derived_identity_requirements(
                 Some(column) if column == crate::config::ELEMENT_PARENT => {}
                 // the same two-key rule as an id: a bare key value is bound to
                 // the parent column only when both views agree it is the key
-                Some(column) if !in_both_keys(column) && info.relreplident != 'f' => bail!(
-                    "[sync.{key}] {} has REPLICA IDENTITY '{}', but it is a join child whose \
-                     {column} is not part of its key: a delete would carry no parent, so the \
-                     document could not be routed to the shard that holds it. \
-                     Run: ALTER TABLE {} REPLICA IDENTITY FULL",
-                    tbl.table,
-                    info.relreplident,
-                    tbl.table
-                ),
+                Some(column) if !in_both_keys(column) => needs.push("join parent column"),
                 Some(_) => {}
             }
         }
         if let Some(column) = &tbl.routing
             && !in_both_keys(column)
-            && info.relreplident != 'f'
         {
-            bail!(
-                "[sync.{key}] {} has REPLICA IDENTITY '{}', but its routing column {column} is \
-                 not part of its key: a delete would carry no routing, and an update that \
-                 changes it could not remove the document from the shard it is on. \
-                 Run: ALTER TABLE {} REPLICA IDENTITY FULL",
-                tbl.table,
-                info.relreplident,
-                tbl.table
-            );
+            needs.push("routing column");
         }
-        if needs.is_empty() {
-            continue;
-        }
-        if info.relreplident != 'f' {
-            bail!(
-                "[sync.{key}] {} has REPLICA IDENTITY '{}', but its {} needs the whole old \
-                 row: deletes and updates could not find the documents they replace. \
-                 Run: ALTER TABLE {} REPLICA IDENTITY FULL",
-                tbl.table,
-                info.relreplident,
-                needs.join(" and "),
-                tbl.table
-            );
-        }
+        add(
+            &tbl.table,
+            OldRow {
+                whole: needs.iter().map(|what| what.to_string()).collect(),
+                columns: Vec::new(),
+            },
+        );
         if tbl.fan_out.is_some() {
             check_fan_out_column(admin, key, tbl).await?;
         }
     }
-    Ok(())
+    for ((schema, table), needs) in &old_rows {
+        let info = pg2osync_source::catalog::table_info(admin, schema, table)
+            .await
+            .with_context(|| format!("cannot inspect table {schema}.{table}"))?;
+        // what an identity holds: the key, or the columns of the index it uses
+        let held = match info.relreplident {
+            'd' => info.pk_columns.clone(),
+            'i' => info.replident_columns.clone(),
+            _ => Vec::new(),
+        };
+        let refusal = needs.refusal(
+            &format!("{schema}.{table}"),
+            info.relreplident == 'f',
+            |column| held.iter().any(|c| c == column),
+        );
+        if let Some(refusal) = refusal {
+            bail!(refusal);
+        }
+    }
+    Ok(old_rows)
+}
+
+fn column_need(column: &str, what: &str) -> OldRow {
+    OldRow {
+        whole: Vec::new(),
+        columns: vec![(column.to_string(), what.to_string())],
+    }
 }
 
 /// A `fan_out` field must hold an array: a PostgreSQL array column, or a
@@ -1862,7 +1893,14 @@ async fn run_postgres(
             } else {
                 key_columns_for(&cfg, &admin).await?
             };
-            let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns))?;
+            // before anything is written, and asked again by the stream of
+            // every description of a table
+            let old_rows = if polling {
+                HashMap::new()
+            } else {
+                check_derived_identity_requirements(&cfg, &admin).await?
+            };
+            let live = Live::new(&cfg, table_set(&cfg, &admitted, key_columns, old_rows))?;
             let mut src_cfg: WalSourceConfig = wal_config(
                 &cfg,
                 &source_url,
@@ -1879,8 +1917,6 @@ async fn run_postgres(
                 // Read-only preflight: never create/drop a publication or slot
                 // or write stream state before this instance holds the lease.
                 pg2osync_source::catalog::check_wal_level(&admin).await?;
-                warn_on_child_replica_identity(&cfg, &admin).await?;
-                check_derived_identity_requirements(&cfg, &admin).await?;
                 check_generated_columns(&cfg, &admin).await?;
                 pg2osync_source::catalog::check_row_security(&admin, &admitted).await?;
             } else {
@@ -3441,74 +3477,6 @@ fn aggregated_tables(cfg: &AppConfig) -> Vec<String> {
         .collect()
 }
 
-/// Deletes carry only the replica identity, so a table whose delete has to name
-/// something else cannot locate the parent. Warn before it happens.
-///
-/// Which column that is depends on the role. A direct child is located by its
-/// foreign key, which is not part of its key, so it needs FULL. A junction is
-/// located by the same foreign key — but that column is normally half of its
-/// `(parent, child)` primary key, and the default identity carries it, so only a
-/// junction keyed some other way needs the warning. A through child is located
-/// by its own primary key, which every replica identity carries, so it never
-/// does.
-async fn warn_on_child_replica_identity(
-    cfg: &AppConfig,
-    admin: &tokio_postgres::Client,
-) -> Result<()> {
-    for tbl in cfg.sync.values() {
-        // a second-level row is located by its own foreign key, exactly as a
-        // direct child is, and moves between intermediate rows the same way
-        let located: Vec<(String, String)> = tbl
-            .children
-            .iter()
-            .flat_map(|child| {
-                let own = match &child.through {
-                    Some(through) => (through.clone(), child.foreign_key.clone()),
-                    None => (child.table.clone(), child.foreign_key.clone()),
-                };
-                std::iter::once(own).chain(
-                    child
-                        .children
-                        .iter()
-                        .map(|grand| (grand.table.clone(), grand.foreign_key.clone())),
-                )
-            })
-            .collect();
-        for (qualified, column) in located {
-            let (schema, table) = split_qualified(&qualified);
-            let info = pg2osync_source::catalog::table_info(admin, schema, table)
-                .await
-                .with_context(|| format!("cannot inspect child table {qualified}"))?;
-            if info.relreplident != 'f' && !info.pk_columns.contains(&column) {
-                tracing::warn!(target: "pg2osync::run",
-                    "{qualified} has REPLICA IDENTITY '{}' and {column} is not in its \
-                     primary key: DELETEs on it cannot refresh the parent document. \
-                     Run: ALTER TABLE {qualified} REPLICA IDENTITY FULL",
-                    info.relreplident);
-            }
-        }
-        // An aggregated table is located by its foreign key on every path a
-        // child table is, and by the *old* one as well: a row that moves
-        // between parents leaves a number behind that only the before-image
-        // can name.
-        for agg in &tbl.aggregates {
-            let (schema, table) = split_qualified(&agg.table);
-            let info = pg2osync_source::catalog::table_info(admin, schema, table)
-                .await
-                .with_context(|| format!("cannot inspect aggregated table {}", agg.table))?;
-            if info.relreplident != 'f' && !info.pk_columns.contains(&agg.foreign_key) {
-                tracing::warn!(target: "pg2osync::run",
-                    "{} has REPLICA IDENTITY '{}' and {} is not in its primary key: a \
-                     DELETE cannot say which parent's {} to count again, and an UPDATE \
-                     that moves a row between parents leaves the old one stale. \
-                     Run: ALTER TABLE {} REPLICA IDENTITY FULL",
-                    agg.table, info.relreplident, agg.foreign_key, agg.field, agg.table);
-            }
-        }
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------------ MySQL
 
 #[allow(clippy::too_many_arguments)]
@@ -4635,6 +4603,7 @@ pub fn mysql_config_for(
                 cfg,
                 &tables_admitted,
                 HashMap::new(),
+                HashMap::new(),
             ))
         }),
         start_file: None,
@@ -4813,7 +4782,7 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
 
     // The same checks a start makes, for exactly this table.
     let key_columns = key_columns_for(&one, &admin).await?;
-    check_derived_identity_requirements(&one, &admin).await?;
+    let mut old_rows = check_derived_identity_requirements(&one, &admin).await?;
     check_generated_columns(&one, &admin).await?;
     pg2osync_source::catalog::check_row_security(&admin, &watched_tables(&one)).await?;
     deps.sink.ensure_ready(&index_specs(&one)?).await?;
@@ -4830,6 +4799,9 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
             .cloned()
             .unwrap_or_default(),
         tbl.append_only,
+        old_rows
+            .remove(&(schema.to_string(), table.to_string()))
+            .unwrap_or_default(),
     );
     deps.live.adopt(file)?;
 
@@ -5077,9 +5049,13 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
     .await
     .with_context(|| format!("could not record {} in load manifest", tbl.table))?;
 
-    deps.live
-        .tables
-        .add(schema, table, Vec::new(), tbl.append_only);
+    deps.live.tables.add(
+        schema,
+        table,
+        Vec::new(),
+        tbl.append_only,
+        Default::default(),
+    );
     deps.live.adopt(file)?;
 
     let load =

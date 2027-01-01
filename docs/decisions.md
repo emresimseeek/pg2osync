@@ -1220,8 +1220,11 @@ belongs to two parents in one change, and the parent it left goes stale unless
 that change names it too — so an update names both, the before-image being the
 only place the old parent appears. On MySQL `binlog_row_image = FULL` is already
 required and carries it; on PostgreSQL it is the replica identity, and an
-aggregated table without `REPLICA IDENTITY FULL` is warned about at startup with
-the `ALTER` to run, exactly as a child table is.
+aggregated table whose identity does not hold that column is refused with the
+`ALTER` to run, exactly as a child table is: at a start, on a reload, and when
+the stream describes the table under another identity. A warning at startup was
+not enough, since the setting can change under a running pipeline and the parent
+it left then stays wrong with nothing said.
 
 The same holds for an embedded child and for a junction row: a re-parented
 order has left one array as surely as it joined another. Both sources read the
