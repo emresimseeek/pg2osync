@@ -25,7 +25,6 @@ use pg2osync_core::load::{
     LoadCursor, LoadManifest, LoadProgress, LoadScope, load_manifest_key, load_progress_key_gen,
 };
 use pg2osync_core::sink::Sink;
-use tokio::sync::mpsc::Sender;
 use tokio::sync::watch;
 
 /// Rows between synthetic commit boundaries. A large chunk would otherwise
@@ -104,7 +103,7 @@ pub async fn run(
     conn: &mut MySqlConnection,
     tables: &[(String, String)],
     chunk_rows: u64,
-    tx: &Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     sink: &dyn Sink,
     stream: &StreamId,
     load_done: watch::Receiver<u64>,
@@ -147,7 +146,7 @@ pub async fn run_with_hooks(
     conn: &mut MySqlConnection,
     tables: &[(String, String)],
     chunk_rows: u64,
-    tx: &Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     sink: &dyn Sink,
     stream: &StreamId,
     mut load_done: watch::Receiver<u64>,
@@ -647,7 +646,7 @@ async fn attach_to_chunk(
 
 /// A boundary with no position: it flushes the batch without advancing the
 /// checkpoint, because loaded rows have no binlog coordinate of their own.
-async fn send_boundary(tx: &Sender<ChangeEvent>) -> Result<()> {
+async fn send_boundary(tx: &pg2osync_core::EventSender) -> Result<()> {
     tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
         position: None,
         commit_ts_micros: 0,

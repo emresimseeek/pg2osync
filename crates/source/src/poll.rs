@@ -119,7 +119,7 @@ impl PollSource {
     /// `jsonb`) is byte-for-byte identical to rows emitted by [`Self::stream`].
     pub async fn load_tables_jsonb(
         &self,
-        tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: &pg2osync_core::EventSender,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let client =
@@ -332,7 +332,7 @@ impl PollSource {
     /// text, so B-tree indexes on `(poll_column, pk...)` remain usable.
     pub async fn stream(
         &mut self,
-        tx: tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let mut client =

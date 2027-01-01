@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
         "bootstrapped: slot={slot} publication={publication} table={table}\nstreaming... (ctrl-c to stop)\n"
     );
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<ChangeEvent>(1024);
+    let (tx, mut rx) = pg2osync_core::event_channel(1024, 32 * 1024 * 1024);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     // printer owns the receiver; ends when the source closes the channel

@@ -19,6 +19,7 @@ use pg2osync_core::checkpoint::{Checkpoint, StreamId};
 use pg2osync_core::error::{CoreError, HaltReason};
 use pg2osync_core::event::{ChangeEvent, RowKind, TransactionBoundary};
 use pg2osync_core::position::Position;
+use pg2osync_core::queue::{EventReceiver, estimate_json};
 use pg2osync_core::sink::{DocumentOp, LsnOp, Sink, SinkAck};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -174,6 +175,8 @@ enum SinkCommand {
         Vec<LsnOp>,
         std::collections::HashMap<(String, String, Option<String>), String>,
         tracing::Span,
+        /// Held until the write is done. None only in tests.
+        Option<ByteShare>,
     ),
     /// Clearing an index, carrying the position it happened at so a versioned
     /// target can order it against the writes around it, and — for one half of
@@ -364,8 +367,8 @@ fn seal_batch_span(
 /// not acknowledged yet.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    mut events: mpsc::Receiver<ChangeEvent>,
-    copy: mpsc::Receiver<ChangeEvent>,
+    mut events: EventReceiver,
+    copy: EventReceiver,
     ctx: Arc<PipelineCtx>,
     stream: StreamId,
     render_position: PositionRenderer,
@@ -388,6 +391,11 @@ pub async fn run(
     let (batch_tx, batch_rx) = mpsc::channel::<SinkCommand>(64);
     let (ckpt_done_tx, ckpt_done_rx) = watch::channel::<Option<Position>>(None);
 
+    let outbox = Outbox {
+        batch_tx: batch_tx.clone(),
+        budget: Arc::default(),
+        batches: ctx.cfg.write_concurrency.max(1) + 1,
+    };
     let sink_task = tokio::spawn(sink_loop(
         batch_rx,
         ctx.sink.clone(),
@@ -552,7 +560,12 @@ pub async fn run(
         {
             coalescing_since = None;
             if !committed_buf
-                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                .flush_to(
+                    &outbox,
+                    settings.batch_max_bytes,
+                    &mut batch_span,
+                    ctx.project_position.as_ref(),
+                )
                 .await
             {
                 break Err(CoreError::Other("batch channel closed".into()));
@@ -617,7 +630,12 @@ pub async fn run(
                 if flush_committed_now {
                     coalescing_since = None;
                     if !committed_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
@@ -635,13 +653,23 @@ pub async fn run(
                     Some(ev) => ev,
                     None => {
                         if !committed_buf
-                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .flush_to(
+                                &outbox,
+                                settings.batch_max_bytes,
+                                &mut batch_span,
+                                ctx.project_position.as_ref(),
+                            )
                             .await
                         {
                             break Err(CoreError::Other("batch channel closed".into()));
                         }
                         if !copy_buf
-                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .flush_to(
+                                &outbox,
+                                settings.batch_max_bytes,
+                                &mut batch_span,
+                                ctx.project_position.as_ref(),
+                            )
                             .await
                         {
                             break Err(CoreError::Other("batch channel closed".into()));
@@ -670,7 +698,12 @@ pub async fn run(
             }) => {
                 if is_copy {
                     if !copy_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
@@ -745,7 +778,12 @@ pub async fn run(
                     } else {
                         coalescing_since = None;
                         if !committed_buf
-                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .flush_to(
+                                &outbox,
+                                settings.batch_max_bytes,
+                                &mut batch_span,
+                                ctx.project_position.as_ref(),
+                            )
                             .await
                         {
                             break Err(CoreError::Other("batch channel closed".into()));
@@ -780,7 +818,12 @@ pub async fn run(
                 cleared.clear();
                 if stream_txn_open {
                     if !copy_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
@@ -791,20 +834,35 @@ pub async fn run(
                 if !committed_buf.is_empty() {
                     coalescing_since = None;
                     if !committed_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
                     }
                 }
                 if !txn_buf
-                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .flush_to(
+                        &outbox,
+                        settings.batch_max_bytes,
+                        &mut batch_span,
+                        ctx.project_position.as_ref(),
+                    )
                     .await
                 {
                     break Err(CoreError::Other("batch channel closed".into()));
                 }
                 if !copy_buf
-                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .flush_to(
+                        &outbox,
+                        settings.batch_max_bytes,
+                        &mut batch_span,
+                        ctx.project_position.as_ref(),
+                    )
                     .await
                 {
                     break Err(CoreError::Other("batch channel closed".into()));
@@ -818,7 +876,8 @@ pub async fn run(
                 // this one: rows stay in their own producer's buffer so a copy
                 // chunk never interleaves into an open stream transaction.
                 let mut rows = vec![row];
-                while rows.len() < settings.batch_size {
+                let mut taken = row_weight(&rows[0]);
+                while rows.len() < settings.batch_size && taken < settings.batch_max_bytes {
                     let next = if is_copy {
                         copy.try_recv().map(SourceEv::Copy)
                     } else {
@@ -826,9 +885,13 @@ pub async fn run(
                     };
                     match next {
                         Some(SourceEv::Stream(ChangeEvent::Row(next))) if !is_copy => {
+                            taken += row_weight(&next);
                             rows.push(next)
                         }
-                        Some(SourceEv::Copy(ChangeEvent::Row(next))) if is_copy => rows.push(next),
+                        Some(SourceEv::Copy(ChangeEvent::Row(next))) if is_copy => {
+                            taken += row_weight(&next);
+                            rows.push(next)
+                        }
                         Some(other) => {
                             deferred = Some(other);
                             break;
@@ -999,7 +1062,12 @@ pub async fn run(
                         if (dst.ops.len() >= settings.batch_size
                             || dst.bytes >= settings.batch_max_bytes)
                             && !dst
-                                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                                .flush_to(
+                                    &outbox,
+                                    settings.batch_max_bytes,
+                                    &mut batch_span,
+                                    ctx.project_position.as_ref(),
+                                )
                                 .await
                         {
                             break_err = Some(CoreError::Other("batch channel closed".into()));
@@ -1058,7 +1126,12 @@ pub async fn run(
                         if !committed_buf.is_empty() {
                             coalescing_since = None;
                             if !committed_buf
-                                .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                                .flush_to(
+                                    &outbox,
+                                    settings.batch_max_bytes,
+                                    &mut batch_span,
+                                    ctx.project_position.as_ref(),
+                                )
                                 .await
                             {
                                 break_err = Some(CoreError::Other("batch channel closed".into()));
@@ -1068,7 +1141,12 @@ pub async fn run(
                         // oversized transaction split: safe because every op is
                         // idempotent and the commit LSN lands on the final piece
                         if !txn_buf
-                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .flush_to(
+                                &outbox,
+                                settings.batch_max_bytes,
+                                &mut batch_span,
+                                ctx.project_position.as_ref(),
+                            )
                             .await
                         {
                             break_err = Some(CoreError::Other("batch channel closed".into()));
@@ -1087,7 +1165,12 @@ pub async fn run(
                 if !committed_buf.is_empty() {
                     coalescing_since = None;
                     if !committed_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
@@ -1098,7 +1181,12 @@ pub async fn run(
                 superseded.clear();
                 cleared.clear();
                 if !copy_buf
-                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .flush_to(
+                        &outbox,
+                        settings.batch_max_bytes,
+                        &mut batch_span,
+                        ctx.project_position.as_ref(),
+                    )
                     .await
                 {
                     break Err(CoreError::Other("batch channel closed".into()));
@@ -1110,7 +1198,12 @@ pub async fn run(
                     } else {
                         coalescing_since = None;
                         if !committed_buf
-                            .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                            .flush_to(
+                                &outbox,
+                                settings.batch_max_bytes,
+                                &mut batch_span,
+                                ctx.project_position.as_ref(),
+                            )
                             .await
                         {
                             break Err(CoreError::Other("batch channel closed".into()));
@@ -1127,7 +1220,12 @@ pub async fn run(
                 if !committed_buf.is_empty() {
                     coalescing_since = None;
                     if !committed_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
@@ -1173,7 +1271,12 @@ pub async fn run(
                 }
                 // rows buffered before the TRUNCATE belong before it
                 if !copy_buf
-                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .flush_to(
+                        &outbox,
+                        settings.batch_max_bytes,
+                        &mut batch_span,
+                        ctx.project_position.as_ref(),
+                    )
                     .await
                 {
                     break Err(CoreError::Other("batch channel closed".into()));
@@ -1181,14 +1284,24 @@ pub async fn run(
                 if !committed_buf.is_empty() {
                     coalescing_since = None;
                     if !committed_buf
-                        .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                        .flush_to(
+                            &outbox,
+                            settings.batch_max_bytes,
+                            &mut batch_span,
+                            ctx.project_position.as_ref(),
+                        )
                         .await
                     {
                         break Err(CoreError::Other("batch channel closed".into()));
                     }
                 }
                 if !txn_buf
-                    .flush_to(&batch_tx, &mut batch_span, ctx.project_position.as_ref())
+                    .flush_to(
+                        &outbox,
+                        settings.batch_max_bytes,
+                        &mut batch_span,
+                        ctx.project_position.as_ref(),
+                    )
                     .await
                 {
                     break Err(CoreError::Other("batch channel closed".into()));
@@ -1220,6 +1333,8 @@ pub async fn run(
         }
     };
 
+    // the channel closes, and the sink task ends, once both senders are gone
+    drop(outbox);
     drop(batch_tx);
     let sink_res = sink_task.await;
     // the loop ends by itself once the writer is gone, after persisting the
@@ -1239,6 +1354,64 @@ pub async fn run(
 enum SourceEv {
     Stream(ChangeEvent),
     Copy(ChangeEvent),
+}
+
+/// How many bytes of documents may be on their way to the target at once,
+/// queued and being written. A queue bounded by its number of batches holds
+/// whatever its batches weigh.
+#[derive(Default)]
+struct ByteBudget {
+    used: std::sync::Mutex<usize>,
+    freed: tokio::sync::Notify,
+}
+
+/// A batch's share of the budget, given back when it is dropped: however the
+/// batch ends, written, refused or lost with its task.
+struct ByteShare {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl ByteBudget {
+    /// Wait until `bytes` fit under `limit`. A batch larger than the limit
+    /// goes alone, so that it never waits for ever. The limit is given each
+    /// time, as a reload changes it while shares are out.
+    ///
+    /// For one waiter at a time, which the engine is.
+    async fn take(self: &Arc<Self>, bytes: usize, limit: usize) -> ByteShare {
+        loop {
+            {
+                let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+                if *used == 0 || used.saturating_add(bytes) <= limit {
+                    *used = used.saturating_add(bytes);
+                    return ByteShare {
+                        budget: self.clone(),
+                        bytes,
+                    };
+                }
+            }
+            // a share dropped between the two has left its wake-up behind
+            self.freed.notified().await;
+        }
+    }
+}
+
+impl Drop for ByteShare {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.bytes);
+        drop(used);
+        self.budget.freed.notify_one();
+    }
+}
+
+/// The way from the engine to the sink task: the queue and what it may weigh.
+struct Outbox {
+    batch_tx: mpsc::Sender<SinkCommand>,
+    budget: Arc<ByteBudget>,
+    /// One more batch than may be open against the target, each as large as
+    /// `batch_max_bytes` lets it grow.
+    batches: usize,
 }
 
 #[derive(Default)]
@@ -1279,19 +1452,27 @@ impl BatchBuf {
 
     async fn flush_to(
         &mut self,
-        batch_tx: &mpsc::Sender<SinkCommand>,
+        outbox: &Outbox,
+        batch_max_bytes: usize,
         batch_span: &mut Option<tracing::Span>,
         project_position: Option<&PositionProjection>,
     ) -> bool {
         if self.ops.is_empty() {
             return true;
         }
+        // weighed as `batch_max_bytes` weighs it, so that a batch which is
+        // full by that limit is one batch of the budget too
+        let share = outbox
+            .budget
+            .take(self.bytes, batch_max_bytes.saturating_mul(outbox.batches))
+            .await;
         let ops = std::mem::take(&mut self.ops);
         let tables = std::mem::take(&mut self.tables);
         let bytes = std::mem::take(&mut self.bytes);
         let span = seal_batch_span(batch_span, &ops, bytes, project_position);
-        batch_tx
-            .send(SinkCommand::Write(ops, tables, span))
+        outbox
+            .batch_tx
+            .send(SinkCommand::Write(ops, tables, span, Some(share)))
             .await
             .is_ok()
     }
@@ -1997,8 +2178,16 @@ impl TxnTracker {
     }
 }
 
+/// What a row costs, before it is made into documents.
+fn row_weight(row: &pg2osync_core::event::RowChange) -> usize {
+    match &row.kind {
+        RowKind::Insert { doc, .. } | RowKind::Update { doc, .. } => estimate_json(doc),
+        RowKind::Delete { before, .. } => before.as_ref().map_or(0, estimate_json),
+    }
+}
+
 /// Whatever is already waiting, stream before copy.
-fn try_next(events: &mut mpsc::Receiver<ChangeEvent>, copy: &mut LoadIntake) -> Option<SourceEv> {
+fn try_next(events: &mut EventReceiver, copy: &mut LoadIntake) -> Option<SourceEv> {
     match events.try_recv() {
         Ok(ev) => Some(SourceEv::Stream(ev)),
         Err(_) => copy.try_recv().map(SourceEv::Copy),
@@ -2018,7 +2207,7 @@ fn try_next(events: &mut mpsc::Receiver<ChangeEvent>, copy: &mut LoadIntake) -> 
 /// the stream back is what fills the replication slot, so a cap that covered it
 /// would trade a slow load for a lost one.
 struct LoadIntake {
-    rx: mpsc::Receiver<ChangeEvent>,
+    rx: EventReceiver,
     limit: Option<RateLimit>,
     /// The ceiling this bucket was built for, so a reload that leaves it alone
     /// does not restart the bucket and hand the load a fresh empty allowance.
@@ -2035,7 +2224,7 @@ struct LoadIntake {
 }
 
 impl LoadIntake {
-    fn new(rx: mpsc::Receiver<ChangeEvent>, max_rows_per_sec: Option<u32>) -> Self {
+    fn new(rx: EventReceiver, max_rows_per_sec: Option<u32>) -> Self {
         Self {
             rx,
             limit: max_rows_per_sec.map(RateLimit::new),
@@ -2288,7 +2477,7 @@ async fn sink_loop(
             }
         };
         let result = match command {
-            SinkCommand::Write(batch, tables, batch_span) => {
+            SinkCommand::Write(batch, tables, batch_span, share) => {
                 // A cascade searches the index for children to remove, so any
                 // in-flight child upsert must be durable before it starts and
                 // nothing after it may start until it finishes.
@@ -2312,6 +2501,7 @@ async fn sink_loop(
                         attach_source_tables(ack, &tables);
                     }
                     drop(batch_span);
+                    drop(share);
                     result.map(Some)
                 } else {
                     // Two batches touching the same (index, id) must execute in
@@ -2366,6 +2556,7 @@ async fn sink_loop(
                                 // the hand-over, so the batch's span covers the request
                                 // it caused instead of ending before it.
                                 drop(batch_span);
+                                drop(share);
                                 result.map(Some)
                             }
                             .instrument(write),
@@ -2696,22 +2887,6 @@ fn op_size(op: &LsnOp) -> usize {
             parent_id,
             ..
         } => index.len() + field.len() + parent_id.len() + OVERHEAD,
-    }
-}
-
-fn estimate_json(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(_) => 5,
-        Value::Number(_) => 8,
-        Value::String(s) => s.len() + 2,
-        Value::Array(items) => 2 + items.iter().map(estimate_json).sum::<usize>(),
-        Value::Object(map) => {
-            2 + map
-                .iter()
-                .map(|(k, v)| k.len() + 4 + estimate_json(v))
-                .sum::<usize>()
-        }
     }
 }
 
@@ -3951,8 +4126,8 @@ mod pipeline_tests {
         project_position: Option<PositionProjection>,
         durable: crate::mapping::DurablePosition,
     ) -> (Arc<RecordingSink>, u64, Result<(), CoreError>) {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, load_done_rx) = watch::channel(0u64);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4464,8 +4639,8 @@ mod pipeline_tests {
     #[tokio::test]
     async fn unresolved_toast_columns_halt_without_reading_target() {
         let sink = Arc::new(RecordingSink::default());
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -4523,8 +4698,8 @@ mod pipeline_tests {
         // Source-side TOAST resolution supplies raw values, so a row filter
         // matching the raw text keeps the document and the hash transform runs
         // once (never comparing a stored digest against the filter predicate).
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -5598,7 +5773,7 @@ mod pipeline_tests {
         // no counterpart test: it keeps its own receiver, and only this one
         // counts.
         let queued = |n: i64| async move {
-            let (tx, rx) = mpsc::channel(1024);
+            let (tx, rx) = pg2osync_core::event_channel(1024, usize::MAX);
             for id in 1..=n {
                 tx.send(row(id)).await.expect("channel has room");
             }
@@ -5646,6 +5821,7 @@ mod pipeline_tests {
                     batch,
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5668,6 +5844,7 @@ mod pipeline_tests {
                     batch_at(lsn),
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5690,6 +5867,7 @@ mod pipeline_tests {
                     batch_at(lsn),
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5714,6 +5892,7 @@ mod pipeline_tests {
                     batch_at(lsn),
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5767,6 +5946,7 @@ mod pipeline_tests {
                     batch_at(lsn),
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5806,6 +5986,7 @@ mod pipeline_tests {
                     batch_at(lsn),
                     HashMap::new(),
                     tracing::Span::none(),
+                    None,
                 ))
                 .await
                 .expect("writer running");
@@ -5900,8 +6081,8 @@ mod pipeline_tests {
         sink: Arc<RecordingSink>,
         script: Vec<ChangeEvent>,
     ) -> Arc<RecordingSink> {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -6051,8 +6232,8 @@ mod pipeline_tests {
     async fn a_constant_survives_an_include_projection() {
         // `columns` keeps only what it lists; a constant is not a column, so
         // it has to be added after the projection or it would never arrive
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         // the engine runs until both channels close
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
@@ -6108,8 +6289,8 @@ mod pipeline_tests {
     async fn an_unconvertible_value_is_written_as_it_is_and_counted() {
         // "written unchanged" alone is indistinguishable from "no transform
         // was configured"; the counter is what says the op ran and gave up
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -6388,8 +6569,8 @@ mod pipeline_tests {
 
     #[tokio::test]
     async fn a_null_in_an_id_column_halts_the_pipeline() {
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (_copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (_copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6482,8 +6663,8 @@ mod pipeline_tests {
     }
 
     async fn truncate_shared(joins: crate::mapping::Joins) -> (Arc<RecordingSink>, u64) {
-        let (events_tx, events_rx) = mpsc::channel(4);
-        let (copy_tx, copy_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(4, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, usize::MAX);
         drop(copy_tx);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let sink = Arc::new(RecordingSink::default());
@@ -6771,8 +6952,8 @@ mod pipeline_tests {
         sink: Arc<RecordingSink>,
         script: Vec<ChangeEvent>,
     ) -> Result<(), CoreError> {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -7311,8 +7492,8 @@ mod pipeline_tests {
         sink: Arc<RecordingSink>,
         fan_outs: crate::mapping::FanOuts,
     ) -> (Arc<crate::metrics::Metrics>, Result<(), CoreError>) {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -7640,8 +7821,8 @@ mod pipeline_tests {
         script: Vec<ChangeEvent>,
         sink: Arc<RecordingSink>,
     ) -> Result<(), CoreError> {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -7854,8 +8035,8 @@ mod pipeline_tests {
         ids: crate::mapping::IdTemplates,
         script: Vec<ChangeEvent>,
     ) -> (Arc<RecordingSink>, Result<(), CoreError>) {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (copy_tx, copy_rx) = mpsc::channel(1024);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1024, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1024, usize::MAX);
         drop(copy_tx);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
@@ -8060,8 +8241,8 @@ mod pipeline_tests {
     #[tokio::test]
     async fn a_reloaded_batch_size_moves_the_boundary_of_the_batches_after_it() {
         let sink = Arc::new(RecordingSink::default());
-        let (events_tx, events_rx) = mpsc::channel(1);
-        let (copy_tx, copy_rx) = mpsc::channel(1);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(1, usize::MAX);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(1, usize::MAX);
         let (ack_tx, _ack_rx) = watch::channel(None);
         let (load_done_tx, _load_done_rx) = watch::channel(0u64);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -8150,7 +8331,7 @@ mod pipeline_tests {
         // The flag lives on the intake because that is the last place a copied
         // row can be told from a streamed one. It starts open, because an
         // attempt begins with its initial load either running or about to.
-        let (_tx, rx) = mpsc::channel(1);
+        let (_tx, rx) = pg2osync_core::event_channel(1, usize::MAX);
         let mut intake = LoadIntake::new(rx, None);
         assert!(intake.load_running);
         intake.took(&ChangeEvent::LoadFinished);
@@ -8170,7 +8351,7 @@ mod pipeline_tests {
 
     #[test]
     fn a_rate_limit_is_rebuilt_only_when_the_ceiling_actually_changed() {
-        let (_tx, rx) = mpsc::channel(1);
+        let (_tx, rx) = pg2osync_core::event_channel(1, usize::MAX);
         let mut intake = LoadIntake::new(rx, Some(10));
         // spend more than a second's worth, so the bucket is in debt
         intake
@@ -8418,6 +8599,7 @@ mod pipeline_tests {
             }],
             HashMap::new(),
             tracing::Span::none(),
+            None,
         ))
         .await
         .unwrap();
@@ -8437,6 +8619,7 @@ mod pipeline_tests {
             }],
             HashMap::new(),
             tracing::Span::none(),
+            None,
         ))
         .await
         .unwrap();
@@ -8638,6 +8821,7 @@ mod pipeline_tests {
             }],
             HashMap::new(),
             tracing::Span::none(),
+            None,
         ))
         .await
         .unwrap();
@@ -8656,6 +8840,7 @@ mod pipeline_tests {
             }],
             HashMap::new(),
             tracing::Span::none(),
+            None,
         ))
         .await
         .unwrap();

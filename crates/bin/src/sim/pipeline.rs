@@ -25,11 +25,20 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, watch};
 
 use crate::recovery::{PlanOutcome, RecoverySource};
 use crate::resnapshot::PageGuard;
 use crate::run::{AttemptEnd, StreamingSince};
+
+/// Some runs squeeze a queue, so that a sender waits for room.
+fn queue_bytes(world: &World) -> usize {
+    if world.rng().percent(30) {
+        2048
+    } else {
+        32 << 20
+    }
+}
 
 fn stream_id() -> StreamId {
     StreamId {
@@ -78,9 +87,9 @@ pub(crate) async fn copy_table(world: Arc<World>, page_limit: Option<Duration>) 
         return Ok(());
     };
     let state = StreamState::from_doc(&doc)?;
-    let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(1);
+    let (events_tx, events_rx) = pg2osync_core::event_channel(1, queue_bytes(&world));
     drop(events_tx);
-    let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(4);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, queue_bytes(&world));
     let (load_done_tx, load_done_rx) = watch::channel(0u64);
     let engine = crate::run::spawn_engine(
         events_rx,
@@ -198,7 +207,7 @@ impl Process {
             .as_ref()
             .and_then(|c| Lsn::from_position(&c.ordering))
             .map(|l| l.0);
-        let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(4);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(4, queue_bytes(&world));
         let (load_done_tx, load_done_rx) = watch::channel(0u64);
         let source = ModelSource {
             world: world.clone(),
@@ -265,7 +274,7 @@ impl Process {
         );
         *self.shared_state.lock().await = state;
 
-        let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(8);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(8, queue_bytes(&self.world));
         let engine = crate::run::spawn_engine(
             events_rx,
             copy_rx,
@@ -391,6 +400,13 @@ impl Process {
         let cfg = EngineConfig {
             batch_size: 1 + rng.n(20) as usize,
             write_concurrency: 1 + rng.n(4) as usize,
+            // some runs with a budget of bytes that a single row can exceed, so
+            // that a share which is never given back shows as a hang
+            batch_max_bytes: if rng.percent(30) {
+                1 + rng.n(200) as usize
+            } else {
+                EngineConfig::default().batch_max_bytes
+            },
             ..EngineConfig::default()
         };
         let (_, settings) = cfg.settings_channel();
@@ -455,7 +471,7 @@ fn renderer() -> PositionRenderer {
 /// of the range loop: rows a few at a time, each range behind a load mark.
 struct ModelSource {
     world: Arc<World>,
-    copy_tx: mpsc::Sender<ChangeEvent>,
+    copy_tx: pg2osync_core::EventSender,
     load_done: watch::Receiver<u64>,
     marks: MarkSequence,
     shared_state: Arc<Mutex<StreamState>>,

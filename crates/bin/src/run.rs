@@ -19,7 +19,7 @@ use pg2osync_source::reconnect::ReconnectPolicy;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::backfill::split_qualified;
 use crate::config::{AppConfig, ResolvedSecrets};
@@ -48,6 +48,8 @@ pub enum Mode {
 /// Channel depth between source and engine. Bounded channels are the whole
 /// backpressure mechanism: a slow sink must stall the source, not buffer.
 const EVENT_CHANNEL_DEPTH: usize = 10_000;
+/// And how many bytes of them, which is what bounds a backlog of wide rows.
+const EVENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Depth of the separate channel the initial load feeds.
 ///
@@ -56,6 +58,8 @@ const EVENT_CHANNEL_DEPTH: usize = 10_000;
 /// bulk batch still fills from one pull instead of one row at a time. Change
 /// events jump this queue regardless, so its depth costs the stream nothing.
 pub const COPY_CHANNEL_DEPTH: usize = 2_000;
+/// The same for the load.
+pub const COPY_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The streaming attempt's load channel, published for as long as the attempt
 /// lasts.
@@ -71,7 +75,7 @@ pub struct LoadChannel(Arc<std::sync::Mutex<Option<AttemptLoad>>>);
 /// What reading a table beside the running stream takes.
 #[derive(Clone)]
 struct AttemptLoad {
-    rows: mpsc::Sender<ChangeEvent>,
+    rows: pg2osync_core::EventSender,
     /// Which load marks are durably written, which is how a loader knows a
     /// chunk landed before it records having read it.
     done: watch::Receiver<u64>,
@@ -93,7 +97,7 @@ impl AttemptLoad {
 impl LoadChannel {
     fn open(
         &self,
-        rows: mpsc::Sender<ChangeEvent>,
+        rows: pg2osync_core::EventSender,
         done: watch::Receiver<u64>,
         marks: pg2osync_core::load::MarkSequence,
     ) {
@@ -2317,7 +2321,7 @@ struct PgLoadContext<'a> {
     tls: &'a pg2osync_source::tls::TlsSettings,
     children: &'a HashMap<(String, String), Vec<pg2osync_source::children::ChildSpec>>,
     aggregates: &'a HashMap<(String, String), Vec<pg2osync_core::aggregate::AggregateSpec>>,
-    copy_tx: mpsc::Sender<ChangeEvent>,
+    copy_tx: pg2osync_core::EventSender,
     stream_id: &'a StreamId,
     load_done_rx: watch::Receiver<u64>,
     marks: pg2osync_core::load::MarkSequence,
@@ -2482,8 +2486,9 @@ async fn attempt_postgres(
             .await?;
         }
         *shared_state.lock().await = poll_state;
-        let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
-        let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
+        let (events_tx, events_rx) =
+            pg2osync_core::event_channel(EVENT_CHANNEL_DEPTH, EVENT_QUEUE_BYTES);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(COPY_CHANNEL_DEPTH, COPY_QUEUE_BYTES);
         let (load_done_tx, mut load_done_rx) = watch::channel(0u64);
         let marks = pg2osync_core::load::MarkSequence::default();
         live.load
@@ -2739,8 +2744,9 @@ async fn attempt_postgres(
     let mut src_cfg = src_cfg.clone();
     src_cfg.version_base = version_base;
 
-    let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
-    let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
+    let (events_tx, events_rx) =
+        pg2osync_core::event_channel(EVENT_CHANNEL_DEPTH, EVENT_QUEUE_BYTES);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(COPY_CHANNEL_DEPTH, COPY_QUEUE_BYTES);
     let (load_done_tx, load_done_rx) = watch::channel(0u64);
     let load_sink = sink.clone();
     let load_stream_id = stream_id.clone();
@@ -4202,8 +4208,9 @@ async fn attempt_mysql(
     src_cfg.version_base = base;
     src_cfg.waiting_for_commit = Some(metrics.waiting_for_commit.clone());
 
-    let (events_tx, events_rx) = mpsc::channel::<ChangeEvent>(EVENT_CHANNEL_DEPTH);
-    let (copy_tx, copy_rx) = mpsc::channel::<ChangeEvent>(COPY_CHANNEL_DEPTH);
+    let (events_tx, events_rx) =
+        pg2osync_core::event_channel(EVENT_CHANNEL_DEPTH, EVENT_QUEUE_BYTES);
+    let (copy_tx, copy_rx) = pg2osync_core::event_channel(COPY_CHANNEL_DEPTH, COPY_QUEUE_BYTES);
     let (load_done_tx, load_done_rx) = watch::channel(0u64);
     let load_sink = sink.clone();
     let load_stream_id = stream_id.clone();
@@ -4972,8 +4979,8 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
 
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_engine(
-    events_rx: mpsc::Receiver<ChangeEvent>,
-    copy_rx: mpsc::Receiver<ChangeEvent>,
+    events_rx: pg2osync_core::EventReceiver,
+    copy_rx: pg2osync_core::EventReceiver,
     ctx: Arc<PipelineCtx>,
     stream_id: StreamId,
     render: PositionRenderer,
@@ -6826,8 +6833,8 @@ parent = "{element}"
             checkpoint_interval_ms: 100,
             ..pg2osync_engine::EngineConfig::default()
         };
-        let (events_tx, events_rx) = mpsc::channel(16);
-        let (copy_tx, copy_rx) = mpsc::channel(16);
+        let (events_tx, events_rx) = pg2osync_core::event_channel(16, EVENT_QUEUE_BYTES);
+        let (copy_tx, copy_rx) = pg2osync_core::event_channel(16, COPY_QUEUE_BYTES);
         let (ack_tx, _) = watch::channel(None);
         let (load_done_tx, mut load_done_rx) = watch::channel(0u64);
         let (_settings_tx, settings_rx) = cfg.settings_channel();

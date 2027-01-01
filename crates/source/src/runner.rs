@@ -212,6 +212,9 @@ fn silence_for(wal_sender_timeout: std::time::Duration) -> (Silence, Option<std:
 /// straight out.
 const PENDING_FLUSH_ROWS: usize = 5_000;
 
+/// Messages the replication client reads ahead of the runner.
+const REPLICATION_BUFFER_EVENTS: usize = 64;
+
 /// Approximate byte ceiling for rows held in `pending`, so wide rows flush
 /// before count alone allows gigabytes to accumulate in memory.
 const PENDING_FLUSH_BYTES: usize = 32 * 1024 * 1024;
@@ -343,7 +346,7 @@ impl WalSource {
     /// since the caller already holds one.
     pub async fn stream(
         &mut self,
-        tx: tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
         admin: Option<&tokio_postgres::Client>,
     ) -> Result<()> {
@@ -372,6 +375,9 @@ impl WalSource {
         ))
         .with_start_lsn(pgwire_replication::Lsn(start_lsn.0))
         .with_tls(crate::tls::replication_config(&self.cfg.tls));
+        // Counted, not weighed, and so kept short: the queue behind it is the one
+        // that holds a backlog, and that one is bounded by bytes.
+        repl_cfg = repl_cfg.with_buffer_size(REPLICATION_BUFFER_EVENTS);
         if self.cfg.durable.is_some() {
             // Never report start_lsn as flushed before the engine persists it.
             let initial_ack = feedback_lsn(start_lsn, self.cfg.durable.as_ref());
@@ -438,7 +444,7 @@ impl WalSource {
     pub async fn stream_from<C: ReplicationConnection>(
         &mut self,
         mut client: C,
-        tx: tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
         admin: Option<&tokio_postgres::Client>,
     ) -> Result<()> {
@@ -861,7 +867,7 @@ impl WalSource {
         pending: &mut crate::children::Pending,
         parent_toast_meta: &mut HashMap<(String, String), Vec<(usize, ToastRowMeta)>>,
         truncated_child_parents: &mut std::collections::BTreeSet<(String, String)>,
-        tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+        tx: &pg2osync_core::EventSender,
         txn_version: Option<u64>,
     ) -> Result<()> {
         let mut resolved = Vec::with_capacity(rel_ids.len());
@@ -1310,7 +1316,7 @@ async fn flush_toast_pending(
     toast_pending: &mut Vec<(pg2osync_core::event::RowChange, Option<ToastRowMeta>)>,
     toast_pending_bytes: &mut usize,
     admin: Option<&tokio_postgres::Client>,
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     toast_cache: &mut crate::children::ToastTableCache,
     txn_xid: Option<u32>,
     shutdown: &tokio::sync::watch::Receiver<bool>,
@@ -1504,7 +1510,7 @@ async fn flush_pending(
     pending: &mut crate::children::Pending,
     parent_toast_meta: &mut HashMap<(String, String), Vec<(usize, ToastRowMeta)>>,
     admin: &tokio_postgres::Client,
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     version: Option<u64>,
     key_types: &mut crate::children::ColumnTypeCache,
     toast_cache: &mut crate::children::ToastTableCache,
@@ -1816,7 +1822,7 @@ async fn refresh_all_parents(
     cfg: &WalSourceConfig,
     table: &(String, String),
     admin: &tokio_postgres::Client,
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     version: Option<u64>,
     key_types: &mut crate::children::ColumnTypeCache,
     toast_cache: &mut crate::children::ToastTableCache,
@@ -2018,7 +2024,7 @@ async fn resolve_through(
 }
 
 async fn send_change(
-    tx: &tokio::sync::mpsc::Sender<ChangeEvent>,
+    tx: &pg2osync_core::EventSender,
     change: pg2osync_core::event::RowChange,
 ) -> Result<()> {
     tx.send(ChangeEvent::Row(change))
@@ -2436,7 +2442,7 @@ mod tests {
         };
         let mut relations = relations;
         relations.insert(10, parent_rel);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (tx, mut rx) = pg2osync_core::event_channel(16, usize::MAX);
         let mut pending = crate::children::Pending::default();
         let mut parent_toast_meta = HashMap::new();
         let mut child_parents_truncated = std::collections::BTreeSet::new();
