@@ -75,7 +75,14 @@ os_rstatus() { curl -s -o /dev/null -w "%{http_code}" "$OS/$1/_doc/$2?routing=$3
 os_len()     { curl -s "$OS/$1/_doc/$2" | jqf "len(d.get('_source',{}).get('$3',[]))"; }
 pg()         { docker exec "$PG_CONTAINER" psql -U postgres -d sourcedb -qtAc "$1"; }
 refresh()    { curl -s -XPOST "$OS/_refresh" > /dev/null; }
-synced()     { curl -s "http://127.0.0.1:$((PORT_BASE + 31))/synced?refresh=true&timeout=10000" > /dev/null; refresh; }
+# a refused or timed out /synced fails the run: what follows it would read
+# whatever happens to be written by then
+synced() {
+  local answer
+  answer=$(curl -s -w ' %{http_code}' "http://127.0.0.1:$((PORT_BASE + 31))/synced?refresh=true&timeout=10000")
+  [ "${answer##* }" = 200 ] || bad "/synced did not answer 200: $answer"
+  refresh
+}
 
 start_sync() { sync_spawn "$CONFIG"; }
 stop_sync()  { sync_stop; }
@@ -1230,6 +1237,10 @@ publication = "${FSLOT}_pub"
 url = "$OS"
 flavor = "$TARGET_FLAVOR"
 
+[api]
+enabled = true
+bind = "127.0.0.1:$((PORT_BASE + 31))"
+
 [metrics]
 bind = "127.0.0.1:$((PORT_BASE + 21))"
 
@@ -1287,7 +1298,7 @@ for _ in $(seq 1 30); do
 done
 check "a new element arrives" "$(os_status e2e_fan fan-1-c)" "200"
 check "the kept element is still there" "$(os_status e2e_fan fan-1-a)" "200"
-synced 2> /dev/null || { sleep 2; refresh; }
+synced
 check "the dropped element's document is gone" "$(os_status e2e_fan fan-1-b)" "404"
 
 pg "DELETE FROM fan_probe WHERE id = 1;" > /dev/null
@@ -1311,6 +1322,10 @@ publication = "${BSLOT}_pub"
 [target]
 url = "$OS"
 flavor = "$TARGET_FLAVOR"
+
+[api]
+enabled = true
+bind = "127.0.0.1:$((PORT_BASE + 31))"
 
 [metrics]
 bind = "127.0.0.1:$((PORT_BASE + 22))"
@@ -1358,7 +1373,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 check "an update that moves the id writes the new document" "$(os_status e2e_bid globex-u1)" "200"
-synced 2> /dev/null || { sleep 2; refresh; }
+synced
 check "and removes the old one" "$(os_status e2e_bid acme-u1)" "404"
 pg "DELETE FROM bid_probe WHERE id = 1;" > /dev/null
 for _ in $(seq 1 30); do
@@ -3669,6 +3684,10 @@ publication = "${ESLOT}_pub"
 url = "$OS"
 flavor = "$TARGET_FLAVOR"
 
+[api]
+enabled = true
+bind = "127.0.0.1:$((PORT_BASE + 31))"
+
 [metrics]
 bind = "127.0.0.1:$((PORT_BASE + 39))"
 
@@ -3762,7 +3781,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 check "a member added to the list gains a document" "$(os_rstatus e2e_element link-9-3 note-3)" "200"
-synced 2> /dev/null || { sleep 2; refresh; }
+synced
 check "the member dropped from the list loses its document" "$(os_rstatus e2e_element link-9-2 note-2)" "404"
 check "and the member that stayed is untouched" "$(os_rstatus e2e_element link-9-1 note-1)" "200"
 refresh

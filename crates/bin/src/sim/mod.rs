@@ -487,6 +487,48 @@ async fn drive(world: &Arc<World>) {
         }
         stop = start(world, &mut processes);
     }
+    catch_up(world).await;
+    // A stop between a write and its checkpoint, which the last one of a
+    // stopping pipeline is. A clean stop with a target that answers leaves
+    // nothing to read again.
+    let before = world.pg.lock().unwrap().log.len();
+    for _ in 0..20 {
+        let mut pg = world.pg.lock().unwrap();
+        pg.transaction(world);
+        if pg.log.len() > before {
+            break;
+        }
+    }
+    let last = world.pg.lock().unwrap().log.last().map(|t| t.lsn);
+    let checkpointed = world.target.lock().unwrap().checkpointed();
+    if let Some(last) = last {
+        let written = async {
+            while !world.target.lock().unwrap().wrote(last) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        // a transaction can have nothing to write
+        let _ = tokio::time::timeout(Duration::from_secs(5), written).await;
+    }
+    stop_all(world, &stop, &mut processes).await;
+    {
+        let pg = world.pg.lock().unwrap();
+        let checkpoint = world.target.lock().unwrap().checkpointed();
+        // An older checkpoint can be from a server or a slot that is gone,
+        // which this slot need not be at.
+        if pg.slot_usable() && checkpoint != checkpointed && pg.confirmed != checkpoint {
+            world.violation(format!(
+                "stopped with the slot at {} and the checkpoint at {checkpoint}",
+                pg.confirmed
+            ));
+        }
+    }
+    let stop = start(world, &mut processes);
+    catch_up(world).await;
+    stop_all(world, &stop, &mut processes).await;
+}
+
+async fn catch_up(world: &Arc<World>) {
     let deadline = tokio::time::Instant::now() + DRAIN;
     loop {
         let loaded = world.loaded.load(std::sync::atomic::Ordering::Relaxed);
@@ -502,6 +544,13 @@ async fn drive(world: &Arc<World>) {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+async fn stop_all(
+    world: &Arc<World>,
+    stop: &tokio::sync::watch::Sender<bool>,
+    processes: &mut tokio::task::JoinSet<()>,
+) {
     let _ = stop.send(true);
     let stopped = tokio::time::timeout(DRAIN, async {
         while let Some(ended) = processes.join_next().await {

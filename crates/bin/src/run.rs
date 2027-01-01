@@ -2872,12 +2872,13 @@ async fn attempt_postgres(
         Ok::<(), anyhow::Error>(())
     };
 
+    let (connected_tx, mut connected_rx) = watch::channel(false);
+    let mut wal_cfg = src_cfg.clone();
+    wal_cfg.expected_read_server = Some(expected_read_server.clone());
+    wal_cfg.on_connected = Some(connected_tx);
+    let mut source = WalSource::new(wal_cfg);
+    let mut connection = None;
     let stream = async {
-        let (connected_tx, mut connected_rx) = watch::channel(false);
-        let mut wal_cfg = src_cfg.clone();
-        wal_cfg.expected_read_server = Some(expected_read_server.clone());
-        wal_cfg.on_connected = Some(connected_tx);
-        let mut source = WalSource::new(wal_cfg);
         let stream_closed = events_tx.clone();
         let watch_connected = async {
             if connected_rx.wait_for(|ready| *ready).await.is_ok() {
@@ -2887,7 +2888,7 @@ async fn attempt_postgres(
         };
         let res = tokio::select! {
             biased;
-            res = source.stream(events_tx, shutdown_rx.clone(), Some(admin)) => res,
+            res = source.stream(&mut connection, events_tx, shutdown_rx.clone(), Some(admin)) => res,
             _ = stream_closed.closed() => Ok(()),
             _ = watch_connected => Ok(()),
         };
@@ -2913,6 +2914,25 @@ async fn attempt_postgres(
             );
             tracing::error!(target: "pg2osync::engine", "engine stopped: {e}");
             return Err(anyhow::Error::from(e).context("engine stopped"));
+        }
+    }
+    if let Some(mut connection) = connection {
+        // A stop that halted, or lost its lease, confirms nothing more. The
+        // stream can find the engine gone before it sees the signal.
+        let clean = *shutdown_rx.borrow()
+            && lease
+                .as_ref()
+                .is_none_or(|l| l.status() == crate::lease::LeaseStatus::Held)
+            && result.as_ref().err().is_none_or(|e| {
+                matches!(
+                    e.downcast_ref::<pg2osync_source::SourceError>(),
+                    Some(pg2osync_source::SourceError::ChannelClosed)
+                )
+            });
+        if clean {
+            source.finish(&mut connection, Some(admin)).await;
+        } else {
+            pg2osync_source::runner::ReplicationConnection::close(&mut connection).await;
         }
     }
     if let Err(e) = result {

@@ -102,6 +102,14 @@ pub struct WalSourceConfig {
     pub on_connected: Option<tokio::sync::watch::Sender<bool>>,
 }
 
+/// A standby status is a few bytes, and what it confirms the server need not
+/// keep or send again.
+const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// What a stop may add while the server takes the last confirmation, well
+/// inside the 30 seconds a container is given to end.
+const FINISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONFIRM_ASKED_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// The LSN a standby status may report for a stream that has read to `wal_end`.
 ///
 /// Fails closed: a durable position that is missing or does not decode to an
@@ -157,6 +165,9 @@ impl ReplicationConnection for pgwire_replication::ReplicationClient {
 
 pub struct WalSource {
     cfg: WalSourceConfig,
+    /// The furthest position this stream has read, which no confirmation may
+    /// pass.
+    received: Lsn,
     /// Tables seen in the stream that nothing maps, so the warning is said once
     /// rather than per row.
     unmapped: std::collections::HashSet<(String, String)>,
@@ -223,6 +234,7 @@ impl WalSource {
     pub fn new(cfg: WalSourceConfig) -> Self {
         Self {
             cfg,
+            received: Lsn(0),
             unmapped: std::collections::HashSet::new(),
             transactions: None,
             silence: None,
@@ -344,8 +356,12 @@ impl WalSource {
     /// and for the child re-fetch queries. The replication connection cannot
     /// run them, which is unavoidable; a third connection of our own was not,
     /// since the caller already holds one.
+    ///
+    /// The connection is left in `held` when this returns, whatever the reason:
+    /// after a clean stop [`Self::finish`] still has a position to report on it.
     pub async fn stream(
         &mut self,
+        held: &mut Option<pgwire_replication::ReplicationClient>,
         tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
         admin: Option<&tokio_postgres::Client>,
@@ -375,6 +391,8 @@ impl WalSource {
         ))
         .with_start_lsn(pgwire_replication::Lsn(start_lsn.0))
         .with_tls(crate::tls::replication_config(&self.cfg.tls));
+        // How long a confirmed position may wait before it is sent.
+        repl_cfg = repl_cfg.with_status_interval(STATUS_INTERVAL);
         // Counted, not weighed, and so kept short: the queue behind it is the one
         // that holds a backlog, and that one is bounded by bytes.
         repl_cfg = repl_cfg.with_buffer_size(REPLICATION_BUFFER_EVENTS);
@@ -437,13 +455,54 @@ impl WalSource {
             return Ok(());
         }
 
+        let client = held.insert(client);
         self.stream_from(client, tx, shutdown, admin).await
+    }
+
+    /// Report the last durable position to the server and close. For a clean
+    /// stop only, once the engine has ended: its last checkpoint is written
+    /// after the stream stops reading, and a slot left behind it delivers the
+    /// same changes again at the next start.
+    ///
+    /// With `admin` the slot is asked whether it took the position. Closing
+    /// without that answer could lose the report on its way.
+    pub async fn finish<C: ReplicationConnection>(
+        &self,
+        client: &mut C,
+        admin: Option<&tokio_postgres::Client>,
+    ) {
+        let position = feedback_lsn(self.received, self.cfg.durable.as_ref());
+        client.confirm(pgwire_replication::Lsn(position.0));
+        if let Some(admin) = admin {
+            let taken = async {
+                loop {
+                    let confirmed =
+                        catalog::confirmed_flush_lsn(admin, &self.cfg.slot_name).await?;
+                    if confirmed.is_none_or(|confirmed| confirmed >= position) {
+                        return Ok::<(), SourceError>(());
+                    }
+                    tokio::time::sleep(CONFIRM_ASKED_EVERY).await;
+                }
+            };
+            let failed = match tokio::time::timeout(FINISH_LIMIT, taken).await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some(format!("no answer within {}s", FINISH_LIMIT.as_secs())),
+            };
+            if let Some(why) = failed {
+                tracing::warn!(target: "pg2osync::source",
+                    "slot {:?} was not moved to {position} before closing ({why}); \
+                     the next start reads those changes again",
+                    self.cfg.slot_name);
+            }
+        }
+        client.close().await;
     }
 
     /// Stream from a connection whose replication has already started.
     pub async fn stream_from<C: ReplicationConnection>(
         &mut self,
-        mut client: C,
+        client: &mut C,
         tx: pg2osync_core::EventSender,
         shutdown: tokio::sync::watch::Receiver<bool>,
         admin: Option<&tokio_postgres::Client>,
@@ -493,14 +552,22 @@ impl WalSource {
             ));
         }
         tracing::info!(target: "pg2osync::source", "stream loop starting");
+        let mut durable = self.cfg.durable.clone();
 
         loop {
             let ev = tokio::select! {
                 biased;
                 _ = wait_shutdown(&shutdown) => {
                     tracing::info!(target: "pg2osync::source", "shutdown requested");
-                    client.close().await;
                     return Ok(());
+                }
+                () = advanced(&mut durable) => {
+                    // A keepalive usually comes before the checkpoint of what
+                    // it followed is written, and under steady load none comes.
+                    client.confirm(pgwire_replication::Lsn(
+                        feedback_lsn(self.received, self.cfg.durable.as_ref()).0,
+                    ));
+                    continue;
                 }
                 () = outlasted(self.silence) => {
                     self.check_silent(server).await?;
@@ -548,7 +615,6 @@ impl WalSource {
                             () = tx.closed() => return Err(SourceError::ChannelClosed),
                         };
                         if !visible {
-                            client.close().await;
                             return Ok(());
                         }
                     }
@@ -586,7 +652,6 @@ impl WalSource {
                     )
                     .await?
                     {
-                        client.close().await;
                         return Ok(());
                     }
                     // Everything held for this transaction resolves here, before
@@ -607,7 +672,6 @@ impl WalSource {
                         )
                         .await?
                         {
-                            client.close().await;
                             return Ok(());
                         }
                         for parent in std::mem::take(&mut truncated_child_parents) {
@@ -624,7 +688,6 @@ impl WalSource {
                             )
                             .await?
                             {
-                                client.close().await;
                                 return Ok(());
                             }
                         }
@@ -635,6 +698,7 @@ impl WalSource {
                     in_transaction = false;
                     txn_version = None;
                     txn_xid = None;
+                    self.received = self.received.max(to_core_lsn(end_lsn));
                     // end_lsn, not the commit record's own position: this is
                     // what pg_current_wal_lsn() reports after the commit, so a
                     // caller waiting for its own write compares like with like.
@@ -733,7 +797,6 @@ impl WalSource {
                             )
                             .await?
                             {
-                                client.close().await;
                                 return Ok(());
                             }
                             self.handle_truncate(
@@ -801,7 +864,6 @@ impl WalSource {
                                 )
                                 .await?
                             {
-                                client.close().await;
                                 return Ok(());
                             }
                             // A transaction large enough to matter is resolved in
@@ -825,7 +887,6 @@ impl WalSource {
                                 )
                                 .await?
                             {
-                                client.close().await;
                                 return Ok(());
                             }
                         }
@@ -849,6 +910,7 @@ impl WalSource {
                     .map_err(|_| SourceError::ChannelClosed)?;
                 }
                 ReplicationEvent::KeepAlive { wal_end, .. } => {
+                    self.received = self.received.max(to_core_lsn(wal_end));
                     // A keepalive means the server has sent everything up to
                     // wal_end. Publishing it advances the position on an idle
                     // database, which is what lets a caller wait for its own
@@ -1517,6 +1579,18 @@ async fn wal_sender_timeout(admin: &tokio_postgres::Client) -> Result<std::time:
         Ok(std::time::Duration::from_millis(millis.max(0) as u64))
     })
     .await
+}
+
+/// The next advance of the durable position.
+async fn advanced(
+    durable: &mut Option<tokio::sync::watch::Receiver<Option<pg2osync_core::Position>>>,
+) {
+    if let Some(durable) = durable
+        && durable.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 async fn wait_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) {
