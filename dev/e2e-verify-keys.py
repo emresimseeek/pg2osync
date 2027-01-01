@@ -59,6 +59,17 @@ TYPES = [
     ("domain", "posint", "{g}", True),
     ("bytea_domain", "hash", "decode(md5('h' || {g}), 'hex')", False),
     ("bool", "bool", "{g} = 1", False),
+    # the load and the stream once wrote these two ways
+    ("booldomain", "flag", "{g} = 1", False),
+    ("inet_domain", "addr", "('10.0.1.' || {g})::inet", False),
+    ("char_domain", "code", "'d' || {g}", False),
+]
+# two rows are all a boolean key has
+BOOLS = ("bool", "flag")
+# name, column type, the key of row {g}, and the id the load once gave it
+OLD_FORMS = [
+    ("vk_oldform_inet", "inet", "('10.0.2.' || {g})::inet", "10.0.2.{g}/32"),
+    ("vk_oldform_char", "char(8)", "'o' || {g}", "o{g}"),
 ]
 MAPPINGS = ["dynamic", "keyword", "lower", "short", "text", "float", "nokey"]
 
@@ -219,25 +230,31 @@ def main():
         f"postgres://postgres:postgres@localhost:{PG_PORT}/sourcedb")
     open(LOG, "w").close()
     all_tables = list(tables())
-    names = [name for name, *_ in all_tables]
+    names = [name for name, *_ in all_tables] + [name for name, *_ in OLD_FORMS]
 
     pg(f"""SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
            WHERE slot_name = '{SLOT}' AND NOT active;
            DROP PUBLICATION IF EXISTS {SLOT}_pub;
            {"".join(f"DROP TABLE IF EXISTS {n};" for n in names)}
-           DROP TYPE IF EXISTS mood; DROP DOMAIN IF EXISTS posint; DROP DOMAIN IF EXISTS hash;
+           DROP TYPE IF EXISTS mood; DROP DOMAIN IF EXISTS posint, hash, flag, addr, code;
            DROP COLLATION IF EXISTS ci;
            CREATE TYPE mood AS ENUM ({", ".join(f"'m{i:02d}'" for i in range(100))});
            CREATE DOMAIN posint AS int CHECK (VALUE > 0);
            CREATE DOMAIN hash AS bytea;
+           CREATE DOMAIN flag AS bool;
+           CREATE DOMAIN addr AS inet;
+           CREATE DOMAIN code AS char(8);
            CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);""")
     for name, column, key, mapping in all_tables:
         if column is None:
             pg(f"""CREATE TABLE {name}(a int, b text, v text, PRIMARY KEY (a, b));
                    INSERT INTO {name} SELECT g, 'B ' || g, 'v' || g FROM generate_series(1, {ROWS}) g;""")
             continue
-        rows = [1, 2] if column == "bool" else list(range(1, ROWS + 1))
+        rows = [1, 2] if column in BOOLS else list(range(1, ROWS + 1))
         values = ", ".join(f"({key.format(g=g)}, 'v{g}')" for g in rows)
+        pg(f"CREATE TABLE {name}(k {column} PRIMARY KEY, v text); INSERT INTO {name} VALUES {values};")
+    for name, column, key, _ in OLD_FORMS:
+        values = ", ".join(f"({key.format(g=g)}, 'v{g}')" for g in range(1, ROWS + 1))
         pg(f"CREATE TABLE {name}(k {column} PRIMARY KEY, v text); INSERT INTO {name} VALUES {values};")
     pg(f"CREATE PUBLICATION {SLOT}_pub FOR TABLE {', '.join(names)};")
 
@@ -245,6 +262,9 @@ def main():
     for name, _, _, mapping in all_tables:
         http("DELETE", name)
         http("PUT", name, index_body(mapping))
+    for name, *_ in OLD_FORMS:
+        http("DELETE", name)
+        http("PUT", name, index_body("keyword"))
 
     workdir = tempfile.mkdtemp(prefix="pg2osync-e2e-keys.")
     path = os.path.join(workdir, "keys.toml")
@@ -255,13 +275,14 @@ def main():
     try:
         def loaded():
             found = documents(names)
-            return all(len(found[n]) >= (2 if n.startswith("vk_bool_") else ROWS) for n in names)
+            return all(len(found[n]) >= (2 if n.startswith(("vk_bool_", "vk_booldomain_")) else ROWS)
+                       for n in names)
         wait_for("the load", loaded, pipeline, 900)
         # half the documents come from the stream and half from the load, and
         # one more row per table leaves a document to put back once it is gone
         for name, column, key, _ in all_tables:
             pg(f"UPDATE {name} SET v = v || '+' WHERE v IN ('v1', 'v3', 'v5');")
-            if column not in (None, "bool"):
+            if column not in (None, *BOOLS):
                 pg(f"INSERT INTO {name} VALUES ({key.format(g=GHOST)}, 'ghost');")
         wait_for("the changes", confirmed(), pipeline, 900)
         with_ghosts = documents(names)
@@ -271,6 +292,13 @@ def main():
     finally:
         pipeline.stop()
 
+    # what an earlier load left behind: a second document of a row, under the
+    # id the load gave it then
+    for name, _, _, old in OLD_FORMS:
+        for g in (1, 2):
+            doc_id = old.format(g=g)
+            http("PUT", f"{name}/_doc/{urllib.parse.quote(doc_id, safe='')}?refresh=true",
+                 {"k": doc_id, "v": f"v{g}"})
     before = documents(names)
     ghosts = {
         name: next(((doc_id, doc) for doc_id, doc in with_ghosts[name].items()
@@ -288,12 +316,17 @@ def main():
                 gone = sorted(set(before[name]) - set(after[name]))
                 fail(f"pass {nth} touched {name}: {len(moved)} changes, deleted {gone[:3]}")
         before = after
+        # the two passes above show them neither deleted nor written
+        for name, *_ in OLD_FORMS:
+            unjudged = (report["totals"].get(name) or {}).get("unjudged", 0)
+            if unjudged != 2:
+                fail(f"pass {nth}: {name} has two documents under an old id, unjudged {unjudged}")
     skipped = report["not_compared"]
 
     print("== one document lost, one changed and one without a row in every index")
     time.sleep(3)
     faults = {}
-    for name in names:
+    for name, *_ in all_tables:
         ids = sorted(before[name])
         if len(ids) < 2:
             continue
@@ -327,6 +360,10 @@ def main():
             fail(f"{name}: a new document {doc_id!r}")
         if ghost and ghost in after[name] and not (unjudged or "without a row" in left_out or left_out.startswith("its")):
             fail(f"{name}: the document without a row {ghost!r} stays, and nothing says why")
+
+    for name, *_ in OLD_FORMS:
+        if after[name] != before[name]:
+            fail(f"{name}: a document under an old id was deleted or written")
 
     print("not compared:")
     for name, why in sorted(report["not_compared"].items()):
