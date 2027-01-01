@@ -251,6 +251,36 @@ own: the reader is mid-`COPY` and cannot answer it. Index the second level's for
 well, and give it `REPLICA IDENTITY FULL` like the first; see
 [operations](../operations.md#nested-children-and-replica-identity).
 
+## Timestamps
+
+A `timestamp` or `timestamptz` value is sent as PostgreSQL writes it:
+`2025-04-08 00:00:01.5+00`, with a space, and with the offset only for
+`timestamptz`. A field mapped `date` refuses that form under its default format,
+which wants a `T`, and every such document is a permanent rejection. Without a
+mapping the field becomes `text`: nothing fails, but range queries and date
+histograms do not work on it. For a `date` field, convert the column with the
+[`date`](../configuration.md#transforms) transform:
+
+```toml
+[sync.orders.transform]
+created_at = { op = "date", from = "%Y-%m-%d %H:%M:%S%.f%#z" }   # timestamptz
+shipped_at = { op = "date", from = "%Y-%m-%d %H:%M:%S%.f" }      # timestamp
+```
+
+Both keep the fraction of a second: `2025-04-08T00:00:01.500+00:00` and
+`2025-04-08T00:00:01.500`. The first reads every offset PostgreSQL writes in whole
+minutes. A `date` column needs no transform.
+
+Some values neither format reads: `infinity` and `-infinity`, years BC, years
+past 9999, and an offset with seconds (`+01:56:52`), which a named time zone has
+for dates before it adopted standard time. Such a value is sent as it is and
+counted in `pg2osync_transform_unconverted_total`; the `date` field then refuses
+the document, and `on_permanent_rejection` decides whether the pipeline halts
+(the default) or sets it aside.
+
+Add the transform before the first load. An index that already holds the other
+form has to be rebuilt to change it.
+
 ## Truncates and deletes
 
 `TRUNCATE` on a synced table clears the target index. It is ordered against

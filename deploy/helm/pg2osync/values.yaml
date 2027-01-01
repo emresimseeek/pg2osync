@@ -40,10 +40,11 @@ config:
   #    exclude_columns: ["password_hash"]
   #    transform:
   #      email: redact
+  #      # a timestamptz for a field mapped `date`; the database writes a space
+  #      created_at: { op: date, from: "%Y-%m-%d %H:%M:%S%.f%#z" }
 
-# Raw TOML appended to the rendered config. Use it for constructs the values
-# tree cannot express, such as repeated [[sync.x.children]] blocks and the
-# [[sync.x.children.children]] blocks nested inside them.
+# Raw TOML appended to the rendered config, for what is easier to write as TOML,
+# such as [[sync.x.children]] blocks. Do not set the same key here and above.
 extraConfig: ""
 
 # Several source databases in one process. Each entry is a whole config tree,

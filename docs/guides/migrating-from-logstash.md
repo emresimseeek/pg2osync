@@ -32,7 +32,7 @@ own section is where the caveats live.
 | `mutate { split => … }` — a string into an array | the [`split`](../configuration.md#transforms) transform |
 | the `split` filter — one event into many | [`fan_out`](../configuration.md#fan-out), which also diffs the array, so an element that leaves takes its document with it |
 | `json` filter | the [`json`](../configuration.md#transforms) transform |
-| `date` filter | the [`date`](../configuration.md#transforms) transform: a `strptime` format into ISO 8601. It converts the column in place; there is no `@timestamp` to promote it to |
+| `date` filter | the [`date`](../configuration.md#transforms) transform: a `strptime` format into ISO 8601. It converts the column in place; there is no `@timestamp` to promote it to. A `timestamp` or `DATETIME` column needs it too when the index maps it as `date`: [PostgreSQL](../sources/postgresql.md#timestamps), [MySQL](../sources/mysql.md#timestamps) |
 | `translate` filter | the [`lookup`](../configuration.md#transforms) transform, with `default` for a miss |
 | `fingerprint` filter | [`hash`](../configuration.md#transforms) when nobody needs the value back, [`pseudonym`](../configuration.md#pseudonym) when joins have to survive |
 | `mutate { replace => "***" }` over a secret | the [`redact`](../configuration.md#transforms) transform |
@@ -57,7 +57,7 @@ A Logstash pipeline keeping a `users` index warm:
 input {
   jdbc {
     jdbc_connection_string => "jdbc:postgresql://db-host/appdb"
-    statement => "SELECT id, usr_nm, email, prefs, tenant_id, status
+    statement => "SELECT id, usr_nm, email, prefs, tenant_id, status, updated_at
                     FROM users
                    WHERE updated_at > :sql_last_value"
     use_column_value => true
@@ -101,6 +101,9 @@ routing = "tenant_id"
 [sync.users.transform]
 prefs = "json"
 email = "hash"
+# jdbc turned the column into a date by itself; the database writes a space where
+# a `date` field wants a `T`
+updated_at = { op = "date", from = "%Y-%m-%d %H:%M:%S%.f%#z" }
 
 [sync.users.fields]
 usr_nm = "username"

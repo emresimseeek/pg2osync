@@ -2463,6 +2463,31 @@ table = "public.users"
 "#;
 
     /// A PostgreSQL target, which needs the DDL of the table it writes.
+    /// `dev/chart-config.sh` renders the Helm chart with every table-valued key and
+    /// hands the file here: what the chart writes is what the loader reads.
+    #[test]
+    #[ignore = "needs the file dev/chart-config.sh renders"]
+    fn the_config_the_chart_renders_is_read() {
+        let path = std::env::var("PG2OSYNC_CHART_CONFIG").expect("PG2OSYNC_CHART_CONFIG");
+        let cfg = AppConfig::load(Path::new(&path)).unwrap();
+        let users = &cfg.sync["users"];
+        let date = users.transform["created_at"].parse().unwrap();
+        assert!(matches!(date, TransformOp::Date { .. }), "{date:?}");
+        assert_eq!(users.transform.len(), 5);
+        assert_eq!(users.fields["full name"], "name");
+        assert_eq!(
+            users.constants["note"],
+            Constant::Str("a \"quoted\" \\ <b> & ü".into())
+        );
+        assert_eq!(users.constants["version"], Constant::Int(3));
+        let orders = &cfg.sync["orders"];
+        assert_eq!(orders.children[0].children[0].table, "public.item_notes");
+        assert_eq!(orders.children[0].fields["sku"], "code");
+        assert_eq!(orders.aggregates[0].op, "count");
+        assert_eq!(cfg.sync["lines"].fan_out.as_ref().unwrap().field, "items");
+        assert_eq!(cfg.sync["answers"].join.as_ref().unwrap().name, "answer");
+    }
+
     #[test]
     fn only_polling_reads_through_row_level_security_policies() {
         let logical = parse(MINIMAL).unwrap().source;

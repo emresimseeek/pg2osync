@@ -82,6 +82,36 @@ Validate `targetCa` and return the mounted PEM path, or empty when unset.
 {{- end -}}
 
 {{/*
+One value as TOML, on one line. JSON spells strings, numbers and booleans the way
+TOML does, but not tables: a map becomes an inline table, and a list is walked
+because it may hold maps. TOML has no null, so a key without a value is left out.
+*/}}
+{{- define "pg2osync.tomlValue" -}}
+{{- if kindIs "map" . -}}
+{{- $pairs := list -}}
+{{- range $k, $v := . -}}
+{{- if not (kindIs "invalid" $v) -}}
+{{- $pairs = append $pairs (printf "%s = %s" (include "pg2osync.tomlKey" $k) (include "pg2osync.tomlValue" $v)) -}}
+{{- end -}}
+{{- end -}}
+{{- if $pairs -}}{ {{ join ", " $pairs }} }{{- else -}}{}{{- end -}}
+{{- else if kindIs "slice" . -}}
+{{- $items := list -}}
+{{- range . -}}
+{{- $items = append $items (include "pg2osync.tomlValue" .) -}}
+{{- end -}}
+[{{ join "," $items }}]
+{{- else -}}
+{{- toJson . -}}
+{{- end -}}
+{{- end -}}
+
+{{/* A key, quoted where TOML would not take it bare: a dot would nest it. */}}
+{{- define "pg2osync.tomlKey" -}}
+{{- if regexMatch "^[A-Za-z0-9_-]+$" . -}}{{ . }}{{- else -}}{{ toJson . }}{{- end -}}
+{{- end -}}
+
+{{/*
 Render one config tree as TOML. Helm has no toToml, so tables are emitted
 explicitly: [source], [target], [engine], [verify], [metrics], [api], [log] and one
 [sync.<key>] per table. Anything else belongs in that tree's extraConfig.
@@ -110,7 +140,7 @@ overrides without emitting that key into TOML.
 {{- with index $tree $section }}
 [{{ $section }}]
 {{- range $k, $v := . }}
-{{ $k }} = {{ toJson $v }}
+{{ include "pg2osync.tomlKey" $k }} = {{ include "pg2osync.tomlValue" $v }}
 {{- end }}
 {{- if and (eq $section "target") $inject (not (hasKey . "sslrootcert")) }}
 sslrootcert = {{ toJson $targetCaPath }}
@@ -120,15 +150,15 @@ sslrootcert = {{ toJson $targetCaPath }}
 {{- range $key, $table := (index $tree "sync") }}
 [sync.{{ $key }}]
 {{- range $k, $v := $table }}
-{{- if ne $k "transform" }}
-{{ $k }} = {{ toJson $v }}
+{{- if and (ne $k "transform") (not (kindIs "invalid" $v)) }}
+{{ include "pg2osync.tomlKey" $k }} = {{ include "pg2osync.tomlValue" $v }}
 {{- end }}
 {{- end }}
 {{- with $table.transform }}
 
 [sync.{{ $key }}.transform]
 {{- range $col, $op := . }}
-{{ $col }} = {{ toJson $op }}
+{{ include "pg2osync.tomlKey" $col }} = {{ include "pg2osync.tomlValue" $op }}
 {{- end }}
 {{- end }}
 {{ end }}
