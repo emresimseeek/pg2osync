@@ -592,6 +592,7 @@ pub async fn refetch_parents(
     pk_column: &str,
     keys: &[Value],
     key_types: &mut ColumnTypeCache,
+    publication: &str,
 ) -> Result<HashMap<String, Value>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
@@ -599,7 +600,10 @@ pub async fn refetch_parents(
     let quoted_pk = format!("t.{}", pg_quote_ident(pk_column));
     let array_type = array_type_of(client, key_types, schema, table, pk_column).await?;
     let (_, param) = any_predicate(&quoted_pk, keys, Some(&array_type));
-    let columns = table_columns(client, schema, table).await?;
+    let mut columns = table_columns(client, schema, table).await?;
+    let left_out =
+        crate::catalog::left_out_columns(client, schema, table, Some(publication)).await?;
+    columns.retain(|(name, _)| !left_out.contains(name));
     let sql = format!(
         "SELECT pg2osync_asked.pg2osync_ord, {} FROM {}.{} t {}",
         row_select(&columns),

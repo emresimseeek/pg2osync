@@ -1569,7 +1569,13 @@ async fn flush_pending(
                 if !missing.is_empty() {
                     let pk_column = cfg.parent_pk_column(&table.0, &table.1);
                     let found = crate::children::refetch_parents(
-                        admin, &table.0, &table.1, &pk_column, &missing, key_types,
+                        admin,
+                        &table.0,
+                        &table.1,
+                        &pk_column,
+                        &missing,
+                        key_types,
+                        &cfg.publication,
                     )
                     .await?;
                     for key in missing {
@@ -1772,7 +1778,13 @@ async fn flush_pending(
             let refetch_res: Result<()> = async {
                 let pk_column = cfg.parent_pk_column(&table.0, &table.1);
                 let found = crate::children::refetch_parents(
-                    admin, &table.0, &table.1, &pk_column, &missing, key_types,
+                    admin,
+                    &table.0,
+                    &table.1,
+                    &pk_column,
+                    &missing,
+                    key_types,
+                    &cfg.publication,
                 )
                 .await?;
                 for key in missing {

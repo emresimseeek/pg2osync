@@ -564,7 +564,8 @@ async fn postgres(
     .await
     .context("cannot connect to source PostgreSQL")?;
     let mut children = run::child_specs_for(cfg)?;
-    run::resolve_child_order(&mut children, &admin).await?;
+    run::resolve_child_order(&mut children, &admin, cfg.source.carried_by()).await?;
+    run::check_generated_columns(cfg, &admin).await?;
     let aggregates = run::aggregate_specs_for(cfg)?;
     crate::backfill::run_guarded(
         cfg,

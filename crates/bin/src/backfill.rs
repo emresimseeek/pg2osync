@@ -560,7 +560,14 @@ pub(crate) async fn run_guarded(
             .get(&(schema.to_string(), table.to_string()))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let cols = load_columns(admin, &tbl.table, child_specs, agg_specs).await?;
+        let cols = load_columns(
+            admin,
+            &tbl.table,
+            child_specs,
+            agg_specs,
+            cfg.source.carried_by(),
+        )
+        .await?;
         // The column list is pinned here and reused for every range. A column
         // added mid-load would otherwise leave earlier ranges shaped one way
         // and later ranges another, and no WAL event repairs that: ADD COLUMN
@@ -746,8 +753,13 @@ pub(crate) async fn load_columns(
     qualified: &str,
     child_specs: &[ChildSpec],
     agg_specs: &[AggregateSpec],
+    publication: Option<&str>,
 ) -> Result<Vec<ColMeta>> {
     let mut cols = columns_of(admin, qualified).await?;
+    let (schema, table) = split_qualified(qualified);
+    let left_out =
+        pg2osync_source::catalog::left_out_columns(admin, schema, table, publication).await?;
+    cols.retain(|c| !left_out.contains(&c.name));
     for child in child_specs {
         // shadowing a real column would produce a document that quietly
         // disagrees with the row it came from

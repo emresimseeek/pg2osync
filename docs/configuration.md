@@ -236,6 +236,25 @@ keeps the old one until the index is rebuilt (see
 [Rebuilding an index](#rebuilding-an-index)). `validate` refuses a `columns`
 list naming a column that no longer exists.
 
+### Generated columns
+
+A document holds the generated columns the replication stream carries, so that
+the first load, the stream and `verify` give a row the same one:
+
+| Source | `STORED` | `VIRTUAL` (PostgreSQL 18) |
+|---|---|---|
+| PostgreSQL 18, publication with `publish_generated_columns = 'stored'` | in the document | left out |
+| PostgreSQL 18 without it, or 17 and older | left out | — |
+| poll mode, MySQL, MariaDB | in the document | in the document |
+
+A column left out is named in a warning at start. A section that names one, in
+`id`, `index`, `primary_key`, `routing`, `where`, `fan_out`, `join`, `columns`,
+`transform`, a child or an aggregate, is refused by `validate` and at start, and
+so is a table whose primary key is one. Where the field is needed, use
+PostgreSQL 18 with a stored column, or a [transform](#transforms) of the column
+it is made from. A document loaded by an earlier version still has the field
+until its row changes; `pg2osync resnapshot` or a `verify` pass removes it.
+
 ### Document ids
 
 By default a document's `_id` is its row's primary key, exactly as it always

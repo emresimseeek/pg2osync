@@ -1854,7 +1854,7 @@ async fn run_postgres(
             .context("cannot connect to source PostgreSQL")?;
 
             let mut children = child_specs_for(&cfg)?;
-            resolve_child_order(&mut children, &admin).await?;
+            resolve_child_order(&mut children, &admin, cfg.source.carried_by()).await?;
             let aggregates = aggregate_specs_for(&cfg)?;
             let admitted = watched_tables(&cfg);
             let key_columns = if polling {
@@ -1881,6 +1881,7 @@ async fn run_postgres(
                 pg2osync_source::catalog::check_wal_level(&admin).await?;
                 warn_on_child_replica_identity(&cfg, &admin).await?;
                 check_derived_identity_requirements(&cfg, &admin).await?;
+                check_generated_columns(&cfg, &admin).await?;
                 pg2osync_source::catalog::check_row_security(&admin, &admitted).await?;
             } else {
                 warn_on_row_security(&admin, &admitted).await?;
@@ -3070,10 +3071,152 @@ fn poll_config(
 pub async fn resolve_child_order(
     children: &mut HashMap<(String, String), Vec<pg2osync_source::children::ChildSpec>>,
     admin: &tokio_postgres::Client,
+    publication: Option<&str>,
 ) -> Result<()> {
     for specs in children.values_mut() {
         for spec in specs.iter_mut() {
             pg2osync_source::children::resolve_order(spec, admin).await?;
+            leave_out_generated(spec, admin, publication).await?;
+            for grand in &mut spec.children {
+                leave_out_generated(grand, admin, publication).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A child read whole leaves out what the stream does not carry, as the row of
+/// a section does.
+async fn leave_out_generated(
+    spec: &mut pg2osync_source::children::ChildSpec,
+    admin: &tokio_postgres::Client,
+    publication: Option<&str>,
+) -> Result<()> {
+    if spec.columns.is_none() {
+        let left_out = pg2osync_source::catalog::left_out_columns(
+            admin,
+            &spec.schema,
+            &spec.table,
+            publication,
+        )
+        .await?;
+        spec.exclude_columns.extend(left_out);
+    }
+    Ok(())
+}
+
+/// Refuses a configuration that names a column no document holds, and says
+/// which columns are left out.
+pub(crate) async fn check_generated_columns(
+    cfg: &AppConfig,
+    admin: &tokio_postgres::Client,
+) -> Result<()> {
+    let publication = cfg.source.carried_by();
+    let left_out = async |qualified: &str| {
+        let (schema, table) = split_qualified(qualified);
+        pg2osync_source::catalog::left_out_columns(admin, schema, table, publication).await
+    };
+    let refuse = |qualified: &str, left_out: &[String], named: &[(&str, String)]| -> Result<()> {
+        for (option, column) in named {
+            if left_out.contains(column) {
+                bail!(
+                    "{qualified}: {option} names {column}, a generated column the replication \
+                     stream does not carry. On PostgreSQL 18 make it a stored column and set \
+                     publish_generated_columns = 'stored' on the publication; or do without it, \
+                     with a transform of the column it is made from"
+                );
+            }
+        }
+        Ok(())
+    };
+    for (key, tbl) in &cfg.sync {
+        let own = left_out(&tbl.table).await?;
+        if !own.is_empty() {
+            tracing::warn!(target: "pg2osync::source",
+                "{}: the generated column(s) {} are in no document: the replication stream \
+                 does not carry them", tbl.table, own.join(", "));
+            let (schema, table) = split_qualified(&tbl.table);
+            let keys = pg2osync_source::catalog::table_info(admin, schema, table)
+                .await?
+                .pk_columns;
+            let mut named: Vec<(&str, String)> =
+                keys.into_iter().map(|c| ("the primary key", c)).collect();
+            let pk = pk_columns_for(tbl);
+            for (option, spec) in [
+                ("id", tbl.id.as_ref()),
+                ("index", tbl.index.as_ref().filter(|_| tbl.is_templated())),
+            ] {
+                if let Some(spec) = spec {
+                    let template = pg2osync_engine::mapping::IdTemplate::parse(spec, &pk)
+                        .map_err(|e| anyhow::anyhow!("[sync.{key}] {option}: {e}"))?;
+                    named.extend(
+                        template
+                            .columns()
+                            .into_iter()
+                            .map(|c| (option, c.to_string())),
+                    );
+                }
+            }
+            if let Some(spec) = &tbl.filter {
+                let filter = pg2osync_core::filter::Filter::parse(spec)
+                    .map_err(|e| anyhow::anyhow!("[sync.{key}] where: {e}"))?;
+                named.extend(filter.columns().iter().map(|c| ("where", c.to_string())));
+            }
+            let single = [
+                ("primary_key", tbl.primary_key.as_deref()),
+                ("routing", tbl.routing.as_deref()),
+                ("fan_out", tbl.fan_out.as_ref().map(|f| f.field.as_str())),
+                (
+                    "join",
+                    tbl.join
+                        .as_ref()
+                        .and_then(|j| j.parent_column(tbl.fan_out.as_ref())),
+                ),
+            ];
+            named.extend(
+                single
+                    .into_iter()
+                    .filter_map(|(option, c)| c.map(|c| (option, c.to_string()))),
+            );
+            named.extend(tbl.transform.keys().map(|c| ("transform", c.clone())));
+            named.extend(tbl.columns.iter().flatten().map(|c| ("columns", c.clone())));
+            refuse(&tbl.table, &own, &named)?;
+        }
+        for child in &tbl.children {
+            let second = child.children.iter().map(|grand| (grand, &child.table));
+            for (child, _) in std::iter::once((child, &tbl.table)).chain(second) {
+                let named: Vec<(&str, String)> = child
+                    .columns
+                    .iter()
+                    .flatten()
+                    .map(|c| ("a child's columns", c.clone()))
+                    .collect();
+                // of a many-to-many child the keys are the junction's
+                let (holder, keys) = match &child.through {
+                    Some(junction) => (junction.as_str(), child.through_key.as_ref()),
+                    None => (child.table.as_str(), None),
+                };
+                let mut held: Vec<(&str, String)> =
+                    vec![("a child's foreign_key", child.foreign_key.clone())];
+                held.extend(keys.map(|c| ("a child's through_key", c.clone())));
+                refuse(holder, &left_out(holder).await?, &held)?;
+                let gone = left_out(&child.table).await?;
+                refuse(&child.table, &gone, &named)?;
+            }
+        }
+        for aggregate in &tbl.aggregates {
+            let mut named = vec![("an aggregate's foreign_key", aggregate.foreign_key.clone())];
+            if let Some(spec) = &aggregate.filter {
+                let filter = pg2osync_core::filter::Filter::parse(spec)
+                    .map_err(|e| anyhow::anyhow!("[sync.{key}] aggregate filter: {e}"))?;
+                named.extend(
+                    filter
+                        .columns()
+                        .iter()
+                        .map(|c| ("an aggregate's filter", c.to_string())),
+                );
+            }
+            refuse(&aggregate.table, &left_out(&aggregate.table).await?, &named)?;
         }
     }
     Ok(())
@@ -4671,6 +4814,7 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
     // The same checks a start makes, for exactly this table.
     let key_columns = key_columns_for(&one, &admin).await?;
     check_derived_identity_requirements(&one, &admin).await?;
+    check_generated_columns(&one, &admin).await?;
     pg2osync_source::catalog::check_row_security(&admin, &watched_tables(&one)).await?;
     deps.sink.ensure_ready(&index_specs(&one)?).await?;
 
