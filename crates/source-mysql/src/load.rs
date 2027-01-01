@@ -554,44 +554,63 @@ pub async fn run_with_hooks(
 async fn sweep_stale_below(sink: &dyn Sink, index: &str, border: u64) -> Result<usize> {
     use pg2osync_core::sink::ConditionalDelete;
     const PAGE: usize = 500;
-    sink.refresh(&[index.to_string()]).await?;
-    let mut cursor: Option<String> = None;
+    // A delete that met a conflict removed nothing: where a late write below
+    // the border caused it, the document is as stale as before. Only a pass
+    // without one is the end.
+    const PASSES: u32 = 5;
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
     let mut deleted = 0usize;
-    loop {
-        let page = sink
-            .scan_versions_page(index, cursor.as_deref(), PAGE)
-            .await?;
-        if page.hits.is_empty() {
-            break;
-        }
-        let deletes: Vec<ConditionalDelete> = page
-            .hits
-            .into_iter()
-            .filter(|h| h.version < border)
-            .map(|h| ConditionalDelete {
-                index: h.index,
-                id: h.id,
-                routing: h.routing,
-                if_seq_no: h.seq_no,
-                if_primary_term: h.primary_term,
-            })
-            .collect();
-        if !deletes.is_empty() {
-            let outcome = sink.delete_if_unchanged(deletes).await?;
-            deleted += outcome.deleted;
-            if !outcome.rejected.is_empty() {
-                let (r_idx, r_id, r_why) = &outcome.rejected[0];
-                return Err(MySqlError::Config(format!(
-                    "sweep of {r_idx}/{r_id} below version {border} was refused: {r_why}"
-                )));
+    for pass in 1..=PASSES {
+        sink.refresh(&[index.to_string()]).await?;
+        let mut cursor: Option<String> = None;
+        let mut conflicts = 0usize;
+        loop {
+            let page = sink
+                .scan_versions_page(index, cursor.as_deref(), PAGE)
+                .await?;
+            if page.hits.is_empty() {
+                break;
+            }
+            let deletes: Vec<ConditionalDelete> = page
+                .hits
+                .into_iter()
+                .filter(|h| h.version < border)
+                .map(|h| ConditionalDelete {
+                    index: h.index,
+                    id: h.id,
+                    routing: h.routing,
+                    if_seq_no: h.seq_no,
+                    if_primary_term: h.primary_term,
+                })
+                .collect();
+            if !deletes.is_empty() {
+                let outcome = sink.delete_if_unchanged(deletes).await?;
+                deleted += outcome.deleted;
+                conflicts += outcome.conflicts;
+                if !outcome.rejected.is_empty() {
+                    let (r_idx, r_id, r_why) = &outcome.rejected[0];
+                    return Err(MySqlError::Config(format!(
+                        "sweep of {r_idx}/{r_id} below version {border} was refused: {r_why}"
+                    )));
+                }
+            }
+            match page.cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
             }
         }
-        match page.cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
+        // one that a newer write met is not found again
+        if conflicts == 0 {
+            return Ok(deleted);
+        }
+        if pass < PASSES {
+            tokio::time::sleep(WAIT * (1 << (pass - 1))).await;
         }
     }
-    Ok(deleted)
+    Err(MySqlError::LoadInterrupted(format!(
+        "documents of {index} were written to while each of {PASSES} sweep passes removed \
+         them; the sweep is tried again"
+    )))
 }
 
 /// Attach every configured collection to one chunk's documents.

@@ -254,7 +254,7 @@ fn format_page_expiry_error(table: &str, range: &str) -> String {
 /// `PageGuard` expiry is never masked by `"engine closed during backfill"`.
 async fn join_read_and_engine(
     read_res: Result<()>,
-    engine: tokio::task::JoinHandle<Result<(), pg2osync_core::CoreError>>,
+    engine: pg2osync_engine::task::OwnedTask<Result<(), pg2osync_core::CoreError>>,
 ) -> Result<()> {
     let engine_res = engine
         .await
@@ -763,8 +763,9 @@ mod tests {
 
     #[tokio::test]
     async fn join_read_and_engine_preserves_engine_expiry_error() {
-        let engine =
-            tokio::spawn(async { Err(pg2osync_core::CoreError::Sink(PAGE_EXPIRED_MARKER.into())) });
+        let engine = pg2osync_engine::task::OwnedTask::spawn(async {
+            Err(pg2osync_core::CoreError::Sink(PAGE_EXPIRED_MARKER.into()))
+        });
         let read_res = Err(anyhow::anyhow!("engine closed during backfill"));
         let err = join_read_and_engine(read_res, engine)
             .await

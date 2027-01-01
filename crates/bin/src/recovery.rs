@@ -18,6 +18,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const SWEEP_PAGE_SIZE: usize = 500;
+/// How often a sweep reads an index again after a delete met a conflict, and
+/// how long it waits before the second time, doubled after that.
+const SWEEP_PASSES: u32 = 5;
+const SWEEP_PASS_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Source-side operations used by [`execute_recovery`].
 #[async_trait]
@@ -532,83 +536,110 @@ pub async fn run_sweeps_due(
                         if !exists || blocked_msg.is_some() {
                             continue;
                         }
-                        source
-                            .refresh_for_sweep(std::slice::from_ref(&target), sink)
-                            .await?;
-                        let mut cursor: Option<String> = None;
-                        let mut deleted_any = false;
-                        let scan_res: Result<()> = async {
-                            loop {
-                                let page = sink
-                                    .scan_versions_page(&target, cursor.as_deref(), SWEEP_PAGE_SIZE)
-                                    .await?;
-                                if page.hits.is_empty() {
-                                    break;
-                                }
-                                // Re-check ownership by concrete name AFTER scanning the
-                                // page: any document from another stream seen here implies
-                                // its refreshed ownership claim is now visible in
-                                // `.pg2osync_meta`, so stop before deleting.
-                                let fresh_meta = sink.list_state().await?;
-                                if let Some(reason) = find_shared_index_conflict(
-                                    &own_key,
-                                    stream_id,
-                                    &target,
-                                    &fresh_meta,
-                                ) {
-                                    blocked_msg = Some(format!(
-                                        "{reason}; upgrade the conflicting stream or give \
-                                         {table} an exclusive index, then run `pg2osync reindex \
-                                         --table {table}`"
-                                    ));
-                                    break;
-                                }
-                                summary.scanned += page.hits.len();
-                                let deletes: Vec<ConditionalDelete> = page
-                                    .hits
-                                    .into_iter()
-                                    .filter(|hit| border.is_stale(hit.version))
-                                    .map(|hit| ConditionalDelete {
-                                        index: hit.index,
-                                        id: hit.id,
-                                        routing: hit.routing,
-                                        if_seq_no: hit.seq_no,
-                                        if_primary_term: hit.primary_term,
-                                    })
-                                    .collect();
-                                if !deletes.is_empty() {
-                                    let out = sink.delete_if_unchanged(deletes).await?;
-                                    summary.deleted += out.deleted;
-                                    summary.conflicts += out.conflicts;
-                                    if out.deleted > 0 {
-                                        deleted_any = true;
-                                    }
-                                    if !out.rejected.is_empty() {
-                                        let first = &out.rejected[0];
-                                        anyhow::bail!(
-                                            "border sweep delete rejected for {}/{}: {}",
-                                            first.0,
-                                            first.1,
-                                            first.2
-                                        );
-                                    }
-                                }
-                                cursor = page.cursor;
-                                if cursor.is_none() {
-                                    break;
-                                }
-                            }
-                            Ok(())
-                        }
-                        .await;
-                        if let Some(c) = cursor.as_deref() {
-                            let _ = sink.close_version_scan(c).await;
-                        }
-                        scan_res?;
-                        if deleted_any {
+                        // A delete that met a conflict removed nothing: a write
+                        // arrived between the scan and it, and where that was a
+                        // late one of an older generation the document is as
+                        // stale as before. Only a pass without one is the end.
+                        for pass in 1..=SWEEP_PASSES {
                             source
                                 .refresh_for_sweep(std::slice::from_ref(&target), sink)
                                 .await?;
+                            let mut cursor: Option<String> = None;
+                            let mut deleted_any = false;
+                            let mut conflicts = 0;
+                            let scan_res: Result<()> = async {
+                                loop {
+                                    let page = sink
+                                        .scan_versions_page(
+                                            &target,
+                                            cursor.as_deref(),
+                                            SWEEP_PAGE_SIZE,
+                                        )
+                                        .await?;
+                                    if page.hits.is_empty() {
+                                        break;
+                                    }
+                                    // Re-check ownership by concrete name AFTER scanning the
+                                    // page: any document from another stream seen here implies
+                                    // its refreshed ownership claim is now visible in
+                                    // `.pg2osync_meta`, so stop before deleting.
+                                    let fresh_meta = sink.list_state().await?;
+                                    if let Some(reason) = find_shared_index_conflict(
+                                        &own_key,
+                                        stream_id,
+                                        &target,
+                                        &fresh_meta,
+                                    ) {
+                                        blocked_msg = Some(format!(
+                                            "{reason}; upgrade the conflicting stream or give \
+                                         {table} an exclusive index, then run `pg2osync reindex \
+                                         --table {table}`"
+                                        ));
+                                        break;
+                                    }
+                                    summary.scanned += page.hits.len();
+                                    let deletes: Vec<ConditionalDelete> = page
+                                        .hits
+                                        .into_iter()
+                                        .filter(|hit| border.is_stale(hit.version))
+                                        .map(|hit| ConditionalDelete {
+                                            index: hit.index,
+                                            id: hit.id,
+                                            routing: hit.routing,
+                                            if_seq_no: hit.seq_no,
+                                            if_primary_term: hit.primary_term,
+                                        })
+                                        .collect();
+                                    if !deletes.is_empty() {
+                                        let out = sink.delete_if_unchanged(deletes).await?;
+                                        summary.deleted += out.deleted;
+                                        summary.conflicts += out.conflicts;
+                                        conflicts += out.conflicts;
+                                        if out.deleted > 0 {
+                                            deleted_any = true;
+                                        }
+                                        if !out.rejected.is_empty() {
+                                            let first = &out.rejected[0];
+                                            anyhow::bail!(
+                                                "border sweep delete rejected for {}/{}: {}",
+                                                first.0,
+                                                first.1,
+                                                first.2
+                                            );
+                                        }
+                                    }
+                                    cursor = page.cursor;
+                                    if cursor.is_none() {
+                                        break;
+                                    }
+                                }
+                                Ok(())
+                            }
+                            .await;
+                            if let Some(c) = cursor.as_deref() {
+                                let _ = sink.close_version_scan(c).await;
+                            }
+                            scan_res?;
+                            if deleted_any {
+                                source
+                                    .refresh_for_sweep(std::slice::from_ref(&target), sink)
+                                    .await?;
+                            }
+                            // one that a newer write met is not found again
+                            if conflicts == 0 || blocked_msg.is_some() {
+                                break;
+                            }
+                            if pass == SWEEP_PASSES {
+                                let msg = format!(
+                                    "{conflicts} document(s) of {target} were written to while each \
+                                 of {SWEEP_PASSES} passes removed them; the sweep stays due and \
+                                 goes on at the next start"
+                                );
+                                tracing::warn!(target: "pg2osync::run", "{table}: {msg}");
+                                blocked_msg = Some(msg);
+                            } else {
+                                tokio::time::sleep(SWEEP_PASS_WAIT * (1 << (pass - 1))).await;
+                            }
                         }
                     }
                 }
@@ -770,6 +801,9 @@ mod tests {
         writes: usize,
         fault: Option<(usize, FaultMode)>,
         crashed: bool,
+        /// Writes that arrive between a scan and the delete that follows it:
+        /// `(index, id, version)` of each, and how many deletes meet them.
+        late: Option<(String, String, u64, usize)>,
     }
 
     impl FakeTargetInner {
@@ -833,6 +867,7 @@ mod tests {
                 writes: 0,
                 fault: None,
                 crashed: false,
+                late: None,
             })))
         }
         fn reset_fault(&self, fault: Option<(usize, FaultMode)>) {
@@ -1049,6 +1084,13 @@ mod tests {
             &self,
             deletes: Vec<ConditionalDelete>,
         ) -> Result<ConditionalDeleteOutcome, CoreError> {
+            let late = self.0.lock().unwrap().late.take();
+            if let Some((index, id, version, times)) = late {
+                self.put_raw(&index, &id, None, "late", version);
+                if times > 1 {
+                    self.0.lock().unwrap().late = Some((index, id, version, times - 1));
+                }
+            }
             let mut g = self.0.lock().unwrap();
             g.before_write()?;
             let mut out = ConditionalDeleteOutcome::default();
@@ -1991,6 +2033,74 @@ mod tests {
             Some("from_b"),
             "foreign stream document must survive sweep"
         );
+    }
+
+    /// A sweep of one stale document below `BASE_MARGIN`, with a write of it
+    /// at `version` arriving before each of the first `times` deletes.
+    async fn sweep_beside_late_writes(
+        version: u64,
+        times: usize,
+    ) -> (FakeTarget, SweepSummary, bool) {
+        let tgt = FakeTarget::new();
+        tgt.put_raw("public_a", "stale", None, "gone", 50);
+        tgt.0.lock().unwrap().late = Some(("public_a".into(), "stale".into(), version, times));
+        let src = FakeSource::new(
+            sid(),
+            120,
+            SlotObservation {
+                exists: true,
+                lost: false,
+                reason: None,
+                confirmed_flush_lsn: Some(120),
+                restart_lsn: Some(120),
+                current_lsn: Some(120),
+            },
+        );
+        let mut state = StreamState::new();
+        state.set_table_loaded("public.a", "public_a", 0);
+        state.sweeps_due.insert(
+            "public.a".into(),
+            SweepDue {
+                border: BASE_MARGIN,
+                reason: "test".into(),
+                blocked: None,
+                single_table: false,
+            },
+        );
+        let shared = Mutex::new(state);
+        let summary = run_sweeps_due(
+            &tgt,
+            &src,
+            &sid(),
+            &[("public.a".into(), "public_a".into())],
+            &shared,
+        )
+        .await
+        .unwrap();
+        let due = shared.lock().await.sweeps_due.contains_key("public.a");
+        (tgt, summary, due)
+    }
+
+    /// A request given up before the generation began can arrive while it is
+    /// swept. It rewrites the old document, which the sweep has to remove too.
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_reads_again_after_a_late_write_met_its_delete() {
+        let (tgt, summary, due) = sweep_beside_late_writes(60, 1).await;
+        assert!(tgt.live_rows("public_a").is_empty());
+        assert_eq!((summary.deleted, summary.conflicts), (1, 1));
+        assert!(!due);
+
+        // a write of the new generation meets it as well, and stays
+        let (tgt, _, due) = sweep_beside_late_writes(BASE_MARGIN + 60, 1).await;
+        assert!(tgt.live_rows("public_a").contains_key("stale"));
+        assert!(!due);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_that_keeps_meeting_writes_stays_due() {
+        let (_, summary, due) = sweep_beside_late_writes(60, usize::MAX).await;
+        assert!(due);
+        assert_eq!(summary.incomplete.len(), 1, "{:?}", summary.incomplete);
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ use pg2osync_engine::mapping::{
     Projection, Projections, Rename, Renames, TableMapping, Transforms,
 };
 use pg2osync_engine::metrics::{SharedMetrics, SourceState};
+use pg2osync_engine::task::OwnedTask;
 use pg2osync_engine::{PipelineCtx, PositionRenderer};
 use pg2osync_source::Lsn;
 use pg2osync_source::reconnect::ReconnectPolicy;
@@ -2247,7 +2248,7 @@ fn spawn_verify(
     cfg: &AppConfig,
     polling: bool,
     verifier: crate::verify::task::Verifier,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<OwnedTask<()>> {
     if !cfg.verify.enabled {
         return None;
     }
@@ -2256,7 +2257,7 @@ fn spawn_verify(
             "[verify] needs logical replication; nothing is compared under mode = \"poll\"");
         return None;
     }
-    Some(tokio::spawn(verifier.run()))
+    Some(OwnedTask::spawn(verifier.run()))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -5107,8 +5108,8 @@ pub fn spawn_engine(
     display: PositionRenderer,
     durable: DurablePosition,
     shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<Result<(), pg2osync_core::CoreError>> {
-    tokio::spawn(async move {
+) -> OwnedTask<Result<(), pg2osync_core::CoreError>> {
+    OwnedTask::spawn(async move {
         pg2osync_engine::run(
             events_rx, copy_rx, ctx, stream_id, render, display, durable, shutdown,
         )
