@@ -906,6 +906,9 @@ spec:
                       this entry (`false` skips injection).
                     nullable: true
                     type: boolean
+                  verify:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
                 type: object
               configs:
                 additionalProperties:
@@ -946,6 +949,9 @@ spec:
                         this entry (`false` skips injection).
                       nullable: true
                       type: boolean
+                    verify:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                   type: object
                 description: |-
                   Several source databases in one process, each rendered as

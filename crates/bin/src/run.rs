@@ -2089,7 +2089,8 @@ async fn run_postgres(
             ),
         },
     );
-    let nudge: Option<pg2osync_engine::api::StreamNudge> = if cfg.api.enabled {
+    let nudge: Option<pg2osync_engine::api::StreamNudge> = if cfg.api.enabled || cfg.verify.enabled
+    {
         let url = admin_url.clone();
         let tls = tls.clone();
         Some(Arc::new(move || {
@@ -2115,6 +2116,24 @@ async fn run_postgres(
     } else {
         None
     };
+    let verify = spawn_verify(
+        &cfg,
+        polling,
+        crate::verify::task::Verifier {
+            config: {
+                let live = live.clone();
+                Box::new(move || live.config())
+            },
+            source_url: Arc::from(source_url.as_str()),
+            sink: sink.clone(),
+            lease: lease_handle.clone(),
+            acked: ack_rx.clone(),
+            nudge: nudge.clone(),
+            stream_id: stream_id.clone(),
+            shared_state: shared_state.clone(),
+            metrics: metrics.clone(),
+        },
+    );
     publish_endpoints(
         &cfg,
         &rt,
@@ -2172,10 +2191,31 @@ async fn run_postgres(
         },
     )
     .await;
+    if let Some(verify) = verify {
+        verify.abort();
+    }
     if let Some(holder) = holder {
         holder.release().await;
     }
     stream_result
+}
+
+/// Start comparing beside the stream, when the configuration asks for it. A
+/// reload changes what a pass compares, not whether there is one.
+fn spawn_verify(
+    cfg: &AppConfig,
+    polling: bool,
+    verifier: crate::verify::task::Verifier,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !cfg.verify.enabled {
+        return None;
+    }
+    if polling {
+        tracing::warn!(target: "pg2osync::verify",
+            "[verify] needs logical replication; nothing is compared under mode = \"poll\"");
+        return None;
+    }
+    Some(tokio::spawn(verifier.run()))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -3405,6 +3445,10 @@ async fn run_mysql(
     // where the settings channel and the sink they reach into exist, and only
     // a pipeline that is actually running has anything to reload.
     let (settings_tx, settings_rx) = cfg.engine.settings_channel();
+    if cfg.verify.enabled {
+        tracing::warn!(target: "pg2osync::verify",
+            "[verify] is PostgreSQL only; nothing is compared for this source");
+    }
     let (ack_tx, ack_rx) = watch::channel(None);
     // The generation the pipeline is versioning in, shared with a table added
     // by a reload, which loads outside the retry loop: its rows need versions

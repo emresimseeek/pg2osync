@@ -551,7 +551,7 @@ async fn one_index_bounded(
 /// The page is asked for one document past `limit`, so exactly `limit` copies
 /// of one key still leave room for what follows them and only more than
 /// `limit` fail, as the documented limit says.
-fn settle_page(
+pub(crate) fn settle_page(
     page: &[pg2osync_core::sink::ScannedKey],
     limit: usize,
 ) -> Result<(usize, Option<Value>)> {
@@ -744,7 +744,7 @@ pub(crate) fn decode_row(columns: &[(String, u32)], values: &[Option<String>]) -
 }
 
 /// The index's form of a key as text, matching what `::text` produces.
-fn render_key(key: &Value) -> String {
+pub(crate) fn render_key(key: &Value) -> String {
     match key {
         Value::String(s) => s.clone(),
         other => other.to_string(),

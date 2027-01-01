@@ -363,3 +363,61 @@ jobs:
       - run: helm template pg2osync deploy/helm/pg2osync --set config.sync.users.table=public.users
       - run: kubectl kustomize deploy/kubernetes
       - run: kubectl kustomize deploy/operator
+
+  # A damaged index repaired, no false alarm under load, and a pass across a
+  # restart and a lost lease. The suite creates the tables it uses.
+  e2e-verify:
+    name: e2e verify compares and repairs
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sourcedb
+        ports: ["15432:5432"]
+        options: >-
+          --name dev-postgres-1
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d sourcedb"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      opensearch:
+        image: opensearchproject/opensearch:2.19.6@sha256:be67c71b8d0e5edf1e9825145501c0136c3b8221206e1ce782ce17b04d0280b5
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -s http://localhost:9200/_cluster/health | grep -q green"
+          --health-interval 10s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: "1.101.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-release
+          save-if: false
+      # after the cache: a cache of another Cargo.lock empties target/ when it is restored
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pg2osync
+          path: target/release
+      - run: chmod +x target/release/pg2osync
+      # the service container needs logical replication, which the image's
+      # default command does not enable
+      - name: Enable logical replication
+        run: |
+          docker exec dev-postgres-1 bash -c "
+            echo 'wal_level = logical' >> /var/lib/postgresql/data/postgresql.conf
+            echo 'max_replication_slots = 10' >> /var/lib/postgresql/data/postgresql.conf
+            echo 'max_wal_senders = 10' >> /var/lib/postgresql/data/postgresql.conf"
+          docker restart dev-postgres-1
+          until docker exec dev-postgres-1 pg_isready -h 127.0.0.1 -U postgres -d sourcedb; do sleep 2; done
+      - run: ./dev/e2e-verify.sh

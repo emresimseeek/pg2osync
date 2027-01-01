@@ -49,6 +49,21 @@ for what it does and does not answer for.
 | `pg2osync_slot_wal_status{source,slot,status}` | gauge | 1 for the server's own verdict: `reserved`, `extended`, `unreserved`, `lost` |
 | `pg2osync_slot_lost{source,slot}` | gauge | 1 when `wal_status = 'lost'` or `invalidation_reason` is set (PostgreSQL 17+) |
 | `pg2osync_slot_active{source,slot}` | gauge | 1 while something is streaming that slot |
+| `pg2osync_verify_running{source}` | gauge | 1 while a [verify](#verifying-the-index) pass is under way. This and the other `verify` series are absent unless `[verify]` is enabled |
+| `pg2osync_verify_paused{source}` | gauge | 1 while a pass waits for the pipeline to catch up |
+| `pg2osync_verify_last_completed_timestamp_seconds{source}` | gauge | When the last complete pass ended; absent until one has |
+| `pg2osync_verify_rows_total{source,table}` | counter | Rows compared with their documents. `table` is the `[sync.<key>]` name |
+| `pg2osync_verify_documents_total{source,table}` | counter | Documents looked up for a row |
+| `pg2osync_verify_differences_total{source,table,kind}` | counter | Documents that differ: `missing`, `different` or `orphan` |
+| `pg2osync_verify_repairs_total{source,table}` | counter | Documents written or deleted to match the tables |
+| `pg2osync_verify_awaiting_delete_marker_total{source,table}` | counter | Missing documents left to a later pass, because the target still keeps the marker of their delete |
+| `pg2osync_verify_unsettled_total{source,table}` | counter | Documents that changed for as long as they were looked at |
+| `pg2osync_verify_superseded_total{source,table}` | counter | Repairs that a newer write of the document overtook |
+| `pg2osync_verify_expired_total{source,table}` | counter | Differences not repaired within the time a repair has |
+| `pg2osync_verify_unjudged_total{source,table}` | counter | Documents of which it cannot be told whether their row is there: their `_id` or `_source` gives no key that would certainly find it. They are never deleted |
+| `pg2osync_verify_never_equal_total{source,table}` | counter | Repairs after which the document still differed from what was written. After five in a table a pass writes no more of its differing documents |
+| `pg2osync_verify_pass_rows{source,table}` | gauge | Rows the pass under way, or the last one, has compared |
+| `pg2osync_verify_not_compared{source,table,reason}` | gauge | 1 for what a pass leaves out |
 
 ### The `source` label
 
@@ -359,6 +374,88 @@ It is the tool for three situations: poll mode, which cannot see a hard delete
 at all; after an incident where the index and the database might have diverged;
 and answering "are these two actually in step" at all, which nothing else here
 does. PostgreSQL sources only for now.
+
+## Verifying the index
+
+`reconcile` finds documents whose row is gone, and only when it is run.
+`[verify] enabled = true` has the running pipeline go over every configured
+table again and again, and compare what the rows would be written as with what
+the index holds: it finds missing documents, documents with other content or
+routing, and documents without a row. It repairs them unless `repair = false`.
+
+A pass reads a table a key range of `chunk_rows` at a time, through the same
+code the initial load uses, so transforms, children, aggregates, ids, routing,
+filters and soft deletes apply. It then pages each index to find what has no
+row. A difference seen once may be a change on its way, so it is read again
+around a wait for the pipeline, and counts only when neither the row nor the
+document moved in between. A repair takes the version of the document it
+replaces, so a newer change of the row always wins over it, and a repair not
+sent within half of the index's `index.gc_deletes` is dropped. A document that
+is written is looked for once more afterwards, and removed again if its row has
+gone meanwhile. With `gc_deletes` below 2s nothing in that index is repaired.
+
+**A document is deleted only after a lookup that would have found its row.**
+The key is taken from the `_id`, or under an `id` template from the key column
+in the `_source`, which has to render that `_id` again; never from how the
+mapping sorts it. Where that gives no key, or the key finds a row under another
+`_id`, the document is counted as `unjudged` and left alone.
+
+**A target that changes what it is given**, by an index's `default_pipeline` for
+instance, never holds what was written. After five such documents in a table a
+pass writes no more differing ones there, so that `max_repairs_per_pass` is left
+for repairs that help. The next pass starts writing them behind that point.
+
+A pass pauses while the pipeline is more than `max_lag` behind. It reads from
+the source of the pipeline, with its privileges. Its progress is stored in the
+target after every chunk, so a restart repeats at most one.
+
+**`max_repairs_per_pass`.** A changed transform, a rotated pseudonym key or a
+wrong `primary_key` makes everything differ. The pass repairs at most this many
+documents, says so, and goes on counting. Look at what differs before raising
+it.
+
+**An empty table.** Where a table holds no row the index should have, and its
+index holds documents, nothing is deleted: a restore gone wrong or a filter
+that matches nothing looks exactly like this. The documents are reported and
+the log says so as an error. If they are to go, delete the index or run
+`pg2osync reconcile --delete`.
+
+**A document deleted by hand** keeps a delete marker for `index.gc_deletes`.
+Until that is gone the target refuses to write it again, so it is counted as
+waiting and written by the next pass.
+
+**Not compared**, each logged and shown in `/status`:
+
+- `append_only` tables, which have no key;
+- documents without a row, for a composite key; for a key of any type other than
+  `int2`, `int4`, `int8`, `oid`, `numeric`, `float4`, `float8`, `bool`, `text`,
+  `varchar`, `char(n)`, `citext`, `uuid`, `bytea`, `date`, `timestamp`,
+  `timestamptz`, `inet`, an enum, or a domain over one of these; for an `id` template without
+  the key column; for `fan_out`; for an index fed by several tables without a
+  `join`, or that another pipeline writes into; and where the target cannot sort
+  the key field (a text field under a dynamic mapping; map it as `keyword`);
+- the content of documents that go through an ingest `pipeline`: only that they
+  are there;
+- MySQL sources, `mode = "poll"`, and reading from a standby.
+
+A table with a composite key is read again by its whole range to settle a
+suspect, rather than by key.
+
+**Watching it.** `GET /status` on the metrics port shows, per source, what the
+last pass found per table. Two alerts worth having:
+
+```yaml
+- alert: Pg2osyncVerifyNoCompletedPass
+  expr: |
+    time() - pg2osync_verify_last_completed_timestamp_seconds > 7 * 86400
+    or (pg2osync_verify_running unless pg2osync_verify_last_completed_timestamp_seconds)
+  for: 2d
+- alert: Pg2osyncVerifyRepaired
+  expr: sum by (source, table) (increase(pg2osync_verify_repairs_total[1d])) > 0
+```
+
+A repair means a document was wrong. One after a restore, a manual change or a
+failover is expected; repairs that keep coming are a fault to report.
 
 ## Logging
 

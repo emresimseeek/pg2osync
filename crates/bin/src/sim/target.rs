@@ -8,7 +8,7 @@ use pg2osync_core::checkpoint::{Checkpoint, Lease, StreamId};
 use pg2osync_core::error::CoreError;
 use pg2osync_core::sink::{
     ConditionalDelete, ConditionalDeleteOutcome, Health, IndexSpec, LeaseToken, LsnOp, Rejection,
-    ScannedVersion, Sink, SinkAck, StoredReject, VersionScanPage, WriteGuard,
+    ScannedVersion, Sink, SinkAck, StoredDocument, StoredReject, VersionScanPage, WriteGuard,
 };
 use pg2osync_sink::{BulkWire, OpenSearchSink, OpenSearchSinkConfig, RetryPolicy};
 use serde_json::{Value, json};
@@ -116,8 +116,49 @@ impl Target {
         );
     }
 
+    /// A document as a read by id finds it.
+    pub(super) fn stored(&mut self, id: &str) -> Option<StoredDocument> {
+        self.current(id)?;
+        let document = self.documents.get(id)?;
+        Some(StoredDocument {
+            source: document.source.clone()?,
+            version: document.version,
+            routing: None,
+            seq_no: document.seq_no,
+            primary_term: 1,
+        })
+    }
+
+    /// A document lost long enough ago that no delete marker is left.
+    pub(super) fn forget(&mut self, id: &str) {
+        self.documents.remove(id);
+    }
+
+    /// A change made by hand, which no write of the pipeline explains. An
+    /// edit keeps the version, and a delete leaves its marker one above it,
+    /// as a delete without a version of its own does.
+    pub(super) fn tamper(&mut self, id: &str, source: Option<Value>) {
+        match source {
+            Some(source) => {
+                let version = self.current(id).unwrap_or(1);
+                self.put(id, version, Some(source));
+            }
+            None => {
+                if let Some(version) = self.current(id) {
+                    self.put(id, version + 1, None);
+                }
+            }
+        }
+    }
+
     /// One action of a bulk request and the item the target answers it with.
-    fn apply(&mut self, action: &str, id: &str, version: u64, source: Option<Value>) -> Value {
+    pub(super) fn apply(
+        &mut self,
+        action: &str,
+        id: &str,
+        version: u64,
+        source: Option<Value>,
+    ) -> Value {
         let item = |status: u64, extra: Value| {
             let mut entry = json!({"_index": INDEX, "_id": id, "status": status});
             entry
@@ -153,7 +194,7 @@ impl Target {
         }
     }
 
-    fn truncate(&mut self, version: u64) {
+    pub(super) fn truncate(&mut self, version: u64) {
         self.truncated = self.truncated.max(version);
         let older: Vec<String> = self
             .documents
@@ -351,6 +392,12 @@ impl ModelSink {
         }
     }
 
+    /// A ceiling on the source position, as an attempt that started long ago
+    /// holds one: whatever the target refuses a write for is above it.
+    pub(crate) fn stale_ceiling(&self) {
+        self.bulk.note_source_lsn(1);
+    }
+
     /// The sink of a command that copies beside the pipeline.
     pub(crate) fn lease_free(world: Arc<World>) -> Self {
         let sink = Self::new(world, 0);
@@ -392,6 +439,16 @@ impl Sink for ModelSink {
         self.request().await
     }
 
+    async fn get_stored(
+        &self,
+        _index: &str,
+        ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<StoredDocument>>, CoreError> {
+        self.request().await?;
+        let mut target = self.target();
+        Ok(ids.iter().map(|(id, _)| target.stored(id)).collect())
+    }
+
     async fn get_documents(
         &self,
         _: &str,
@@ -407,6 +464,10 @@ impl Sink for ModelSink {
 
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
         self.bulk.write(batch).await
+    }
+
+    async fn write_repairs(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+        self.bulk.write_repairs(batch).await
     }
 
     async fn truncate_index(

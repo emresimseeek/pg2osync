@@ -7,7 +7,7 @@
 //! of them rather than one source's counters: the exposition is assembled
 //! once, with `source` on every series, and health is answered per source.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -81,6 +81,67 @@ pub struct Metrics {
     /// Where this source is in its life, as a number so it can be read
     /// without a lock from a scrape or a health probe.
     state: AtomicU8,
+    /// What comparing the index with the tables has found, unset where
+    /// nothing is compared.
+    verify: Mutex<Option<VerifyStatus>>,
+}
+
+/// What the passes over one table have counted.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VerifyCounts {
+    pub rows: u64,
+    pub documents: u64,
+    pub missing: u64,
+    pub different: u64,
+    pub orphan: u64,
+    pub repaired: u64,
+    /// Missing documents the target did not take yet: it still keeps the
+    /// marker of a delete.
+    pub awaiting_delete_marker: u64,
+    /// Kept changing for as long as they were looked at.
+    pub unsettled: u64,
+    /// Found, but not repaired within the time a repair has.
+    pub expired: u64,
+    /// Repairs that a newer write of the document has overtaken.
+    pub superseded: u64,
+    /// Documents of which it cannot be told whether their row is there.
+    pub unjudged: u64,
+    /// Repairs that left the document unequal to what was written.
+    pub never_equal: u64,
+}
+
+impl VerifyCounts {
+    pub fn add(&mut self, other: &Self) {
+        self.rows += other.rows;
+        self.documents += other.documents;
+        self.missing += other.missing;
+        self.different += other.different;
+        self.orphan += other.orphan;
+        self.repaired += other.repaired;
+        self.awaiting_delete_marker += other.awaiting_delete_marker;
+        self.unsettled += other.unsettled;
+        self.expired += other.expired;
+        self.superseded += other.superseded;
+        self.unjudged += other.unjudged;
+        self.never_equal += other.never_equal;
+    }
+}
+
+/// The comparing task of one source, as `/status` and `/metrics` show it.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct VerifyStatus {
+    pub running: bool,
+    /// Waiting for the pipeline, which is further behind than allowed.
+    pub paused: bool,
+    /// When the last complete pass ended, in seconds since 1970.
+    pub last_completed: Option<u64>,
+    /// The pass under way, or the last one, by `[sync]` section.
+    pub pass: BTreeMap<String, VerifyCounts>,
+    /// What this process has counted since it started.
+    pub totals: BTreeMap<String, VerifyCounts>,
+    /// What the pass leaves out, by section, and why.
+    pub not_compared: BTreeMap<String, String>,
 }
 
 /// One replication slot as the source describes it.
@@ -348,6 +409,140 @@ impl Metrics {
         SourceState::from_code(self.state.load(Ordering::Relaxed))
     }
 
+    /// Change what is known about the comparing task; the first call is what
+    /// makes it appear at all.
+    pub fn update_verify(&self, change: impl FnOnce(&mut VerifyStatus)) {
+        change(
+            self.verify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_default(),
+        );
+    }
+
+    pub fn verify_status(&self) -> Option<VerifyStatus> {
+        self.verify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn write_verify_series(&self, out: &mut Exposition, src: &str) {
+        let Some(status) = self.verify_status() else {
+            return;
+        };
+        out.push(
+            "pg2osync_verify_running",
+            "1 while a pass is under way",
+            "gauge",
+            src,
+            u8::from(status.running),
+        );
+        out.push(
+            "pg2osync_verify_paused",
+            "1 while a pass waits for the pipeline to catch up",
+            "gauge",
+            src,
+            u8::from(status.paused),
+        );
+        if let Some(at) = status.last_completed {
+            out.push(
+                "pg2osync_verify_last_completed_timestamp_seconds",
+                "When the last complete pass ended",
+                "gauge",
+                src,
+                at,
+            );
+        }
+        for (table, counts) in &status.totals {
+            let labels = format!("{src},table=\"{table}\"");
+            for (name, help, value) in [
+                (
+                    "pg2osync_verify_rows_total",
+                    "Rows compared with their documents",
+                    counts.rows,
+                ),
+                (
+                    "pg2osync_verify_documents_total",
+                    "Documents looked up for a row",
+                    counts.documents,
+                ),
+                (
+                    "pg2osync_verify_repairs_total",
+                    "Documents written or deleted to match the tables",
+                    counts.repaired,
+                ),
+                (
+                    "pg2osync_verify_awaiting_delete_marker_total",
+                    "Repairs left to a later pass by the marker of a delete",
+                    counts.awaiting_delete_marker,
+                ),
+                (
+                    "pg2osync_verify_unsettled_total",
+                    "Documents that changed for as long as they were looked at",
+                    counts.unsettled,
+                ),
+                (
+                    "pg2osync_verify_superseded_total",
+                    "Repairs that a newer write of the document overtook",
+                    counts.superseded,
+                ),
+                (
+                    "pg2osync_verify_expired_total",
+                    "Differences not repaired within the time a repair has",
+                    counts.expired,
+                ),
+                (
+                    "pg2osync_verify_unjudged_total",
+                    "Documents of which it cannot be told whether their row is there",
+                    counts.unjudged,
+                ),
+                (
+                    "pg2osync_verify_never_equal_total",
+                    "Repairs that left the document unequal to what was written",
+                    counts.never_equal,
+                ),
+            ] {
+                out.push(name, help, "counter", &labels, value);
+            }
+            for (kind, value) in [
+                ("missing", counts.missing),
+                ("different", counts.different),
+                ("orphan", counts.orphan),
+            ] {
+                out.push(
+                    "pg2osync_verify_differences_total",
+                    "Documents that differ from the tables",
+                    "counter",
+                    &format!("{labels},kind=\"{kind}\""),
+                    value,
+                );
+            }
+        }
+        for (table, counts) in &status.pass {
+            out.push(
+                "pg2osync_verify_pass_rows",
+                "Rows the pass under way, or the last one, has compared",
+                "gauge",
+                &format!("{src},table=\"{table}\""),
+                counts.rows,
+            );
+        }
+        for (table, why) in &status.not_compared {
+            let reason = why
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', " ");
+            out.push(
+                "pg2osync_verify_not_compared",
+                "1 for what a pass leaves out, with the reason",
+                "gauge",
+                &format!("{src},table=\"{table}\",reason=\"{reason}\""),
+                1,
+            );
+        }
+    }
+
     pub fn record_latency(&self, ms: u64) {
         let mut l = self.latencies_ms.lock().unwrap();
         if l.len() < 10_000 {
@@ -364,6 +559,7 @@ impl Metrics {
     pub fn write_series(&self, out: &mut Exposition, source: &str) {
         // a source name is `^[A-Za-z0-9_-]+$`, so nothing in it needs escaping
         let src = format!("source=\"{source}\"");
+        self.write_verify_series(out, &src);
         for (kind, count) in self.events_total.lock().unwrap().iter() {
             out.push(
                 "pg2osync_events_total",
@@ -843,6 +1039,25 @@ impl Registry {
             .and_then(|(_, metrics)| metrics.lease_waiting_for())
     }
 
+    /// Every source with its state and what comparing found, as `/status`
+    /// answers it.
+    pub fn status(&self) -> String {
+        let sources: serde_json::Map<String, serde_json::Value> = self
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, metrics)| {
+                let status = serde_json::json!({
+                    "state": metrics.state().as_str(),
+                    "verify": metrics.verify_status(),
+                });
+                (name.clone(), status)
+            })
+            .collect();
+        serde_json::json!({ "sources": sources }).to_string()
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.sources
             .lock()
@@ -942,13 +1157,20 @@ fn respond(request: &str, token: Option<&str>, registry: &Registry) -> Response 
             ),
         };
     }
-    if path != "/metrics" {
-        return Response::text("404 Not Found", "only /metrics is served here");
+    if path != "/metrics" && path != "/status" {
+        return Response::text("404 Not Found", "only /metrics and /status are served here");
     }
     if let Some(expected) = token
         && !crate::http::authorized(request, expected)
     {
         return Response::text("401 Unauthorized", "missing or invalid token");
+    }
+    if path == "/status" {
+        return Response {
+            status: "200 OK",
+            content_type: "application/json",
+            body: registry.status(),
+        };
     }
     Response {
         status: "200 OK",

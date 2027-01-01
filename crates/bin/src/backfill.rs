@@ -109,6 +109,7 @@ fn copy_statement(
     pk_column: Option<&str>,
     filter: Option<&str>,
     table_filter: Option<&pg2osync_core::filter::Filter>,
+    narrow: Option<&str>,
 ) -> String {
     // No cast: `COPY` writes a column as its type's output function does, which
     // is what the stream carries. `::text` is another function for some types,
@@ -134,9 +135,15 @@ fn copy_statement(
         //
         // the key is compared in its own type: a ::text cast on either side
         // makes the index unusable and turns this into a sequential scan
+        let parents = narrow.map(|predicate| {
+            pg2osync_source::children::of_parents(
+                child,
+                &parent_keys(qualified_table, &child.parent_column, predicate),
+            )
+        });
         joins.push_str(&format!(
             " LEFT JOIN ({agg}) {alias} ON {alias}.k = p.{parent_key}",
-            agg = pg2osync_source::children::agg_subquery(child, None),
+            agg = pg2osync_source::children::agg_subquery(child, parents.as_deref()),
             parent_key = quote_ident(&child.parent_column),
         ));
     }
@@ -148,9 +155,16 @@ fn copy_statement(
     for (i, agg) in aggregates.iter().enumerate() {
         let alias = format!("a{i}");
         selected.push(format!("COALESCE({alias}.n, 0)::text"));
+        let parents = narrow.map(|predicate| {
+            format!(
+                "t.{} IN ({})",
+                quote_ident(&agg.foreign_key),
+                parent_keys(qualified_table, &agg.parent_column, predicate)
+            )
+        });
         joins.push_str(&format!(
             " LEFT JOIN ({count}) {alias} ON {alias}.k = p.{parent_key}",
-            count = pg2osync_source::aggregate::count_subquery(agg, None),
+            count = pg2osync_source::aggregate::count_subquery(agg, parents.as_deref()),
             parent_key = quote_ident(&agg.parent_column),
         ));
     }
@@ -190,6 +204,14 @@ fn copy_statement(
         qualify(qualified_table),
         joins,
         filter
+    )
+}
+
+fn parent_keys(qualified_table: &str, column: &str, predicate: &str) -> String {
+    format!(
+        "SELECT p.{} FROM {} p WHERE {predicate}",
+        quote_ident(column),
+        qualify(qualified_table)
     )
 }
 
@@ -531,7 +553,6 @@ pub(crate) async fn run_guarded(
             continue;
         }
         let (schema, table) = split_qualified(&tbl.table);
-        let mut cols = columns_of(admin, &tbl.table).await?;
         let child_specs: &[ChildSpec] = children
             .get(&(schema.to_string(), table.to_string()))
             .map(Vec::as_slice)
@@ -540,41 +561,7 @@ pub(crate) async fn run_guarded(
             .get(&(schema.to_string(), table.to_string()))
             .map(Vec::as_slice)
             .unwrap_or_default();
-
-        for child in child_specs {
-            // shadowing a real column would produce a document that quietly
-            // disagrees with the row it came from
-            let mut claimed = vec![child.field.clone()];
-            if child.max_rows.is_some() {
-                // a capped collection also writes what it left out
-                claimed.push(child.truncated_field());
-                claimed.push(child.total_field());
-            }
-            for name in claimed {
-                if cols.iter().any(|c| c.name == name) {
-                    bail!(
-                        "[sync] child field {name:?} collides with a column of {}; \
-                         choose another field name",
-                        tbl.table
-                    );
-                }
-            }
-            cols.push(child_column(child));
-            check_second_level_fields(admin, child).await?;
-        }
-        for agg in agg_specs {
-            // shadowing a real column would produce a document that quietly
-            // disagrees with the row it came from
-            if cols.iter().any(|c| c.name == agg.field) {
-                bail!(
-                    "[sync] aggregate field {:?} collides with a column of {}; \
-                     choose another field name",
-                    agg.field,
-                    tbl.table
-                );
-            }
-            cols.push(aggregate_column(agg));
-        }
+        let cols = load_columns(admin, &tbl.table, child_specs, agg_specs).await?;
         // The column list is pinned here and reused for every range. A column
         // added mid-load would otherwise leave earlier ranges shaped one way
         // and later ranges another, and no WAL event repairs that: ADD COLUMN
@@ -649,6 +636,8 @@ pub(crate) async fn run_guarded(
             append_only: tbl.append_only,
             filter: scope.filter.as_deref(),
             table_filter: scope.table_filter(&tbl.table),
+            narrow: None,
+            keys: None,
             second_level: second_level.as_ref(),
             policies_filter_rows: copy_session.policies_filter_rows,
             version_base,
@@ -751,34 +740,87 @@ pub(crate) async fn run_guarded(
     Ok(())
 }
 
+/// The columns a row of `qualified` is read with: its own, then one per child
+/// collection and one per aggregate.
+pub(crate) async fn load_columns(
+    admin: &tokio_postgres::Client,
+    qualified: &str,
+    child_specs: &[ChildSpec],
+    agg_specs: &[AggregateSpec],
+) -> Result<Vec<ColMeta>> {
+    let mut cols = columns_of(admin, qualified).await?;
+    for child in child_specs {
+        // shadowing a real column would produce a document that quietly
+        // disagrees with the row it came from
+        let mut claimed = vec![child.field.clone()];
+        if child.max_rows.is_some() {
+            // a capped collection also writes what it left out
+            claimed.push(child.truncated_field());
+            claimed.push(child.total_field());
+        }
+        for name in claimed {
+            if cols.iter().any(|c| c.name == name) {
+                bail!(
+                    "[sync] child field {name:?} collides with a column of {}; \
+                     choose another field name",
+                    qualified
+                );
+            }
+        }
+        cols.push(child_column(child));
+        check_second_level_fields(admin, child).await?;
+    }
+    for agg in agg_specs {
+        // shadowing a real column would produce a document that quietly
+        // disagrees with the row it came from
+        if cols.iter().any(|c| c.name == agg.field) {
+            bail!(
+                "[sync] aggregate field {:?} collides with a column of {}; \
+                 choose another field name",
+                agg.field,
+                qualified
+            );
+        }
+        cols.push(aggregate_column(agg));
+    }
+    Ok(cols)
+}
+
 /// Everything about a table that every range of it shares.
 ///
 /// Pinned once per table rather than per range: a column added mid-load would
 /// otherwise leave earlier ranges shaped one way and later ranges another.
-struct RangePlan<'a> {
-    schema: &'a str,
-    table: &'a str,
-    qualified: &'a str,
-    cols: &'a [ColMeta],
-    data_cols: &'a [ColMeta],
-    child_specs: &'a [ChildSpec],
-    agg_specs: &'a [AggregateSpec],
-    soft_delete: Option<&'a str>,
-    pk_column: Option<&'a str>,
+pub(crate) struct RangePlan<'a> {
+    pub(crate) schema: &'a str,
+    pub(crate) table: &'a str,
+    pub(crate) qualified: &'a str,
+    pub(crate) cols: &'a [ColMeta],
+    pub(crate) data_cols: &'a [ColMeta],
+    pub(crate) child_specs: &'a [ChildSpec],
+    pub(crate) agg_specs: &'a [AggregateSpec],
+    pub(crate) soft_delete: Option<&'a str>,
+    pub(crate) pk_column: Option<&'a str>,
     /// Declared keyless: its rows go out with no key, and the engine files
     /// them under a hash of their content.
-    append_only: bool,
-    filter: Option<&'a str>,
-    table_filter: Option<&'a pg2osync_core::filter::Filter>,
+    pub(crate) append_only: bool,
+    pub(crate) filter: Option<&'a str>,
+    pub(crate) table_filter: Option<&'a pg2osync_core::filter::Filter>,
     /// Where a second level is read for a chunk of loaded rows. Never the
     /// range's own reader: that connection is mid-`COPY` until the range ends,
     /// and a query behind it would wait on a stream nobody is draining. Nor the
     /// stream's, which runs transactions of its own beside the load.
-    second_level: Option<&'a tokio::sync::Mutex<tokio_postgres::Client>>,
-    policies_filter_rows: bool,
-    version_base: pg2osync_core::stream_state::VersionBase,
+    pub(crate) second_level: Option<&'a tokio::sync::Mutex<tokio_postgres::Client>>,
+    pub(crate) policies_filter_rows: bool,
+    pub(crate) version_base: pg2osync_core::stream_state::VersionBase,
     /// The version of a copy beside a stream, or `None` for a polling source.
-    position: Option<u64>,
+    pub(crate) position: Option<u64>,
+    /// A predicate on the table's alias `p` that the collections are narrowed
+    /// to as well, for a read of a few rows. The load reads ranges without.
+    pub(crate) narrow: Option<&'a str>,
+    /// Where the text of each row's key goes, as PostgreSQL wrote it and in
+    /// the order the rows are sent: what a document holds of a key cannot
+    /// always be turned back into it.
+    pub(crate) keys: Option<&'a std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
 
 impl RangePlan<'_> {
@@ -797,7 +839,7 @@ impl RangePlan<'_> {
 /// connection, so several of these run at once without sharing anything but the
 /// channel they send to — which is safe because ranges cover disjoint keys and
 /// every document carries the position it was read at.
-async fn read_range(
+pub(crate) async fn read_range(
     plan: &RangePlan<'_>,
     reader: &tokio_postgres::Client,
     range: &KeyRange,
@@ -827,6 +869,7 @@ async fn read_range(
         plan.pk_column,
         plan.filter,
         plan.table_filter,
+        plan.narrow,
     );
     pg2osync_source::tls::begin_row_read(reader, plan.policies_filter_rows).await?;
     let copy_stream = reader.copy_out(&sql).await?;
@@ -872,6 +915,14 @@ async fn read_range(
                 let text = String::from_utf8_lossy(line);
                 let fields: Vec<Option<Vec<u8>>> =
                     split_copy_line(&text).iter().map(unescape_copy).collect();
+                if let Some(keys) = plan.keys
+                    && let Some(i) = plan.cols.iter().position(|col| col.is_pk)
+                {
+                    let text = fields.get(i).and_then(|field| field.as_deref());
+                    keys.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(String::from_utf8_lossy(text.unwrap_or_default()).into_owned());
+                }
                 build_change(
                     plan.schema,
                     plan.table,
@@ -1317,6 +1368,7 @@ mod tests {
             Some("id"),
             None,
             None,
+            None,
         );
         assert!(sql.contains("p.\"id\" >= '1' AND p.\"id\" < '9'"), "{sql}");
         assert!(sql.contains("NOT (deleted_at IS NOT NULL)"), "{sql}");
@@ -1338,6 +1390,7 @@ mod tests {
             &[],
             None,
             &whole(),
+            None,
             None,
             None,
             None,
@@ -1370,6 +1423,7 @@ mod tests {
             Some("id"),
             Some("tenant_id = 42"),
             Some(&filter),
+            None,
         );
         assert!(
             sql.contains(
@@ -1392,6 +1446,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(sql.contains("WHERE NOT (deleted_at IS NOT NULL)"), "{sql}");
     }
@@ -1407,6 +1462,7 @@ mod tests {
             &whole(),
             None,
             Some("tenant_id = 42"),
+            None,
             None,
         );
         assert!(
@@ -1447,6 +1503,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             sql.contains(&pg2osync_source::aggregate::count_subquery(&spec, None)),
@@ -1483,6 +1540,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(sql.contains("c0.k = p.\"id\""), "{sql}");
         assert!(sql.contains("a0.k = p.\"id\""), "{sql}");
@@ -1509,6 +1567,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(
             sql,
@@ -1528,6 +1587,7 @@ mod tests {
             &[],
             None,
             &whole(),
+            None,
             None,
             None,
             None,
@@ -1572,6 +1632,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             sql.contains(&pg2osync_source::children::agg_subquery(&spec, None)),
@@ -1601,6 +1662,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             sql.contains(&pg2osync_source::children::agg_subquery(&spec, None)),
@@ -1618,6 +1680,7 @@ mod tests {
             &[],
             None,
             &whole(),
+            None,
             None,
             None,
             None,
@@ -1644,6 +1707,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(sql.contains("c0.k = p.\"id\""), "{sql}");
         assert!(sql.contains("c1.k = p.\"id\""), "{sql}");
@@ -1660,6 +1724,7 @@ mod tests {
             &[],
             None,
             &whole(),
+            None,
             None,
             None,
             None,

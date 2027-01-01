@@ -10,6 +10,8 @@
 mod pg;
 mod pipeline;
 mod target;
+mod verify;
+mod verify_pipeline;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -345,6 +347,12 @@ async fn rebuild(world: Arc<World>) {
 }
 
 async fn history(world: &Arc<World>) {
+    drive(world).await;
+    world.check_index();
+}
+
+/// Write, fault and heal, then wait for the pipelines to catch up and stop.
+async fn drive(world: &Arc<World>) {
     let mut processes: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     if world.scenario.fresh_slot {
         // not in the range: it would hold the generator's lock for the loop
@@ -441,7 +449,6 @@ async fn history(world: &Arc<World>) {
     if stopped.await.is_err() {
         world.violation("a process did not stop".into());
     }
-    world.check_index();
 }
 
 #[cfg(test)]

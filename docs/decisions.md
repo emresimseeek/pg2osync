@@ -1950,6 +1950,25 @@ explainable is that a target is a document store with versions. Someone who
 needs a side effect per change has the database's own tools — LISTEN/NOTIFY, a
 trigger — or a CDC platform built to fan out.
 
+## Comparing a running pipeline's index with its tables
+
+`verify` reads rows and documents and compares them in pg2osync. A checksum per
+key range is not possible: a document is not its row, so PostgreSQL cannot
+compute it, and no target computes one over a range. A hash stored in every
+document would read less from the index, but needs one rewrite of every
+document and misses a hand edit that leaves the hash.
+
+A repair is versioned by the `_version` of the document it replaces, not by the
+log position as the load versions its rows: a commit can be in the log and not
+yet visible, and the older row would overwrite it for good. This rests on two
+things. The stream writes a transaction only once it is visible. And the
+document is read before the row, so that the row is at least as new as the
+version taken from the document.
+
+A missing document is written at the lowest version of the generation, which a
+delete marker refuses. A marker lives for `index.gc_deletes`, which is why a
+repair not sent within half of it is dropped and found again later.
+
 ## The Kubernetes operator
 
 **A separate binary, a separate image, and no new dependency in the pipeline.**

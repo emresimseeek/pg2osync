@@ -23,6 +23,7 @@ binary, one TOML file — no Logstash, no Kafka, no Redis, no JVM.
 - Nested children, many-to-many junctions, aggregates, parent-child joins and per-row indices kept live
 - Projections, row filters, renames, derived IDs, routing and transforms including keyed pseudonyms
 - Read-your-writes (`GET /synced`), reconcile, re-snapshot, zero-downtime re-index and quarantine
+- `verify`: the running pipeline compares its indices with its tables and repairs what differs (PostgreSQL, off by default)
 - Prometheus metrics, Grafana dashboard, JSON logs and OpenTelemetry traces
 
 ## Quickstart

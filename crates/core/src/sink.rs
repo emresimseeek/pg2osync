@@ -218,6 +218,19 @@ fn head_and_tail(pattern: &str) -> Option<(&str, &str)> {
     Some((pattern.split_once('*')?.0, pattern.rsplit_once('*')?.1))
 }
 
+/// A document as the target holds it, with what a comparison and a repair need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredDocument {
+    pub source: Value,
+    /// The external version it was written under.
+    pub version: u64,
+    pub routing: Option<String>,
+    /// Both change on every write, so an unchanged pair means nobody has
+    /// written the document in between.
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
 /// One document returned by `scan_keys_guarded`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScannedKey {
@@ -340,9 +353,29 @@ pub trait Sink: Send + Sync {
         ids: &[(String, Option<String>)],
     ) -> Result<Vec<Option<Value>>, CoreError>;
 
+    /// Fetch documents by `(id, routing)` with their version and routing, as
+    /// they are now rather than as of the last refresh. `None` where there is
+    /// no such document. A target that cannot say says so.
+    async fn get_stored(
+        &self,
+        _index: &str,
+        _ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<StoredDocument>>, CoreError> {
+        Err(CoreError::Sink(
+            "this target cannot read documents with their versions".into(),
+        ))
+    }
+
     /// Write a batch. On success the ack reports the batch's last position;
     /// the engine may only checkpoint up to that position.
     async fn write(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError>;
+
+    /// Write repairs: documents versioned by the one they replace, beside the
+    /// stream. A version conflict says that somebody newer was first, which is
+    /// their ordinary outcome, so no version counts as ahead of the source.
+    async fn write_repairs(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+        self.write(batch).await
+    }
 
     /// Clear all documents of an index after a source-side TRUNCATE.
     ///

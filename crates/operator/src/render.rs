@@ -13,7 +13,9 @@ use serde_json::Value;
 use crate::crd::{ConfigTree, Invalid, Pg2osyncSpec, Table};
 
 /// The order sections appear in the rendered file.
-const SECTIONS: [&str; 6] = ["source", "target", "engine", "metrics", "api", "log"];
+const SECTIONS: [&str; 7] = [
+    "source", "target", "engine", "verify", "metrics", "api", "log",
+];
 
 fn scalar(value: &Value) -> String {
     // Every TOML scalar and array of scalars has the same JSON form, and a
@@ -40,10 +42,11 @@ fn should_inject_target_ca(tree: &ConfigTree, target_ca_path: Option<&str>) -> b
 pub fn render_tree(tree: &ConfigTree, target_ca_path: Option<&str>) -> String {
     let mut out = String::new();
     let inject_ca = should_inject_target_ca(tree, target_ca_path);
-    let sections: [&Option<Table>; 6] = [
+    let sections: [&Option<Table>; 7] = [
         &tree.source,
         &tree.target,
         &tree.engine,
+        &tree.verify,
         &tree.metrics,
         &tree.api,
         &tree.log,

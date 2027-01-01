@@ -26,6 +26,7 @@
 #   msrv                 minimum supported Rust version        (ci.yml)
 #   e2e-postgres         e2e PostgreSQL to OpenSearch          (ci.yml)
 #   e2e-mysql            e2e MySQL to OpenSearch               (ci.yml)
+#   e2e-verify           e2e verify compares and repairs       (ci.yml)
 #   e2e-multi-source     e2e several sources in one process    (ci.yml)
 #   docker               container image builds                (ci.yml)
 #   helm                 helm chart lints                      (ci.yml)
@@ -100,7 +101,7 @@ MATRIX=auto
 PR_TITLE=""
 PR_TITLE_GIVEN=0
 
-ALL_JOBS="lint msrv e2e-postgres e2e-mysql e2e-multi-source
+ALL_JOBS="lint msrv e2e-postgres e2e-verify e2e-mysql e2e-multi-source
 docker helm docs
 pr-title audit
 compat-postgres15 compat-timescaledb compat-supabase compat-opensearch3 compat-quorix compat-elasticsearch
@@ -615,6 +616,20 @@ job_e2e_postgres() {
   conformance_kit http://localhost:9200 || return 1
 }
 
+job_e2e_verify() {
+  if [ "$ISOLATED" = 1 ]; then
+    cell_start "$CELL_PG" "$CELL_OS" || return 1
+    cell_opensearch "$OS_IMAGE" || return 1
+    cell_postgres "$PG_IMAGE" || return 1
+    PG_CONTAINER=$CELL_PG PG_PORT=$CELL_PG_PORT OS_URL=$CELL_OS_URL \
+      E2E_LOG=$RUN_DIR/e2e-verify-pipeline.log ./dev/e2e-verify.sh || return 1
+    return 0
+  fi
+  dev_stack_up || return 1
+  release_build || return 1
+  E2E_LOG=$RUN_DIR/e2e-verify-pipeline.log ./dev/e2e-verify.sh || return 1
+}
+
 # The reference target answering the same conformance suite the newest one
 # does. A step of the job rather than a section of the suite, because the
 # compatibility cells run that suite from a prebuilt binary and have no reason
@@ -964,7 +979,7 @@ if [ "$FAST" = 1 ]; then
   warn "--fast: the e2e suites, the image build and the matrix are skipped."
   warn "It is a quick loop, not the definition of done. Run the whole script"
   warn "before you push, or CI finds what this one did not look at."
-  SKIP="$SKIP e2e-postgres e2e-mysql e2e-multi-source docker"
+  SKIP="$SKIP e2e-postgres e2e-verify e2e-mysql e2e-multi-source docker"
 fi
 if [ "$MATRIX" = never ]; then
   warn "--no-matrix: the compatibility cells are skipped. If they would have run,"
@@ -975,6 +990,7 @@ echo
 run_job lint "fmt + clippy + unit tests"
 run_job msrv "minimum supported Rust version"
 run_job e2e-postgres "e2e PostgreSQL to OpenSearch"
+run_job e2e-verify "e2e verify compares and repairs"
 run_job e2e-mysql "e2e MySQL to OpenSearch"
 run_job e2e-multi-source "e2e several sources in one process"
 run_job docker "container image builds"

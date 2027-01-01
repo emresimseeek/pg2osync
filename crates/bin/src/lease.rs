@@ -738,6 +738,19 @@ impl Sink for FencedSink {
             .await
     }
 
+    async fn write_repairs(&self, batch: Vec<LsnOp>) -> Result<SinkAck, CoreError> {
+        self.state.ensure_valid(self.pinned_gen).await?;
+        self.inner.write_repairs(batch).await
+    }
+
+    async fn get_stored(
+        &self,
+        index: &str,
+        ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<pg2osync_core::sink::StoredDocument>>, CoreError> {
+        self.inner.get_stored(index, ids).await
+    }
+
     async fn delete_if_unchanged(
         &self,
         deletes: Vec<ConditionalDelete>,

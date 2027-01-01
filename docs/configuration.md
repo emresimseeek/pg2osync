@@ -1914,6 +1914,34 @@ the document is recorded with its position before the position is acknowledged,
 so nothing is lost, but the transaction it belonged to is applied without it.
 `pg2osync rejects --replay` puts it back once the mapping is fixed.
 
+## `[verify]`
+
+Compares the indices with the tables while the pipeline runs, and repairs what
+differs. PostgreSQL sources in logical replication only; off unless enabled.
+How it works and what it leaves out is in
+[Verifying the index](operations.md#verifying-the-index).
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Run passes beside the stream |
+| `repair` | `true` | `false` only reports what differs |
+| `rows_per_sec` | `5000` | The most a pass reads; it never speeds up by itself |
+| `chunk_rows` | `5000` | The most rows read, compared and settled at a time; a range also ends at 8 MiB of documents, see below |
+| `pass_interval` | `"24h"` | The earliest start of a pass after the one before started |
+| `max_pass_age` | `"7d"` | Warn when no pass has completed for this long |
+| `max_lag` | `"30s"` | Pause while the pipeline is further behind than this |
+| `max_repairs_per_pass` | `1000` | Beyond this a pass goes on counting and writes nothing |
+
+A duration is a number and one of `s`, `m`, `h` or `d`.
+
+**Memory.** A pass holds at most 8 MiB of documents of a range, and up to four
+copies of them while it settles what differs; a single row above that is taken
+alone. Measured on 20,000 rows of 30 kB and 200 rows of 1 MB, the peak resident
+memory of the process was 15 MiB streaming without `verify`, 113 MiB during a
+pass, and 133 MiB during a pass where every document differed. Plan for about
+120 MiB on top of what the pipeline needs, more where single documents are
+many megabytes.
+
 ## `[api]`
 
 The read-your-writes endpoint. Off by default: it is a surface applications
@@ -1975,7 +2003,7 @@ never calls this and pays nothing.
 | `bind` | `127.0.0.1:9100` | Listen address; use `0.0.0.0:9100` in a container |
 | `token_env` | unset | Variable holding a bearer token required on `/metrics` |
 
-Only `GET /metrics`, `GET /healthz`, `GET /healthz/<name>`, `GET /readyz` and
+Only `GET /metrics`, `GET /status`, `GET /healthz`, `GET /healthz/<name>`, `GET /readyz` and
 `GET /readyz/<name>` are served; anything else is a 404. None of the health or
 readiness endpoints is ever authenticated, because a kubelet probe has nowhere
 to keep a token and a probe that fails on a missing one would disrupt a healthy
@@ -1983,6 +2011,10 @@ pipeline. `/healthz` is liveness only; `/healthz/<name>` is per-source
 liveness; `/readyz` and `/readyz/<name>` return `503` while a source is not
 `streaming` or its replication slot is invalidated — see
 [operations](operations.md#health) for what each answers.
+
+`GET /status` answers JSON with each source's state and, where
+[`[verify]`](#verify) is enabled, what it found; it takes the same token as
+`/metrics`.
 
 With `token_env` set, Prometheus sends the same token:
 
@@ -2194,6 +2226,7 @@ What a reload does with each option:
 | `[log] filter` | **Applied**, unless `RUST_LOG` is set |
 | `[engine] write_concurrency`, `on_permanent_rejection`, `max_rejects` | **Restart** — the sink task is built with them |
 | `[source] *`, `[target] *` | **Restart** — they name the stream, and the checkpoint is bound to it. `[source] name` is the exception: only a [directory of configs](#a-directory-of-configs) reads it, so a running pipeline is indifferent to it |
+| `[verify] *` | **Restart** — the comparing task is started with it |
 | `[metrics] *`, `[api] *`, any `*_env` | **Restart** — a listener is bound once, and the environment is fixed at exec |
 | `[sync.<key>] table`, `index`, `id`, `primary_key`, `append_only`, `routing`, `fan_out`, `join`, `children` | **Rebuild** — see below |
 | `[sync.<key>] columns`, `exclude_columns`, `transform`, `fields`, `constants`, `where`, `pipeline`, `soft_delete`, `mapping_file` | **Re-snapshot** — see below |

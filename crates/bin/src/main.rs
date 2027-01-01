@@ -14,6 +14,7 @@ mod run;
 #[cfg(test)]
 mod sim;
 mod supervisor;
+mod verify;
 mod workspace;
 
 use anyhow::{Context, Result, bail};
@@ -1867,6 +1868,20 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
         pattern: &str,
     ) -> Result<Vec<(String, String)>, pg2osync_core::CoreError> {
         self.inner.list_aliases(pattern).await
+    }
+    async fn write_repairs(
+        &self,
+        batch: Vec<pg2osync_core::sink::LsnOp>,
+    ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+        self.inner.write_repairs(batch).await
+    }
+
+    async fn get_stored(
+        &self,
+        index: &str,
+        ids: &[(String, Option<String>)],
+    ) -> Result<Vec<Option<pg2osync_core::sink::StoredDocument>>, pg2osync_core::CoreError> {
+        self.inner.get_stored(index, ids).await
     }
     async fn index_gc_deletes(
         &self,
