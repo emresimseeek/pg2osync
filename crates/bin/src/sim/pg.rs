@@ -455,8 +455,11 @@ impl Pg {
                     std::mem::swap(&mut new_a.slot, &mut new_b.slot);
                     changes.push(self.update(a, &old_a, a, &new_a));
                     changes.push(self.update(b, &old_b, b, &new_b));
-                    touched.push(self.doc_id(a, &new_a));
-                    touched.push(self.doc_id(b, &new_b));
+                    // each of the two documents is removed by one row's change
+                    // and written by the other's
+                    for (id, row) in [(a, &new_a), (b, &new_b), (a, &old_a), (b, &old_b)] {
+                        touched.push(self.doc_id(id, row));
+                    }
                     self.rows.insert(a, new_a);
                     self.rows.insert(b, new_b);
                     world.count("two rows swap their document id");
@@ -762,6 +765,13 @@ impl ReplicationConnection for Connection {
             return;
         }
         let target = self.world.target.lock().unwrap();
+        if lsn.0 > target.checkpointed() {
+            self.world.violation(format!(
+                "the slot was confirmed to {}, past the checkpoint at {}",
+                lsn.0,
+                target.checkpointed()
+            ));
+        }
         let from = pg.confirmed;
         for txn in pg
             .log

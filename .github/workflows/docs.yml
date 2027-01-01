@@ -11,10 +11,12 @@ on:
 permissions:
   contents: read
 
-# A queued deployment should replace an older one rather than cancel the run
-# that is already publishing, which would leave the site half-updated.
+# Only the runs from main deploy, so only they share one group: a queued
+# deployment should replace an older one rather than cancel the run that is
+# already publishing, which would leave the site half-updated. A group holds one
+# queued run, so pull requests in it would cancel each other.
 concurrency:
-  group: pages
+  group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}
   cancel-in-progress: false
 
 env:

@@ -331,10 +331,11 @@ impl Process {
             world.loaded.store(timeline, Ordering::Relaxed);
             Ok::<(), anyhow::Error>(())
         };
+        let mut wal = WalSource::new(self.wal_config(version_base))
+            .with_transactions(Arc::new(pg::Server::connect(world.clone())))
+            .with_silence_limit(Duration::from_secs(60), !world.scenario.mute_walsender);
+        let mut held = None;
         let replicate = async {
-            let mut wal = WalSource::new(self.wal_config(version_base))
-                .with_transactions(Arc::new(pg::Server::connect(world.clone())))
-                .with_silence_limit(Duration::from_secs(60), !world.scenario.mute_walsender);
             let closed = events_tx.clone();
             // as `run` does: from wherever the slot is
             // `run` compares the timeline when it plans an attempt, not when
@@ -344,8 +345,10 @@ impl Process {
                 world.count("promotion between the plan and the replication start");
                 anyhow::bail!("the server was promoted");
             }
-            let connection = pg::Connection::open(world.clone(), self.id, 0)
-                .map_err(|e| pg2osync_source::SourceError::connect("replication failed", e))?;
+            let connection = held.insert(
+                pg::Connection::open(world.clone(), self.id, 0)
+                    .map_err(|e| pg2osync_source::SourceError::connect("replication failed", e))?,
+            );
             since.mark_connected();
             let result = tokio::select! {
                 biased;
@@ -382,6 +385,19 @@ impl Process {
                 return Err(anyhow::Error::from(e).context("engine stopped"));
             }
             Err(join) => world.violation(format!("the engine panicked: {join}")),
+        }
+        // as `run` does
+        if let Some(mut connection) = held
+            && *self.shutdown.borrow()
+            && lease.status() == crate::lease::LeaseStatus::Held
+            && result.as_ref().err().is_none_or(|e| {
+                matches!(
+                    e.downcast_ref::<pg2osync_source::SourceError>(),
+                    Some(pg2osync_source::SourceError::ChannelClosed)
+                )
+            })
+        {
+            wal.finish(&mut connection, None).await;
         }
         if let Err(e) = result {
             world.trace(|| format!("attempt failed: {e:#}"));

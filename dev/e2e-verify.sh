@@ -55,7 +55,14 @@ refresh() {
   curl -s -XPOST "$OS/_refresh" > /dev/null
   curl -s -XPOST "$OS/.pg2osync_meta/_refresh" > /dev/null
 }
-synced()  { curl -s "http://127.0.0.1:$API/synced?timeout=20000" > /dev/null; refresh; }
+# a refused or timed out /synced fails the run: what follows it would read
+# whatever happens to be written by then
+synced() {
+  local answer
+  answer=$(curl -s -w ' %{http_code}' "http://127.0.0.1:$API/synced?timeout=20000")
+  [ "${answer##* }" = 200 ] || bad "/synced did not answer 200: $answer"
+  refresh
+}
 os()      { curl -s -X"$1" "$OS/$2" -H 'content-type: application/json' ${3:+-d "$3"} > /dev/null; }
 
 # Read one value out of /status, 0 where it is not there yet.
@@ -414,8 +421,14 @@ say "7. A table with no row for a full index"
 # into deletes of the pipeline's own
 sync_spawn "$WORK/plain.toml"
 wait_for "the pipeline" streaming
+pg "UPDATE vf_items SET v = v WHERE id IN ('i1', 'i2')"
 synced
 sync_stop
+# inserts, updates and deletes the slot would deliver at the next start
+check "a clean stop leaves nothing to deliver again" "$(pg "SELECT count(*)
+  FROM pg_logical_slot_peek_binary_changes('$SLOT', NULL, NULL,
+    'proto_version', '1', 'publication_names', '${SLOT}_pub')
+  WHERE get_byte(data, 0) IN (73, 85, 68)")" 0
 forget_pass
 items_left() { refresh; curl -s "$OS/$ITEMS/_count" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["count"])'; }
 # as a mistyped filter would: no row is one the index should have

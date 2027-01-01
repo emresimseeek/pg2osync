@@ -172,6 +172,11 @@ Two numbers come from the source's side, never from the engine:
   Acknowledging further would let the database recycle history for rows that
   are not indexed yet — the classic way CDC pipelines lose data on
   crash-restart.
+- **The slot follows the checkpoint.** A PostgreSQL position is confirmed when
+  its checkpoint is written, and a clean stop confirms the last one before it
+  closes the replication connection, waiting at most 5 seconds for the server
+  to take it. A stop after a halt, an error or a lost lease confirms nothing
+  further, and the next start reads from where the slot stands.
 - **Written or recorded, before acknowledged.** A document the target refuses
   permanently halts the source immediately by default (no retry, no reload; in a
   single-source process it exits non-zero with the index, id, target error and

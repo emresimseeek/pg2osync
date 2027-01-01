@@ -114,7 +114,14 @@ await_jq() {
     sleep 0.5
   done
 }
-synced()    { curl -s "http://127.0.0.1:$((PORT_BASE + 32))/synced?refresh=true&timeout=10000" > /dev/null; refresh; }
+# a refused or timed out /synced fails the run: what follows it would read
+# whatever happens to be written by then
+synced() {
+  local answer
+  answer=$(curl -s -w ' %{http_code}' "http://127.0.0.1:$((PORT_BASE + 32))/synced?refresh=true&timeout=10000")
+  [ "${answer##* }" = 200 ] || bad "/synced did not answer 200: $answer"
+  refresh
+}
 
 start_sync() { sync_spawn "$CONFIG"; }
 stop_sync()  { sync_stop; }
@@ -1862,6 +1869,10 @@ server_id = $ELSID
 url = "$OS"
 flavor = "$TARGET_FLAVOR"
 
+[api]
+enabled = true
+bind = "127.0.0.1:$((PORT_BASE + 32))"
+
 [metrics]
 bind = "127.0.0.1:$((PORT_BASE + 26))"
 
@@ -1932,7 +1943,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 check "a member added to the list gains a document" "$(os_rstatus e2e_mysql_element link-9-3 note-3)" "200"
-synced 2> /dev/null || { sleep 2; refresh; }
+synced
 check "the member dropped from the list loses its document" "$(os_rstatus e2e_mysql_element link-9-2 note-2)" "404"
 check "and the member that stayed is untouched" "$(os_rstatus e2e_mysql_element link-9-1 note-1)" "200"
 refresh
