@@ -13,6 +13,7 @@ pub mod http;
 pub mod mapping;
 pub mod metrics;
 pub mod pseudonym;
+pub mod task;
 
 use crate::mapping::{IdTemplate, IndexTarget, TableMapping};
 use pg2osync_core::checkpoint::{Checkpoint, StreamId};
@@ -26,6 +27,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use task::OwnedTask;
 use tokio::sync::{mpsc, watch};
 use tracing::Instrument;
 
@@ -396,7 +398,7 @@ pub async fn run(
         budget: Arc::default(),
         batches: ctx.cfg.write_concurrency.max(1) + 1,
     };
-    let sink_task = tokio::spawn(sink_loop(
+    let sink_task = OwnedTask::spawn(sink_loop(
         batch_rx,
         ctx.sink.clone(),
         ctx.ack_tx.clone(),
@@ -421,7 +423,7 @@ pub async fn run(
     // effect — one interval late, since the sleep already under way is the old
     // one and cutting it short would persist a checkpoint nobody asked for.
     let ckpt_settings = ctx.settings.clone();
-    let ckpt_task = tokio::spawn(async move {
+    let ckpt_task = OwnedTask::spawn(async move {
         let mut last_persisted: Option<Position> = None;
         let mut ckpt_done_rx = ckpt_done_rx;
         loop {
@@ -2538,7 +2540,7 @@ async fn sink_loop(
                     // one request's body does not hold up sending another: past the
                     // target's own limit that serialization is the next cost.
                     inflight.push_back((
-                        tokio::spawn(
+                        OwnedTask::spawn(
                             async move {
                                 let mut result = sink.write(batch).await;
                                 if let Ok(ack) = &mut result {
@@ -2604,27 +2606,27 @@ async fn sink_loop(
             break;
         }
     }
-    if let Some(err) = halt_err {
-        // Abort open requests and wait for their tasks to exit so nothing keeps
-        // writing to the target after the pipeline has stopped.
-        while let Some((handle, _)) = inflight.pop_front() {
-            handle.abort();
-            let _ = handle.await;
-        }
-        return Err(err);
-    }
     // The engine is done sending, so what is still open is the last of the
     // work: dropping it here would discard writes that have already happened.
-    if let Some(err) = drain(&mut inflight, &mut acks).await {
-        return Err(err);
+    if halt_err.is_none() {
+        halt_err = drain(&mut inflight, &mut acks).await;
     }
-    Ok(())
+    let Some(err) = halt_err else {
+        return Ok(());
+    };
+    // Abort open requests and wait for their tasks to exit so nothing keeps
+    // writing to the target after the pipeline has stopped.
+    while let Some((handle, _)) = inflight.pop_front() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    Err(err)
 }
 
 /// Requests open against the target, oldest first, with the `(index, id)` keys
 /// each batch touches when `write_concurrency > 1`.
 type Inflight = std::collections::VecDeque<(
-    tokio::task::JoinHandle<Result<Option<SinkAck>, CoreError>>,
+    OwnedTask<Result<Option<SinkAck>, CoreError>>,
     HashSet<(String, String)>,
 )>;
 
@@ -5838,6 +5840,44 @@ mod pipeline_tests {
         writer.task.await.ok();
         assert_eq!(sink.finished(), vec![100, 0], "both batches were written");
         assert_eq!(*writer.acked.borrow_and_update(), Some(at(100)));
+    }
+
+    /// A write that outlives its engine sends the old batch, and retries it,
+    /// beside the attempt that follows.
+    #[tokio::test]
+    async fn no_write_stays_open_once_the_engine_has_returned() {
+        // the stream breaks with two requests open and the older one fails,
+        // and the engine's task is aborted with the same two open
+        for aborted in [false, true] {
+            let sink = GatedSink::new(Some(100));
+            // room for a third, so the loop waits for commands and not for
+            // the oldest write
+            let writer = writer(sink.clone(), 3);
+            for lsn in [100, 200] {
+                let write =
+                    SinkCommand::Write(batch_at(lsn), HashMap::new(), tracing::Span::none(), None);
+                writer.commands.send(write).await.expect("writer running");
+            }
+            sink.await_open(2).await;
+            if aborted {
+                writer.task.abort();
+                assert!(writer.task.await.unwrap_err().is_cancelled());
+                // the writes are cancelled when the scheduler next runs them
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(sink.release.receiver_count(), 0);
+            } else {
+                drop(writer.commands);
+                // the writer is draining by the time the older write fails
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                sink.release.send_replace(100);
+                writer.task.await.expect("joined").expect_err("refused");
+                assert_eq!(sink.release.receiver_count(), 0);
+            }
+        }
     }
 
     #[tokio::test]
