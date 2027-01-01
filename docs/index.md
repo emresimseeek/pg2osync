@@ -106,7 +106,7 @@ not expressions) — if you need those, you want Kafka.
 | | Status |
 |---|---|
 | **PostgreSQL → OpenSearch** (logical replication) | ✅ full suite on every pull request (PostgreSQL 17, OpenSearch 2.19.6); OpenSearch 3.10.0 nightly |
-| PostgreSQL → Quorix 1.x | ✅ full suite nightly (Quorix 1.2.1) |
+| PostgreSQL → Quorix 1.x | ✅ full suite nightly (Quorix 1.3.0) |
 | PostgreSQL → Elasticsearch 8.x | ✅ full suite nightly |
 | PostgreSQL-derived services | ✅ TimescaleDB and Supabase's image run the full suite nightly (plain tables; hypertables are not published); RDS, Aurora and Neon speak the same pgoutput and `validate` names each one's switch — CockroachDB is wire-compatible, not replication-compatible: [what is proven and what is argued](compatibility.md#postgresql-derived-services) |
 | **MySQL 8.0 / MariaDB 10.6+ → any of the above** | ✅ MySQL 8.0 on every pull request; MySQL 8.4 and MariaDB 10.6/11.8 nightly |
