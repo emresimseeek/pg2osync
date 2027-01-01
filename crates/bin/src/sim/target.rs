@@ -40,6 +40,16 @@ pub(crate) struct Target {
     /// The process that last wrote the lease document.
     lease_owner: Option<usize>,
     truncated: u64,
+    /// Documents left as an earlier write of their own transaction had them,
+    /// by a request that arrived after its sender had given it up: both writes
+    /// carry the commit's version, which the target cannot order. A known
+    /// limit, which a pass of `verify` repairs.
+    pub(crate) overtaken: BTreeSet<String>,
+    /// Documents a sweep removed, whose marker carries the version it found
+    /// and so does not outrank a later write that had not arrived.
+    swept: BTreeSet<String>,
+    /// How often the index has been built anew.
+    built: u64,
     /// Documents brought back by a request that arrived after its sender had
     /// given it up. A TRUNCATE and the sweep of a new generation leave no
     /// marker for a document that has not arrived, and a row written and
@@ -70,6 +80,7 @@ impl Target {
     /// A new index in the place of the old one.
     pub(crate) fn empty_index(&mut self) {
         self.documents.clear();
+        self.built += 1;
     }
 
     pub(crate) fn forget_seen(&mut self) {
@@ -114,6 +125,14 @@ impl Target {
                 seq_no: self.seq_no,
             },
         );
+    }
+
+    /// A write of the version the document has, as a late request of the same
+    /// transaction makes it.
+    pub(super) fn repeat(&mut self, id: &str, source: Option<Value>) {
+        let version = self.current(id).expect("the document is there");
+        let action = if source.is_some() { "index" } else { "delete" };
+        self.apply(action, id, version, source);
     }
 
     /// A document as a read by id finds it.
@@ -243,9 +262,27 @@ fn answer(world: &World, lines: &[u8], from: &str, abandoned: bool) -> (u16, Val
             let absent = target.documents.get(id).is_none_or(|d| d.source.is_none());
             let unguarded = version <= target.truncated
                 || target.stale_generation(version)
+                || target.swept.contains(id)
                 // deleted by the transaction that wrote it, at the same version
                 || target.current(id) == Some(version);
-            if abandoned && source.is_some() && absent && unguarded {
+            // exactly one case leaves a wrong document and is no fault: an
+            // earlier write of a transaction that wrote the document again,
+            // arriving after the later one
+            let base = target.index_base.get(INDEX).copied().unwrap_or(0);
+            let earlier = from.contains("sent")
+                && target.current(id) == Some(version)
+                && target.documents.get(id).and_then(|d| d.source.as_ref()) != source.as_ref()
+                && world.pg.lock().unwrap().writes_twice(id, version, base);
+            if earlier {
+                world.count("document overtaken at an equal version");
+                target.overtaken.insert(id.to_string());
+            } else if !from.contains("sent") {
+                target.overtaken.remove(id);
+            }
+            // one of a generation that is over may arrive behind its sweep
+            // while its sender still waits
+            let late = from.contains("sent") && target.stale_generation(version);
+            if (abandoned || late) && source.is_some() && absent && unguarded {
                 world.count("document revived by an abandoned request");
                 target.revived.insert(id.to_string());
             } else if !abandoned {
@@ -339,11 +376,15 @@ impl Wire {
                 let ms = world.rng().n(20_000);
                 let delay = Duration::from_millis(ms);
                 let late = format!("{from} (sent {ms} ms ago)");
+                let built = world.target.lock().unwrap().built;
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
                     // a suspended sender can no more recall it than one that gave up
                     let abandoned = tx.is_closed() || world.is_paused(process);
-                    let _ = tx.send(answer(&world, &lines, &late, abandoned));
+                    // an index built anew has a name of its own
+                    if world.target.lock().unwrap().built == built {
+                        let _ = tx.send(answer(&world, &lines, &late, abandoned));
+                    }
                 });
                 rx.await.map_err(|e| e.to_string())
             }
@@ -530,6 +571,7 @@ impl Sink for ModelSink {
             match version {
                 Some(version) => {
                     target.put(&delete.id, version + 1, None);
+                    target.swept.insert(delete.id.clone());
                     outcome.deleted += 1;
                     self.world.count("stale document swept");
                 }

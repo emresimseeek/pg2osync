@@ -20,6 +20,15 @@ const TEXT: u32 = 25;
 pub(crate) struct Row {
     pub(crate) slot: i64,
     pub(crate) body: String,
+    /// The value in the column that comes and goes, `None` for NULL.
+    pub(crate) extra: Option<i64>,
+}
+
+/// A column added to the table while the pipeline runs.
+#[derive(Clone, Copy)]
+struct Extra {
+    name: &'static str,
+    int: bool,
 }
 
 /// One committed transaction.
@@ -27,6 +36,8 @@ pub(crate) struct Txn {
     pub(crate) lsn: u64,
     xid: u32,
     changes: Vec<Vec<u8>>,
+    /// The table as the changes describe it.
+    relation: Vec<u8>,
     /// The documents it writes or removes, which the target has to have seen
     /// before the slot may pass it.
     pub(crate) touched: Vec<String>,
@@ -55,8 +66,11 @@ pub(crate) struct Pg {
     holder: Option<usize>,
     identity_full: bool,
     derived_id: bool,
+    extra: Option<Extra>,
     next_key: i64,
     next_value: i64,
+    /// TRUNCATEs committed so far, as the file of the table tells them.
+    pub(crate) truncations: u64,
     poisoned: bool,
 }
 
@@ -75,18 +89,6 @@ fn tuple(values: &[Option<String>]) -> Vec<u8> {
     out
 }
 
-fn full_tuple(id: i64, row: &Row) -> Vec<u8> {
-    tuple(&[
-        Some(id.to_string()),
-        Some(row.slot.to_string()),
-        Some(row.body.clone()),
-    ])
-}
-
-fn key_tuple(id: i64) -> Vec<u8> {
-    tuple(&[Some(id.to_string()), None, None])
-}
-
 fn message(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let mut out = vec![tag];
     if tag != b'T' {
@@ -99,6 +101,85 @@ fn message(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
 }
 
 impl Pg {
+    fn full_tuple(&self, id: i64, row: &Row) -> Vec<u8> {
+        let mut values = vec![
+            Some(id.to_string()),
+            Some(row.slot.to_string()),
+            Some(row.body.clone()),
+        ];
+        if self.extra.is_some() {
+            values.push(row.extra.map(|v| v.to_string()));
+        }
+        tuple(&values)
+    }
+
+    fn key_tuple(&self, id: i64) -> Vec<u8> {
+        let mut values = vec![Some(id.to_string()), None, None];
+        values.extend(self.extra.map(|_| None));
+        tuple(&values)
+    }
+
+    /// The document a read of the row gives now.
+    pub(crate) fn row_doc(&self, id: i64, row: &Row) -> Value {
+        let mut doc = json!({"id": id, "slot": row.slot, "body": row.body});
+        if let Some(extra) = self.extra {
+            doc[extra.name] = match row.extra {
+                None => Value::Null,
+                Some(v) if extra.int => json!(v),
+                Some(v) => json!(v.to_string()),
+            };
+        }
+        doc
+    }
+
+    /// `ALTER TABLE`: a column added, dropped, renamed or retyped, or the
+    /// replica identity changed. None of it writes a change of a row, and no
+    /// row's values are read again by the stream for it.
+    fn alter(&mut self, world: &World) {
+        // drawn before the match, which would hold the generator for its arms
+        let draw = world.rng().n(5);
+        match (draw, self.extra) {
+            (4, _) if !self.derived_id => {
+                // a derived id is refused at a start without FULL, and set
+                // back while running it goes stale: a fault that is filed
+                self.identity_full = !self.identity_full;
+                world.count("replica identity changed");
+            }
+            (_, None) => {
+                self.extra = Some(Extra {
+                    name: "extra",
+                    int: world.rng().percent(50),
+                });
+                world.count("column added");
+            }
+            (0, Some(_)) => {
+                self.extra = None;
+                for row in self.rows.values_mut() {
+                    row.extra = None;
+                }
+                world.count("column dropped");
+            }
+            (1, Some(extra)) => {
+                let name = if extra.name == "extra" {
+                    "other"
+                } else {
+                    "extra"
+                };
+                self.extra = Some(Extra { name, ..extra });
+                world.count("column renamed");
+            }
+            (2, Some(extra)) => {
+                self.extra = Some(Extra {
+                    int: !extra.int,
+                    ..extra
+                });
+                world.count("column retyped");
+            }
+            _ => {}
+        }
+        world.trace(|| "alter table".into());
+    }
+
     pub(crate) fn new(scenario: &Scenario, rng: &mut super::Rng) -> Self {
         let mut pg = Self {
             rows: BTreeMap::new(),
@@ -112,10 +193,12 @@ impl Pg {
             hidden: BTreeMap::new(),
             last_before: Vec::new(),
             holder: None,
+            extra: None,
             identity_full: scenario.identity_full,
             derived_id: scenario.derived_id,
             next_key: 0,
             next_value: 0,
+            truncations: 0,
             poisoned: false,
         };
         for _ in 0..rng.n(8) {
@@ -132,6 +215,7 @@ impl Pg {
         Row {
             slot: self.next_value,
             body: format!("b{}", self.next_value),
+            extra: self.extra.map(|_| self.next_value),
         }
     }
 
@@ -146,13 +230,17 @@ impl Pg {
     pub(crate) fn documents(&self, _: &Scenario) -> BTreeMap<String, Value> {
         self.rows
             .iter()
-            .map(|(id, row)| {
-                (
-                    self.doc_id(*id, row),
-                    json!({"id": id, "slot": row.slot, "body": row.body}),
-                )
-            })
+            .map(|(id, row)| (self.doc_id(*id, row), self.row_doc(*id, row)))
             .collect()
+    }
+
+    /// Whether the transaction whose writes carry `version`, in a generation
+    /// that counts from `base`, writes this document more than once.
+    pub(crate) fn writes_twice(&self, id: &str, version: u64, base: u64) -> bool {
+        self.log.iter().any(|t| {
+            (t.lsn == version || base + t.lsn == version)
+                && t.touched.iter().filter(|touched| *touched == id).count() > 1
+        })
     }
 
     /// Whether the pipeline is done: nothing left to load on this timeline,
@@ -254,12 +342,16 @@ impl Pg {
         out.extend_from_slice(&REL_ID.to_be_bytes());
         out.extend_from_slice(b"public\0posts\0");
         out.push(if self.identity_full { b'f' } else { b'd' });
-        out.extend_from_slice(&3u16.to_be_bytes());
-        for (name, oid, key) in [
+        let mut columns = vec![
             ("id", INT8, true),
             ("slot", INT8, false),
             ("body", TEXT, false),
-        ] {
+        ];
+        if let Some(extra) = self.extra {
+            columns.push((extra.name, if extra.int { INT8 } else { TEXT }, false));
+        }
+        out.extend_from_slice(&(columns.len() as u16).to_be_bytes());
+        for (name, oid, key) in columns {
             out.push(u8::from(key || self.identity_full));
             out.extend_from_slice(name.as_bytes());
             out.push(0);
@@ -275,8 +367,8 @@ impl Pg {
         self.next_key += 1;
         let id = self.next_key;
         let changes = vec![
-            message(b'I', &[b"N", &full_tuple(id, &row)]),
-            message(b'D', &[b"K", &key_tuple(id)]),
+            message(b'I', &[b"N", &self.full_tuple(id, &row)]),
+            message(b'D', &[b"K", &self.key_tuple(id)]),
         ];
         let touched = vec![self.doc_id(id, &row)];
         self.commit(changes, touched)
@@ -286,6 +378,10 @@ impl Pg {
     pub(crate) fn transaction(&mut self, world: &World) {
         // a transaction that changes nothing must not leave the last one to hide
         self.last_before.clear();
+        // it takes an exclusive lock, so no commit is on its way
+        if world.scenario.ddl && self.hidden.is_empty() && world.rng().percent(12) {
+            self.alter(world);
+        }
         let before = self.rows.clone();
         let locked: Vec<i64> = self.hidden.values().flatten().map(|(id, _)| *id).collect();
         let mut changes = Vec::new();
@@ -310,7 +406,7 @@ impl Pg {
                     }
                     self.next_key += 1;
                     let id = self.next_key;
-                    changes.push(message(b'I', &[b"N", &full_tuple(id, &row)]));
+                    changes.push(message(b'I', &[b"N", &self.full_tuple(id, &row)]));
                     touched.push(self.doc_id(id, &row));
                     self.rows.insert(id, row);
                     world.count("insert");
@@ -319,7 +415,8 @@ impl Pg {
                     let id = some(world);
                     let old = self.rows[&id].clone();
                     let mut row = old.clone();
-                    row.body = self.new_row().body;
+                    let new = self.new_row();
+                    (row.body, row.extra) = (new.body, new.extra);
                     changes.push(self.update(id, &old, id, &row));
                     touched.push(self.doc_id(id, &row));
                     self.rows.insert(id, row);
@@ -329,9 +426,9 @@ impl Pg {
                     let id = some(world);
                     let row = self.rows.remove(&id).unwrap();
                     changes.push(if self.identity_full {
-                        message(b'D', &[b"O", &full_tuple(id, &row)])
+                        message(b'D', &[b"O", &self.full_tuple(id, &row)])
                     } else {
-                        message(b'D', &[b"K", &key_tuple(id)])
+                        message(b'D', &[b"K", &self.key_tuple(id)])
                     });
                     touched.push(self.doc_id(id, &row));
                     world.count("delete");
@@ -376,6 +473,7 @@ impl Pg {
                     out.push(0);
                     out.extend_from_slice(&REL_ID.to_be_bytes());
                     changes.push(out);
+                    self.truncations += 1;
                     world.count("truncate");
                 }
                 _ => {}
@@ -429,6 +527,7 @@ impl Pg {
             lsn,
             xid: (self.log.len() + 700) as u32,
             changes,
+            relation: self.relation(),
             touched,
             rows_after: self.rows.clone(),
             next_key_after: self.next_key,
@@ -438,11 +537,11 @@ impl Pg {
     }
 
     fn update(&self, old_id: i64, old: &Row, id: i64, row: &Row) -> Vec<u8> {
-        let new = full_tuple(id, row);
+        let new = self.full_tuple(id, row);
         if self.identity_full {
-            message(b'U', &[b"O", &full_tuple(old_id, old), b"N", &new])
+            message(b'U', &[b"O", &self.full_tuple(old_id, old), b"N", &new])
         } else if old_id != id {
-            message(b'U', &[b"K", &key_tuple(old_id), b"N", &new])
+            message(b'U', &[b"K", &self.key_tuple(old_id), b"N", &new])
         } else {
             message(b'U', &[b"N", &new])
         }
@@ -527,7 +626,8 @@ pub(crate) struct Connection {
     /// Transactions up to here were already sent in this session.
     sent: u64,
     queue: VecDeque<ReplicationEvent>,
-    described: bool,
+    /// The description of the table sent last in this session.
+    described: Vec<u8>,
     /// The server is gone from this connection, which stays open.
     silent: bool,
 }
@@ -558,7 +658,7 @@ impl Connection {
             timeline,
             sent,
             queue: VecDeque::new(),
-            described: false,
+            described: Vec::new(),
             silent: false,
         })
     }
@@ -579,9 +679,9 @@ impl Connection {
             xid: txn.xid,
             commit_time_micros: 0,
         });
-        if !self.described {
-            self.described = true;
-            self.queue.push_back(data(pg.relation()));
+        if self.described != txn.relation {
+            self.described.clone_from(&txn.relation);
+            self.queue.push_back(data(txn.relation.clone()));
         }
         for change in &txn.changes {
             self.queue.push_back(data(change.clone()));
