@@ -362,6 +362,27 @@ form has to be rebuilt to change it.
 writes still queued for the target, so a row written just before the truncate
 cannot survive it.
 
+Because publications are created with `publish_via_partition_root = true`,
+PostgreSQL does not replicate `TRUNCATE` performed directly on an individual
+leaf partition ([PostgreSQL 17 `CREATE PUBLICATION`](https://www.postgresql.org/docs/17/sql-createpublication.html):
+*"If this is enabled, TRUNCATE operations performed directly on partitions are
+not replicated."*). Likewise, `ALTER TABLE ... DETACH PARTITION` and
+`DROP TABLE <partition>` emit no row deletes. On a parent table, those documents stay live until removed with `pg2osync
+reconcile --delete`. On a composite primary key such as `(id, created_at)`,
+`reconcile` compares each document by both its lookup column and rendered
+`_id`, so repeated `id` values across partitions are checked individually.
+If a live row for the same key renders the same index with a `_id` absent from
+the target, `reconcile` leaves that key alone and exits non-zero instead of
+deleting on a possible rendering mismatch.
+It refuses when the lookup column does not exist (for example `(tenant_id,
+item_id)` with no `id` column) or when more than 1,000 documents share one
+lookup key value in a single index — delete through the parent before
+detaching/dropping/truncating, or rebuild with `pg2osync reindex` onto an
+alias. On a partitioned child table, `reconcile --delete` does not rewrite
+embedded child arrays, so touch the affected parent rows (or run `pg2osync
+reindex` onto an alias) to refresh them.
+See [partitioned tables](../recipes/partitions.md#removing-or-truncating-partitions).
+
 `DELETE` needs the row's key, which the default replica identity provides
 when the table has one. A table with `REPLICA IDENTITY NOTHING` cannot
 replicate updates or deletes at all; pg2osync fails with the exact

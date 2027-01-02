@@ -99,10 +99,12 @@ fn apply_session_options(config: &mut tokio_postgres::Config, session: &SqlSessi
 /// document only while every session that makes text of it agrees: the stream,
 /// the copy and every re-read. They are PostgreSQL's defaults, set so that a
 /// role's or a database's own do not reach one session and not another.
-const TEXT_SETTINGS: [(&str, &str); 3] = [
+const TEXT_SETTINGS: [(&str, &str); 5] = [
     ("DateStyle", "ISO"),
     ("IntervalStyle", "postgres"),
     ("extra_float_digits", "1"),
+    ("bytea_output", "hex"),
+    ("standard_conforming_strings", "on"),
 ];
 
 /// The time zone has no value everybody already writes in, so it is the one the
@@ -598,6 +600,16 @@ mod tests {
                 .unwrap()
                 .starts_with("-c search_path=app -c lock_timeout=5000")
         );
+    }
+
+    #[test]
+    fn replication_text_options_pins_bytea_output_and_other_text_settings() {
+        let opts = replication_text_options("pg-text-opts.internal", 5432, "opts_db");
+        assert!(opts.contains("-c DateStyle=ISO"), "{opts}");
+        assert!(opts.contains("-c IntervalStyle=postgres"), "{opts}");
+        assert!(opts.contains("-c extra_float_digits=1"), "{opts}");
+        assert!(opts.contains("-c bytea_output=hex"), "{opts}");
+        assert!(opts.contains("-c standard_conforming_strings=on"), "{opts}");
     }
 
     #[test]

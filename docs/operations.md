@@ -1197,9 +1197,13 @@ That rewrites every row that exists. A document whose row was deleted stays;
 A column is read as its type's output function writes it, which is what the
 replication stream carries, by every path: the first load, the stream, the
 re-read after a change to a child row, `resnapshot` and `reindex`. Every session
-pg2osync opens sets `DateStyle` to `ISO`, `IntervalStyle` to `postgres` and
-`extra_float_digits` to `1`, so a role or a database cannot set them for one
-session and not another. The time zone is the one the role of
+pg2osync opens sets `DateStyle` to `ISO`, `IntervalStyle` to `postgres`,
+`extra_float_digits` to `1`, `bytea_output` to `hex` and
+`standard_conforming_strings` to `on`, so a role or a database cannot set them
+for one session and not another. (`client_encoding` is fixed to `UTF8` by the
+drivers; `lc_monetary` and `search_path` are not overridden, so keep them
+consistent across roles if you index `money` or `regclass` columns.) The time
+zone is the one the role of
 `source.url` is given when the process starts, and every session then uses it.
 Change a role's `timezone` only with a restart, and read the tables that hold
 `timestamptz` values again afterwards.
