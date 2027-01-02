@@ -16,6 +16,70 @@ What a major version promises here: the **configuration file** and the
 make an existing `pg2osync.toml` stop loading, or make a running pipeline
 re-read a table from the start, is a major version.
 
+## [2.2.0](https://github.com/emresimseeek/pg2osync/compare/v2.1.0...v2.2.0) (2027-01-02)
+
+
+### Features
+
+* compare a running pipeline's index with its tables and repair it ([1ce9deb](https://github.com/emresimseeek/pg2osync/commit/1ce9deb71a9b88e7b2dc83541d4ff0d42daa9a90))
+* **postgres:** warn once when composite-PK parent with children lacks unique key index ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+
+
+### Bug Fixes
+
+* **api:** wait for a running load before /synced and status --caught-up answer ([adb4eaa](https://github.com/emresimseeek/pg2osync/commit/adb4eaa2c7f9032783fd253be21eed1c4935cf41))
+* **backfill:** decode backspace, form feed and vertical tab escapes ([b8ee4a2](https://github.com/emresimseeek/pg2osync/commit/b8ee4a26e9c9d66bcbc7957c17acee55e53db406))
+* **chart:** quote sync section names and reject unsafe configs keys ([b8ee4a2](https://github.com/emresimseeek/pg2osync/commit/b8ee4a26e9c9d66bcbc7957c17acee55e53db406))
+* **cli,reload:** percent-decode URLs, quote PG tables, and send LoadFinished on hot-add ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **cli:** encode postgres rejects replay version with stream version_base ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* confirm nothing a reconnect has not written again itself ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* connect to the source and the target while one name of the DNS search list fails ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* **engine:** bound load and backlog memory by bytes ([6234250](https://github.com/emresimseeek/pg2osync/commit/6234250372e086b87760517c5c1185484153a92a))
+* **engine:** forget the claims of the first table of a transaction on its truncate ([281a437](https://github.com/emresimseeek/pg2osync/commit/281a437d90f3be50370e0c2c0675eec74e464ae5))
+* fail a resnapshot when its table is emptied while it is read ([9b57327](https://github.com/emresimseeek/pg2osync/commit/9b57327fb5d1c8b7542b03aac83cb376708025c5))
+* give a lease request more time after one that ran out of it ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* give one row one document whichever path reads it ([2f043d1](https://github.com/emresimseeek/pg2osync/commit/2f043d1c0a0ffa3761b21b9bd8b684df03878896))
+* give up on a source that goes silent without closing the connection ([4729d2d](https://github.com/emresimseeek/pg2osync/commit/4729d2d40a829d3237fd847f4c2e2f2efe89dc31))
+* halt when a change lacks the old row its sections need ([6f7efd3](https://github.com/emresimseeek/pg2osync/commit/6f7efd3d7a48ef30243d72a15b5eaffe3fc7e4ab))
+* **helm:** write tables in the structured values as TOML ([7b85a91](https://github.com/emresimseeek/pg2osync/commit/7b85a912b96b175ef0c2cbeb22b2d37c31dbd62a))
+* keep no old or deleted row from a commit that was not visible during a copy ([3568015](https://github.com/emresimseeek/pg2osync/commit/356801523f49da845c3ca07918614282110390b2))
+* keep reconcile and rejects replay from removing documents of rows that exist ([eae6f78](https://github.com/emresimseeek/pg2osync/commit/eae6f785afd319eee0898e5a3f0674c57239e7b1))
+* leave nothing running behind an attempt and sweep until no conflict ([fd540a7](https://github.com/emresimseeek/pg2osync/commit/fd540a7bed4e5948601b3e9b4993459d86f13d72))
+* let the deletion of a TRUNCATE take as long as a large index needs ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* limit how long a request to the target may take ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* **mysql,postgres:** resolve catalog primary keys in pk_columns_for and MySQL parents ([ba578f0](https://github.com/emresimseeek/pg2osync/commit/ba578f0279f3ceb58b79792ea9e9e0b1636add25))
+* **mysql:** decode 2-byte ENUM ordinals ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** encode binary keys as hex literals in child and aggregate queries ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** fix update bitmap order and fail on truncated row Eof ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** format BIT(n) cursor literals from big-endian bytes ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** guard T_HEARTBEAT with !txn_open and reset failover cursor and prefix ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** refresh parent documents when a child table is truncated ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **mysql:** unescape doubled backticks in identifier parser ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **operator:** render TOML inline tables, honor spec.image, and default metrics bind ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **poll:** cursor-page keyless tables and settle idle overlap safely ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **postgres:** check and guard replica identity on leaf partitions ([b8ee4a2](https://github.com/emresimseeek/pg2osync/commit/b8ee4a26e9c9d66bcbc7957c17acee55e53db406))
+* **postgres:** confirm the checkpoint to the slot, also at a clean stop ([d21efed](https://github.com/emresimseeek/pg2osync/commit/d21efed4c1e4bcba43da42a929cb4f0a46cf58bd))
+* **postgres:** filter generated columns inside read tx in parent refresh ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **postgres:** keep out of every document the generated columns the stream does not carry ([fe82151](https://github.com/emresimseeek/pg2osync/commit/fe82151484f4fa4819ae08ce24aefeddb9783b49))
+* **postgres:** share pinned TimeZone between source_url and admin_url ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **postgres:** use catalog primary key for children, aggregates, and poll mode ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* read and apply a MySQL or MariaDB commit only once it is visible ([b1e6ec9](https://github.com/emresimseeek/pg2osync/commit/b1e6ec9a8469c7fe268eb524d84e982ce5c7fde3))
+* **reconcile:** compare composite-key documents by lookup key and rendered id, and refuse delete on unmatched live id ([bc84faa](https://github.com/emresimseeek/pg2osync/commit/bc84faae9b77c41200c9721900a322ddef2b532d))
+* **reconcile:** refresh before scan in reconcile and verify, count real deletes, and warn on stream lag ([f52ce9f](https://github.com/emresimseeek/pg2osync/commit/f52ce9fea907722180cb288f5ce035f1cadbf0ea))
+* **recovery:** detect a target that went back behind the replication slot ([b8ee4a2](https://github.com/emresimseeek/pg2osync/commit/b8ee4a26e9c9d66bcbc7957c17acee55e53db406))
+* refuse a resnapshot without a replication slot ([3802e0a](https://github.com/emresimseeek/pg2osync/commit/3802e0ab93ffbed37215f5621ad55ba5a1e67f53))
+* **rejects:** replay only with a key that is certain to find the row ([0346036](https://github.com/emresimseeek/pg2osync/commit/0346036ffc819e629b949e44ad7e51d584504c80))
+* restart the attempt when the lease is taken again ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* **sink:** keep the operations of one document together when a bulk request is split ([281a437](https://github.com/emresimseeek/pg2osync/commit/281a437d90f3be50370e0c2c0675eec74e464ae5))
+* **sink:** resolve concrete index mapping when index is an alias ([ddbb01e](https://github.com/emresimseeek/pg2osync/commit/ddbb01e7ebacf60b99b2060013fe7fcc77a53e59))
+* **sink:** split deletes that are too large and delete children from the index that holds them ([281a437](https://github.com/emresimseeek/pg2osync/commit/281a437d90f3be50370e0c2c0675eec74e464ae5))
+* **source-mysql:** limit the depth and size of decoded binary json ([313e1d3](https://github.com/emresimseeek/pg2osync/commit/313e1d3e77dddd4b08ea11dccbec07262d9b25c8))
+* **source:** bound decoded lengths in replication messages by the bytes that are there ([313e1d3](https://github.com/emresimseeek/pg2osync/commit/313e1d3e77dddd4b08ea11dccbec07262d9b25c8))
+* **source:** pin bytea_output to hex and standard_conforming_strings to on ([bc84faa](https://github.com/emresimseeek/pg2osync/commit/bc84faae9b77c41200c9721900a322ddef2b532d))
+* stop the pipeline when its lease task ends by itself ([7bb94d9](https://github.com/emresimseeek/pg2osync/commit/7bb94d97a6a6ad4e737b5d197414db533253ab78))
+* **transform:** keep the fraction of a second of a date without an offset ([7b85a91](https://github.com/emresimseeek/pg2osync/commit/7b85a912b96b175ef0c2cbeb22b2d37c31dbd62a))
+* **validate:** open the replication connection to run IDENTIFY_SYSTEM ([b8ee4a2](https://github.com/emresimseeek/pg2osync/commit/b8ee4a26e9c9d66bcbc7957c17acee55e53db406))
+
 ## [2.1.0](https://github.com/emresimseeek/pg2osync/compare/v2.0.1...v2.1.0) (2026-12-30)
 
 
