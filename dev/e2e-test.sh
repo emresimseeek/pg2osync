@@ -5099,5 +5099,67 @@ pg "SELECT pg_drop_replication_slot('$NPKSLOT') WHERE EXISTS (SELECT 1 FROM pg_r
 curl -s -XDELETE "$OS/$NPKIDX?ignore_unavailable=true" > /dev/null
 rm -f "$NPKCFG"
 
+say "GET /synced waits for initial load before returning 200"
+SLCFG=$(mktemp /tmp/pg2osync-e2e-sl.XXXXXX)
+SLSLOT="pg2osync_e2e_sl_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+SLIDX="e2e_sl_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+SLAPI=$((PORT_BASE + 51))
+pg "DROP TABLE IF EXISTS public.synced_load_probe;
+    CREATE TABLE public.synced_load_probe (id bigint primary key, v text);
+    INSERT INTO public.synced_load_probe SELECT g, 'row-' || g FROM generate_series(1, 2000) g;
+    DROP PUBLICATION IF EXISTS ${SLSLOT}_pub;
+    CREATE PUBLICATION ${SLSLOT}_pub FOR TABLE public.synced_load_probe;" > /dev/null
+curl -s -XDELETE "$OS/$SLIDX?ignore_unavailable=true" > /dev/null
+cat > "$SLCFG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$SLSLOT"
+publication = "${SLSLOT}_pub"
+
+[engine]
+load_max_rows_per_sec = 500
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 50))"
+
+[api]
+enabled = true
+bind = "127.0.0.1:$SLAPI"
+
+[sync.probe]
+table = "public.synced_load_probe"
+index = "$SLIDX"
+TOML
+sync_spawn "$SLCFG"
+sl_during=""
+for _ in $(seq 1 60); do
+  sl_during=$(curl -s -w '\n%{http_code}' "http://127.0.0.1:$SLAPI/synced?timeout=100" 2>/dev/null || true)
+  sl_code=$(tail -n1 <<< "$sl_during")
+  [ "$sl_code" = "408" ] && break
+  [ "$sl_code" = "200" ] && break
+  sleep 0.1
+done
+sl_code=$(tail -n1 <<< "$sl_during")
+sl_body=$(sed '$d' <<< "$sl_during")
+check "/synced answers 408 while initial load runs" "$sl_code" "408"
+check "/synced reports synced=false while loading" "$(grep -q '"synced":false' <<< "$sl_body" && echo yes || echo no)" "yes"
+check "/synced names the loading table on 408" "$(grep -q '"loading":\["public.synced_load_probe"\]' <<< "$sl_body" && echo yes || echo no)" "yes"
+sl_done=$(curl -s -w '\n%{http_code}' "http://127.0.0.1:$SLAPI/synced?refresh=true&timeout=30000")
+sl_done_code=$(tail -n1 <<< "$sl_done")
+sl_done_body=$(sed '$d' <<< "$sl_done")
+check "/synced answers 200 once initial load finishes" "$sl_done_code" "200"
+check "/synced omits loading once idle" "$(grep -q '"loading"' <<< "$sl_done_body" && echo yes || echo no)" "no"
+check "all rows are present as soon as /synced answers 200" "$(os_count "$SLIDX")" "2000"
+stop_sync
+pg "SELECT pg_drop_replication_slot('$SLSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$SLSLOT');
+    DROP PUBLICATION IF EXISTS ${SLSLOT}_pub;
+    DROP TABLE IF EXISTS public.synced_load_probe;" > /dev/null 2>&1 || true
+curl -s -XDELETE "$OS/$SLIDX?ignore_unavailable=true" > /dev/null
+rm -f "$SLCFG"
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

@@ -2001,12 +2001,22 @@ then answers. A query made after it returns is guaranteed to see those writes.
 ```
 GET /synced?refresh=true&timeout=2000
 200 {"source":"orders","synced":true,"requested":"0/1B4F2A8","confirmed":"0/1B4F2B0","waited_ms":5}
-408 {"synced":false,…}   still behind when the timeout elapsed
+200 {"source":"orders","synced":true,"requested":"0/1B4F2A8","confirmed":"0/1B4F2B0","waited_ms":5,"loading":["public.added"]}
+408 {"source":"orders","synced":false,"requested":"0/1B4F2A8","confirmed":"0/1B4F2B0","waited_ms":2000,"loading":["public.users"]}
 400 the position could not be parsed
 400 several sources and no source=; the body names them
 404 no source of that name; the body names the known ones
 503 the source has not connected yet
 ```
+
+While the source runs a full load — initial load, resumed load, border sweep, or
+a whole-generation reload — `GET /synced` does not return `200` even if the
+acknowledged stream position has already passed the requested position. It waits
+for the load to finish and answers `408` with `"synced":false` and `"loading"`
+listing the tables still loading if the timeout expires first. When a single
+table is added to an already-running pipeline (via reload), the other tables
+keep their guarantee: `/synced` still answers `200` once the position is
+written, and includes the added table in `"loading"` until it finishes.
 
 A process running one source answers without `source=` exactly as before; one
 running several refuses to guess, because answering for whichever pipeline
