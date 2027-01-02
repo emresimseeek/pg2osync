@@ -276,9 +276,10 @@ booleans as text.
 - A NULL in a column the id references **halts the pipeline** — the id cannot
   be invented, and the document the row already owns would be stranded.
   `validate` warns up front for nullable columns.
-- An id naming only key columns works everywhere. An id that references
-  columns **outside** the key needs the row's before-image to delete and move
-  its documents, so on PostgreSQL the table must be
+- An id naming only a single key column works everywhere. On PostgreSQL, an
+  id that references columns **outside** the key — or more than one column of
+  a composite primary key, since `primary_key` holds a single column — needs
+  the row's before-image to delete and move its documents, so the table must be
   `REPLICA IDENTITY FULL`; `run` refuses to start otherwise. MySQL already
   guarantees it (`binlog_row_image = FULL`).
 
@@ -1349,6 +1350,9 @@ the element, so leaving it out of the array changes nothing but the array.
   a later re-fetch embed it identically and a re-snapshot does not rewrite
   documents for no reason. A child table with no primary key has no such order,
   and says so at startup.
+- On PostgreSQL, child rows are encoded by `to_jsonb`, so `numeric` columns
+  inside the embedded array arrive as JSON numbers rather than strings (parent
+  rows keep `numeric` as strings).
 
 #### How many children to embed
 

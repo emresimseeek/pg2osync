@@ -608,9 +608,11 @@ in the index.
 
 ```sh
 pg2osync rejects -c pg2osync.toml                         # what was refused, where, and why
-pg2osync rejects -c pg2osync.toml --replay                # after fixing the mapping
+pg2osync rejects -c pg2osync.toml --replay                # stop the pipeline first, then replay after fixing the mapping
 pg2osync rejects -c pg2osync.toml --replay --table s.t --id ID  # pick table and id for legacy shared-index reject
 ```
+
+`--replay` checks the stream's lease and refuses while the pipeline is still running; stop it first and start it again afterwards.
 
 A replay reads each refused row's current state from the source through the same
 key-scoped load path as `resnapshot` (mapping, projections, transforms,

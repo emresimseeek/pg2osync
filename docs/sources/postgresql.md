@@ -157,8 +157,9 @@ that does not match is never read and one that stops matching is deleted; see
 another name see [Field names](../configuration.md#field-names); projection
 and transforms
 still refer to the source name. `numeric` arrives as a string to keep its
-precision; `transform = "number"` converts it if you accept float precision
-(see [Transforms](../configuration.md#transforms)).
+precision (except inside embedded [`children`](../configuration.md#nested-children),
+which PostgreSQL encodes via `to_jsonb` as JSON numbers); `transform = "number"`
+converts it if you accept float precision (see [Transforms](../configuration.md#transforms)).
 
 TOASTed columns (very large values) that an UPDATE did not modify arrive as
 markers rather than values. pg2osync completes them from the old tuple when the

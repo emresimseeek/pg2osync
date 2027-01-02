@@ -1,0 +1,43 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "pg2osync",
+  "description": "Real-time PostgreSQL and MySQL/MariaDB change data capture into OpenSearch, Quorix, and Elasticsearch.",
+  "folders": [
+    "docs",
+    "deploy",
+    "examples"
+  ],
+  "excludeFolders": [
+    "archive",
+    "archived",
+    "old",
+    "docs/old",
+    "deprecated",
+    "legacy"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "changelog.md",
+    "CHANGELOG.mdx",
+    "changelog.mdx",
+    "LICENSE.md",
+    "license.md",
+    "CODE_OF_CONDUCT.md",
+    "code_of_conduct.md",
+    "NEWS.md",
+    "decisions.md",
+    "releasing.md"
+  ],
+  "rules": [
+    "PostgreSQL requires wal_level = logical and a restart; on RDS/Aurora set rds.logical_replication = 1 and grant rds_replication instead of ALTER ROLE ... REPLICATION.",
+    "Grant the PostgreSQL role REPLICATION, CONNECT, USAGE, SELECT, and BYPASSRLS when RLS filters a synced, child, junction, or aggregate table; creating a publication also needs CREATE on the database and table ownership.",
+    "On PostgreSQL partitioned tables, create publications with publish_via_partition_root = true and set REPLICA IDENTITY FULL on every leaf partition, including future partitions, because PostgreSQL does not propagate it from the parent.",
+    "On PostgreSQL, primary_key holds one column only, so an id template with multiple columns of a composite PK or any non-PK column needs REPLICA IDENTITY FULL; a single unique PK column such as id = \"{id}\" works with DEFAULT.",
+    "MySQL and MariaDB require log_bin, binlog_format = ROW, and binlog_row_image = FULL; give every pipeline instance a unique server_id on MySQL/MariaDB and a unique slot_name on PostgreSQL.",
+    "Run pg2osync validate -c pg2osync.toml before pg2osync run to check rights, RLS filtering, wal_level/binlog settings, where predicates, and target reachability.",
+    "Pass secrets via url_env, password_env, token_env, and key_env; the Kubernetes operator refuses inline credentials (url, password, token, api_key, master_key, secret), and pseudonym accepts key_env only.",
+    "soft_delete is poll-mode only and is refused in WAL or binlog mode; use where = \"deleted_at IS NULL\" in WAL/binlog mode so rows that stop matching are deleted.",
+    "numeric/DECIMAL columns arrive as strings at the top level, while PostgreSQL embedded children encode them as JSON numbers via to_jsonb; use transform = \"number\" or a numeric mapping that fits both.",
+    "Stop the pipeline before pg2osync reindex or switch-alias (both refuse while the lease is held; there is no --force); for zero-downtime rebuilds run a second instance with its own slot_name or server_id sharing the publication."
+  ]
+}
