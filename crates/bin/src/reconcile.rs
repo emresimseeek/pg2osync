@@ -68,9 +68,16 @@ pub struct Report {
     pub stray_count: usize,
     /// Bounded sample of stray `(id, routing, belongs_in)` tuples for display.
     pub stray: Vec<(String, Option<String>, String)>,
-    /// Documents skipped during `--delete` because the row re-appeared in the
-    /// source or the target document changed after it was scanned.
+    /// Documents skipped during `--delete` because the row re-appeared or
+    /// could not be confirmed absent in the source before delete.
     pub skipped: usize,
+    /// Documents skipped during `--delete` because the target document changed
+    /// after the scan (`409` conflict on `_seq_no`/`_primary_term`).
+    pub conflicts: usize,
+    /// Documents actually deleted by the target during `--delete`.
+    pub removed_count: usize,
+    /// Warning recorded when a read-only report could not refresh the index.
+    pub refresh_warning: Option<String>,
     /// Documents of which it cannot be told whether their row is there.
     pub unjudged_count: usize,
     /// Bounded sample of them, with why.
@@ -93,6 +100,9 @@ impl Report {
             stray_count: 0,
             stray: Vec::new(),
             skipped: 0,
+            conflicts: 0,
+            removed_count: 0,
+            refresh_warning: None,
             unjudged_count: 0,
             unjudged: Vec::new(),
             mismatched_count: 0,
@@ -371,6 +381,56 @@ async fn keys_of_page(
     Ok(keys)
 }
 
+/// Refresh an index so `_search` sees writes already acknowledged by the
+/// stream and returns current `_seq_no`/`_primary_term` tokens.
+///
+/// Missing, closed, or failing indices always stop the command. In report mode
+/// (`!modifying`), an auth refusal (`401`/`403`) records a visible warning and
+/// continues so read-only operators can still inspect the index; when modifying
+/// (`--delete` or `verify` repair) it refuses rather than acting against stale
+/// concurrency tokens.
+pub(crate) async fn refresh_for_reconcile(
+    sink: &dyn Sink,
+    index: &str,
+    modifying: bool,
+) -> Result<Option<String>> {
+    match sink.refresh(&[index.to_string()]).await {
+        Ok(()) => Ok(None),
+        Err(pg2osync_core::CoreError::SinkAuth(reason)) if !modifying => {
+            let msg = format!(
+                "cannot refresh {index} ({reason}); writes not yet refreshed may appear as orphans"
+            );
+            tracing::warn!(target: "pg2osync::reconcile", "{msg}");
+            Ok(Some(msg))
+        }
+        Err(pg2osync_core::CoreError::SinkAuth(reason)) => {
+            anyhow::bail!(
+                "cannot refresh {index} before modifying documents ({reason}); grant \
+                 indices:admin/refresh or wait for refresh_interval"
+            );
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot refresh index {index}")),
+    }
+}
+
+/// Counts returned from one index's `--delete` pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DeleteSummary {
+    deleted: usize,
+    skipped: usize,
+    conflicts: usize,
+    rejected: usize,
+}
+
+impl DeleteSummary {
+    fn add(&mut self, other: Self) {
+        self.deleted += other.deleted;
+        self.skipped += other.skipped;
+        self.conflicts += other.conflicts;
+        self.rejected += other.rejected;
+    }
+}
+
 /// Compare a table's index, or every index its template claims, against the
 /// table, one report per concrete index.
 ///
@@ -404,6 +464,7 @@ pub async fn table(
     walk_then_delete(
         indices,
         |index| async move {
+            let refresh_warning = refresh_for_reconcile(sink.as_ref(), &index, false).await?;
             // An index made by hand that matches the pattern may hold nothing,
             // and sorting by a field no document ever mapped is an error rather
             // than an empty page. A fixed index keeps the walk it always had.
@@ -415,14 +476,19 @@ pub async fn table(
                     .unwrap_or(0)
                     == 0
             {
-                return Ok(Report::empty(index));
+                let mut report = Report::empty(index);
+                report.refresh_warning = refresh_warning;
+                return Ok(report);
             }
-            one_index_bounded(client, sink, table, rows, columns, index, None).await
+            let mut report =
+                one_index_bounded(client, sink, table, rows, columns, index, None).await?;
+            report.refresh_warning = refresh_warning;
+            Ok(report)
         },
         delete,
         |index| async move {
-            let mut skipped = 0usize;
-            let mut rejected = 0usize;
+            refresh_for_reconcile(sink.as_ref(), &index, true).await?;
+            let mut summary = DeleteSummary::default();
             let _ = one_index_bounded(
                 client,
                 sink,
@@ -430,10 +496,10 @@ pub async fn table(
                 rows,
                 columns,
                 index,
-                Some((&mut skipped, &mut rejected)),
+                Some(&mut summary),
             )
             .await?;
-            Ok((skipped, rejected))
+            Ok(summary)
         },
     )
     .await
@@ -520,10 +586,7 @@ fn build_conditional_deletes(candidates: &[Candidate]) -> Result<Vec<Conditional
     Ok(deletes)
 }
 
-async fn delete_orphans(
-    sink: &dyn Sink,
-    deletes: Vec<ConditionalDelete>,
-) -> Result<(usize, usize)> {
+async fn delete_orphans(sink: &dyn Sink, deletes: Vec<ConditionalDelete>) -> Result<DeleteSummary> {
     let outcome = sink
         .delete_if_unchanged(deletes)
         .await
@@ -540,7 +603,12 @@ async fn delete_orphans(
         tracing::error!(target: "pg2osync::sink",
             "PERMANENT rejection {index}/{doc_id} while deleting an orphan: {reason}");
     }
-    Ok((outcome.conflicts, outcome.rejected.len()))
+    Ok(DeleteSummary {
+        deleted: outcome.deleted,
+        skipped: 0,
+        conflicts: outcome.conflicts,
+        rejected: outcome.rejected.len(),
+    })
 }
 
 /// Judge every index first with bounded report memory; only once every index
@@ -555,7 +623,7 @@ where
     J: FnMut(String) -> JF,
     JF: Future<Output = Result<Report>>,
     D: FnMut(String) -> DF,
-    DF: Future<Output = Result<(usize, usize)>>,
+    DF: Future<Output = Result<DeleteSummary>>,
 {
     let mut reports = Vec::with_capacity(indices.len());
     for index in indices {
@@ -567,9 +635,11 @@ where
             if report.orphaned_count + report.stray_count == 0 {
                 continue;
             }
-            let (skipped, rejected) = delete_index(report.index.clone()).await?;
-            report.skipped = skipped;
-            total_rejected += rejected;
+            let summary = delete_index(report.index.clone()).await?;
+            report.removed_count = summary.deleted;
+            report.skipped = summary.skipped;
+            report.conflicts = summary.conflicts;
+            total_rejected += summary.rejected;
         }
         if total_rejected > 0 {
             anyhow::bail!("{total_rejected} document(s) could not be deleted");
@@ -585,7 +655,7 @@ async fn one_index_bounded(
     rows: &Rows,
     columns: &[(String, u32)],
     index: String,
-    mut delete_state: Option<(&mut usize, &mut usize)>,
+    mut delete_state: Option<&mut DeleteSummary>,
 ) -> Result<Report> {
     let mut report = Report::empty(index);
     let mut after: Option<Value> = None;
@@ -682,18 +752,17 @@ async fn one_index_bounded(
                 });
             }
         }
-        if let Some((skipped_total, rejected_total)) = delete_state.as_mut()
+        if let Some(summary) = delete_state.as_mut()
             && !page_candidates.is_empty()
         {
+            refresh_for_reconcile(sink.as_ref(), &report.index, true).await?;
             let (still_doomed, recheck_skipped) =
                 recheck_candidates(client, table, rows, columns, page_candidates, &matched_ids)
                     .await?;
-            **skipped_total += recheck_skipped;
+            summary.skipped += recheck_skipped;
             if !still_doomed.is_empty() {
                 let deletes = build_conditional_deletes(&still_doomed)?;
-                let (conflicts, rejected) = delete_orphans(sink.as_ref(), deletes).await?;
-                **skipped_total += conflicts;
-                **rejected_total += rejected;
+                summary.add(delete_orphans(sink.as_ref(), deletes).await?);
             }
         }
     }
@@ -1280,7 +1349,7 @@ mod tests {
             true,
             |index| async {
                 deleted_indices.borrow_mut().push(index);
-                Ok((0, 0))
+                Ok(DeleteSummary::default())
             },
         )
         .await;
@@ -1313,13 +1382,19 @@ mod tests {
             true,
             |index| async {
                 deleted_indices.borrow_mut().push(index);
-                Ok((1, 0))
+                Ok(DeleteSummary {
+                    deleted: 50,
+                    skipped: 1,
+                    conflicts: 0,
+                    rejected: 0,
+                })
             },
         )
         .await
         .expect("the walk finished");
         assert_eq!(reports.len(), 3);
         assert_eq!(reports[0].orphaned_count, 51);
+        assert_eq!(reports[0].removed_count, 50);
         assert_eq!(reports[0].orphaned.len(), MAX_REPORT_EXAMPLES);
         assert_eq!(
             deleted_indices.into_inner(),
@@ -1328,16 +1403,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipped_counts_are_recorded_on_the_report() {
+    async fn skipped_and_conflict_counts_are_recorded_on_the_report() {
         let reports = walk_then_delete(
             vec!["events-acme".into()],
             |index| async move { Ok(found(&index, "1", "2")) },
             true,
-            |_index| async { Ok((2, 0)) },
+            |_index| async {
+                Ok(DeleteSummary {
+                    deleted: 1,
+                    skipped: 2,
+                    conflicts: 3,
+                    rejected: 0,
+                })
+            },
         )
         .await
         .expect("recheck spared live row");
+        assert_eq!(reports[0].removed_count, 1);
         assert_eq!(reports[0].skipped, 2);
+        assert_eq!(reports[0].conflicts, 3);
+    }
+
+    #[tokio::test]
+    async fn refresh_for_reconcile_handles_auth_and_closed_indices() {
+        struct RefreshSink(std::sync::Mutex<Result<(), pg2osync_core::CoreError>>);
+        #[async_trait::async_trait]
+        impl Sink for RefreshSink {
+            async fn ensure_ready(
+                &self,
+                _: &[pg2osync_core::sink::IndexSpec],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn get_documents(
+                &self,
+                _: &str,
+                _: &[(String, Option<String>)],
+            ) -> Result<Vec<Option<Value>>, pg2osync_core::CoreError> {
+                Ok(vec![])
+            }
+            async fn write(
+                &self,
+                _: Vec<pg2osync_core::sink::LsnOp>,
+            ) -> Result<pg2osync_core::sink::SinkAck, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::SinkAck::written(None))
+            }
+            async fn truncate_index(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: Option<(&str, &str)>,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn refresh(&self, _: &[String]) -> Result<(), pg2osync_core::CoreError> {
+                match &*self.0.lock().unwrap() {
+                    Ok(()) => Ok(()),
+                    Err(pg2osync_core::CoreError::SinkAuth(s)) => {
+                        Err(pg2osync_core::CoreError::SinkAuth(s.clone()))
+                    }
+                    Err(e) => Err(pg2osync_core::CoreError::Sink(e.to_string())),
+                }
+            }
+            async fn write_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::Checkpoint,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_checkpoint(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn write_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::Lease,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<Option<pg2osync_core::checkpoint::Lease>, pg2osync_core::CoreError>
+            {
+                Ok(None)
+            }
+            async fn clear_lease(
+                &self,
+                _: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn health(
+                &self,
+            ) -> Result<pg2osync_core::sink::Health, pg2osync_core::CoreError> {
+                Ok(pg2osync_core::sink::Health::Up)
+            }
+            async fn quarantine(
+                &self,
+                _: &[pg2osync_core::sink::Rejection],
+            ) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn list_rejects(
+                &self,
+                _: usize,
+            ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), pg2osync_core::CoreError>
+            {
+                Ok((vec![], 0))
+            }
+            async fn clear_reject(&self, _: &str) -> Result<(), pg2osync_core::CoreError> {
+                Ok(())
+            }
+            async fn read_lease_guarded(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+            ) -> Result<
+                (
+                    Option<pg2osync_core::checkpoint::Lease>,
+                    Option<pg2osync_core::sink::LeaseToken>,
+                ),
+                pg2osync_core::CoreError,
+            > {
+                pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+            }
+            async fn write_lease_if_unchanged(
+                &self,
+                l: &pg2osync_core::checkpoint::Lease,
+                e: Option<&pg2osync_core::sink::LeaseToken>,
+            ) -> Result<Option<pg2osync_core::sink::LeaseToken>, pg2osync_core::CoreError>
+            {
+                pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+            }
+            async fn clear_lease_if_owner(
+                &self,
+                s: &pg2osync_core::checkpoint::StreamId,
+                r: &str,
+            ) -> Result<bool, pg2osync_core::CoreError> {
+                pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+            }
+            fn set_write_guard(&self, _guard: pg2osync_core::sink::WriteGuard) {}
+            fn set_index_claimer(&self, _claimer: pg2osync_core::sink::IndexClaimer) {}
+            async fn read_state(
+                &self,
+                _key: &str,
+            ) -> Result<Option<Value>, pg2osync_core::error::CoreError> {
+                Ok(None)
+            }
+            async fn write_state(
+                &self,
+                _key: &str,
+                _doc: &Value,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn clear_state(&self, _key: &str) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+            async fn list_state(
+                &self,
+            ) -> Result<Vec<(String, Value)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn resolve_indices_with_base(
+                &self,
+                _index: &str,
+            ) -> Result<Vec<(String, Option<u64>)>, pg2osync_core::error::CoreError> {
+                Ok(Vec::new())
+            }
+            async fn write_index_version_base(
+                &self,
+                _index: &str,
+                _version_base: u64,
+            ) -> Result<(), pg2osync_core::error::CoreError> {
+                Ok(())
+            }
+        }
+
+        let auth_sink = RefreshSink(std::sync::Mutex::new(Err(
+            pg2osync_core::CoreError::SinkAuth("http 403".into()),
+        )));
+        let warn = refresh_for_reconcile(&auth_sink, "orders", false)
+            .await
+            .expect("report mode warns on 403 and continues");
+        assert!(warn.unwrap().contains("http 403"));
+        let err = refresh_for_reconcile(&auth_sink, "orders", true)
+            .await
+            .expect_err("delete mode refuses on 403");
+        assert!(err.to_string().contains("indices:admin/refresh"), "{err}");
+
+        let closed_sink = RefreshSink(std::sync::Mutex::new(Err(pg2osync_core::CoreError::Sink(
+            "http 400 index_closed_exception".into(),
+        ))));
+        let err = refresh_for_reconcile(&closed_sink, "orders", false)
+            .await
+            .expect_err("closed index always errors");
+        assert!(
+            format!("{err:#}").contains("index_closed_exception"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
@@ -1362,7 +1629,7 @@ mod tests {
             false,
             |index| async {
                 deleted_indices.borrow_mut().push(index);
-                Ok((0, 0))
+                Ok(DeleteSummary::default())
             },
         )
         .await
@@ -1546,15 +1813,18 @@ mod tests {
             if_seq_no: 1,
             if_primary_term: 1,
         };
-        let (_conflicts, rejected) = delete_orphans(&RejectingSink, vec![op])
+        let summary = delete_orphans(&RejectingSink, vec![op])
             .await
             .expect("delete_orphans returns rejected count");
-        assert_eq!(rejected, 1, "reconcile must fail when deletes were refused");
+        assert_eq!(
+            summary.rejected, 1,
+            "reconcile must fail when deletes were refused"
+        );
         let err = walk_then_delete(
             vec!["orders".into()],
             |index| async move { Ok(found(&index, "1", "2")) },
             true,
-            |_index| async { Ok((0, rejected)) },
+            |_index| async { Ok(summary) },
         )
         .await
         .err()
@@ -1739,11 +2009,12 @@ mod tests {
             concurrency: Some((5, 1)),
         };
         let deletes = build_conditional_deletes(&[candidate]).expect("guarded delete built");
-        let (conflicts, rejected) = delete_orphans(&ConflictSink, deletes)
+        let summary = delete_orphans(&ConflictSink, deletes)
             .await
             .expect("version conflict is not an error");
-        assert_eq!(conflicts, 1);
-        assert_eq!(rejected, 0);
+        assert_eq!(summary.deleted, 0);
+        assert_eq!(summary.conflicts, 1);
+        assert_eq!(summary.rejected, 0);
 
         let unguarded = Candidate {
             index: "orders".into(),
@@ -1950,11 +2221,12 @@ mod tests {
             concurrency: Some((7, 1)),
         };
         let deletes = build_conditional_deletes(&[candidate]).expect("guarded delete built");
-        let (conflicts, rejected) = delete_orphans(&store, deletes)
+        let summary = delete_orphans(&store, deletes)
             .await
             .expect("orphan delete succeeds");
-        assert_eq!(conflicts, 0);
-        assert_eq!(rejected, 0);
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(summary.conflicts, 0);
+        assert_eq!(summary.rejected, 0);
         assert!(
             store.0.lock().unwrap().is_empty(),
             "document resurrected by late expired resnapshot bulk must be removed"

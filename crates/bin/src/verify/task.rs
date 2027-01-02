@@ -637,9 +637,9 @@ impl<'a> Pass<'a> {
             if self.leave_out_if_shared(key, &index).await? {
                 continue;
             }
-            // sorting by a field no document has mapped is an error, not an
-            // empty page
-            if self.sink.count_documents(&index).await?.unwrap_or(0) == 0 {
+            // Refresh before counting or scanning so deletes already written by
+            // the stream are visible and carry current concurrency tokens.
+            if count_after_refresh(self.sink.as_ref(), &index, self.cfg.verify.repair).await? == 0 {
                 continue;
             }
             loop {
@@ -946,5 +946,198 @@ impl<'a> Pass<'a> {
     async fn throttle(&self, began: Instant, rows: u64) {
         let share = Duration::from_secs_f64(rows as f64 / self.cfg.verify.rows_per_sec as f64);
         tokio::time::sleep_until(began + share).await;
+    }
+}
+
+/// Refresh an index before `count_documents` and `scan_keys_guarded` so
+/// `verify` sees writes already acknowledged by the stream.
+async fn count_after_refresh(
+    sink: &dyn pg2osync_core::sink::Sink,
+    index: &str,
+    repair: bool,
+) -> Result<u64> {
+    crate::reconcile::refresh_for_reconcile(sink, index, repair).await?;
+    Ok(sink.count_documents(index).await?.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct OrderSink {
+        calls: Mutex<Vec<String>>,
+        refresh_result: fn() -> Result<(), CoreError>,
+    }
+
+    #[async_trait::async_trait]
+    impl pg2osync_core::sink::Sink for OrderSink {
+        async fn ensure_ready(
+            &self,
+            _: &[pg2osync_core::sink::IndexSpec],
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn get_documents(
+            &self,
+            _: &str,
+            _: &[(String, Option<String>)],
+        ) -> Result<Vec<Option<serde_json::Value>>, CoreError> {
+            Ok(vec![])
+        }
+        async fn write(
+            &self,
+            _: Vec<pg2osync_core::sink::LsnOp>,
+        ) -> Result<pg2osync_core::sink::SinkAck, CoreError> {
+            Ok(pg2osync_core::sink::SinkAck::written(None))
+        }
+        async fn truncate_index(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<(&str, &str)>,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn refresh(&self, indices: &[String]) -> Result<(), CoreError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("refresh:{}", indices.join(",")));
+            (self.refresh_result)()
+        }
+        async fn count_documents(&self, index: &str) -> Result<Option<u64>, CoreError> {
+            self.calls.lock().unwrap().push(format!("count:{index}"));
+            Ok(Some(3))
+        }
+        async fn write_checkpoint(
+            &self,
+            _: &pg2osync_core::checkpoint::Checkpoint,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn read_checkpoint(
+            &self,
+            _: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<Option<pg2osync_core::checkpoint::Checkpoint>, CoreError> {
+            Ok(None)
+        }
+        async fn write_lease(&self, _: &pg2osync_core::checkpoint::Lease) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn read_lease(
+            &self,
+            _: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<Option<pg2osync_core::checkpoint::Lease>, CoreError> {
+            Ok(None)
+        }
+        async fn clear_lease(
+            &self,
+            _: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn health(&self) -> Result<pg2osync_core::sink::Health, CoreError> {
+            Ok(pg2osync_core::sink::Health::Up)
+        }
+        async fn quarantine(&self, _: &[pg2osync_core::sink::Rejection]) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn list_rejects(
+            &self,
+            _: usize,
+        ) -> Result<(Vec<pg2osync_core::sink::StoredReject>, u64), CoreError> {
+            Ok((vec![], 0))
+        }
+        async fn clear_reject(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn read_lease_guarded(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+        ) -> Result<
+            (
+                Option<pg2osync_core::checkpoint::Lease>,
+                Option<pg2osync_core::sink::LeaseToken>,
+            ),
+            CoreError,
+        > {
+            pg2osync_core::sink::read_lease_guarded_snapshot(self, s).await
+        }
+        async fn write_lease_if_unchanged(
+            &self,
+            l: &pg2osync_core::checkpoint::Lease,
+            e: Option<&pg2osync_core::sink::LeaseToken>,
+        ) -> Result<Option<pg2osync_core::sink::LeaseToken>, CoreError> {
+            pg2osync_core::sink::write_lease_if_unchanged_snapshot(self, l, e).await
+        }
+        async fn clear_lease_if_owner(
+            &self,
+            s: &pg2osync_core::checkpoint::StreamId,
+            r: &str,
+        ) -> Result<bool, CoreError> {
+            pg2osync_core::sink::clear_lease_if_owner_snapshot(self, s, r).await
+        }
+        fn set_write_guard(&self, _: pg2osync_core::sink::WriteGuard) {}
+        fn set_index_claimer(&self, _: pg2osync_core::sink::IndexClaimer) {}
+        async fn read_state(&self, _: &str) -> Result<Option<serde_json::Value>, CoreError> {
+            Ok(None)
+        }
+        async fn write_state(&self, _: &str, _: &serde_json::Value) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn clear_state(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn list_state(&self) -> Result<Vec<(String, serde_json::Value)>, CoreError> {
+            Ok(Vec::new())
+        }
+        async fn resolve_indices_with_base(
+            &self,
+            _: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, CoreError> {
+            Ok(Vec::new())
+        }
+        async fn write_index_version_base(&self, _: &str, _: u64) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_refreshes_before_counting_and_follows_auth_rule() {
+        let ok = OrderSink {
+            calls: Mutex::new(Vec::new()),
+            refresh_result: || Ok(()),
+        };
+        assert_eq!(count_after_refresh(&ok, "orders", false).await.unwrap(), 3);
+        assert_eq!(
+            *ok.calls.lock().unwrap(),
+            vec!["refresh:orders".to_string(), "count:orders".to_string()]
+        );
+
+        let auth = OrderSink {
+            calls: Mutex::new(Vec::new()),
+            refresh_result: || Err(CoreError::SinkAuth("http 403".into())),
+        };
+        assert_eq!(
+            count_after_refresh(&auth, "orders", false).await.unwrap(),
+            3
+        );
+        let err = count_after_refresh(&auth, "orders", true)
+            .await
+            .expect_err("repair mode must refuse on 403");
+        assert!(err.to_string().contains("indices:admin/refresh"), "{err}");
+
+        let closed = OrderSink {
+            calls: Mutex::new(Vec::new()),
+            refresh_result: || Err(CoreError::Sink("http 400 index_closed_exception".into())),
+        };
+        let err = count_after_refresh(&closed, "orders", false)
+            .await
+            .expect_err("closed index always errors");
+        assert!(
+            format!("{err:#}").contains("index_closed_exception"),
+            "{err:#}"
+        );
     }
 }
