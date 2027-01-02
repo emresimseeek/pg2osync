@@ -459,6 +459,12 @@ pub struct TableSync {
     pub table: String,
     pub index: Option<String>,
     pub primary_key: Option<String>,
+    /// Catalog-discovered primary key columns (single or composite), populated
+    /// once at startup/command entry so `pk_columns_for` does not fall back to
+    /// `"id"` when `primary_key` is omitted. Skipped by serde so reload never
+    /// mistakes a catalog lookup for a TOML edit.
+    #[serde(skip)]
+    pub catalog_pk: Vec<String>,
     /// The table has no key the pipeline may address a row by: it is synced
     /// insert-only, each row filed under a hash of its content unless `id`
     /// says otherwise, and an UPDATE or DELETE on it halts the pipeline.

@@ -615,10 +615,11 @@ async fn mysql(
     let src_cfg = run::mysql_config_for(cfg, source_url, None)?;
     let admitted = src_cfg.tables.snapshot();
     let mut children = src_cfg.children.clone();
-    let src_aggregates = src_cfg.aggregates.clone();
+    let mut src_aggregates = src_cfg.aggregates.clone();
     let source = pg2osync_source_mysql::runner::MySqlSource::new(src_cfg);
     let mut conn = source.admin_connection().await?;
     run::resolve_mysql_child_order(&mut children, &mut conn).await?;
+    run::resolve_mysql_parent_keys(cfg, &mut conn, &mut children, &mut src_aggregates).await?;
     let version_base = mysql_version_base(sink, stream_id).await?;
     let on_start = |range: &str| {
         if let Some(g) = page_guard {

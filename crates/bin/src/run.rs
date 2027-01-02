@@ -559,7 +559,48 @@ pub fn pk_columns_for(tbl: &crate::config::TableSync) -> Vec<String> {
     if tbl.append_only {
         return Vec::new();
     }
-    vec![tbl.primary_key.clone().unwrap_or_else(|| "id".to_string())]
+    if let Some(pk) = &tbl.primary_key {
+        return vec![pk.clone()];
+    }
+    if !tbl.catalog_pk.is_empty() {
+        return tbl.catalog_pk.clone();
+    }
+    vec!["id".to_string()]
+}
+
+/// Populate `tbl.catalog_pk` from catalog-discovered primary keys and refuse
+/// composite-PK parents with embedded children or aggregates when `primary_key`
+/// is unset.
+pub(crate) fn resolve_catalog_pks(
+    cfg: &mut AppConfig,
+    key_columns: &HashMap<(String, String), Vec<String>>,
+) -> Result<()> {
+    for (section_key, tbl) in &mut cfg.sync {
+        if tbl.append_only {
+            continue;
+        }
+        let (schema, table) = split_qualified(&tbl.table);
+        let key = (schema.to_string(), table.to_string());
+        let Some(cols) = key_columns.get(&key) else {
+            continue;
+        };
+        if tbl.primary_key.is_none()
+            && cols.len() > 1
+            && (!tbl.children.is_empty() || !tbl.aggregates.is_empty())
+        {
+            bail!(
+                "{} has a composite primary key ({}) and embedded children or aggregates, \
+                 so pg2osync cannot guess which column links them. Set `primary_key = \"<column>\"` \
+                 in [sync.{section_key}] to name a unique parent key column",
+                tbl.table,
+                cols.join(", ")
+            );
+        }
+        if tbl.primary_key.is_none() && !cols.is_empty() {
+            tbl.catalog_pk = cols.clone();
+        }
+    }
+    Ok(())
 }
 
 /// The (schema, table) pairs declared `append_only`, for whoever has to know
@@ -1945,11 +1986,13 @@ async fn run_postgres(
             .await
             .context("cannot connect to source PostgreSQL")?;
 
+            let mut cfg = cfg.clone();
             let mut children = child_specs_for(&cfg)?;
             resolve_child_order(&mut children, &admin, cfg.source.carried_by()).await?;
             let mut aggregates = aggregate_specs_for(&cfg)?;
             let admitted = watched_tables(&cfg);
             let key_columns = key_columns_for(&cfg, &admin).await?;
+            resolve_catalog_pks(&mut cfg, &key_columns)?;
             apply_catalog_parent_keys(&cfg, &key_columns, &mut children, &mut aggregates, None)?;
             // before anything is written, and asked again by the stream of
             // every description of a table
@@ -3433,6 +3476,32 @@ pub async fn resolve_mysql_child_order(
     Ok(())
 }
 
+/// Discover MySQL/MariaDB primary keys for tables with embedded children or
+/// aggregates (or omitted `primary_key`), apply single-column keys, and refuse
+/// composite-PK parents without an explicit `primary_key`.
+pub(crate) async fn resolve_mysql_parent_keys(
+    cfg: &AppConfig,
+    conn: &mut pg2osync_source_mysql::connection::MySqlConnection,
+    children: &mut HashMap<(String, String), Vec<pg2osync_core::children::ChildSpec>>,
+    aggregates: &mut HashMap<(String, String), Vec<pg2osync_core::aggregate::AggregateSpec>>,
+) -> Result<()> {
+    let mut key_columns = HashMap::new();
+    for tbl in cfg.sync.values() {
+        if tbl.append_only || tbl.primary_key.is_some() {
+            continue;
+        }
+        if tbl.children.is_empty() && tbl.aggregates.is_empty() {
+            continue;
+        }
+        let (schema, table) = split_qualified(&tbl.table);
+        let live =
+            pg2osync_source_mysql::catalog::table_schema(conn, schema, table, tbl.append_only)
+                .await?;
+        key_columns.insert((schema.to_string(), table.to_string()), live.pk_columns);
+    }
+    apply_catalog_parent_keys(cfg, &key_columns, children, aggregates, None)
+}
+
 pub fn child_specs_for(
     cfg: &AppConfig,
 ) -> Result<HashMap<(String, String), Vec<pg2osync_source::children::ChildSpec>>> {
@@ -3668,12 +3737,19 @@ async fn run_mysql(
         sink,
         deferred_lease,
         || async {
-            let src_cfg = mysql_config_for(&cfg, &source_url, None)?;
+            let mut src_cfg = mysql_config_for(&cfg, &source_url, None)?;
             let tables = src_cfg.tables.clone();
-            let source = MySqlSource::new(src_cfg);
+            let source = MySqlSource::new(src_cfg.clone());
             let mut admin = source.admin_connection().await?;
             // MySQL bootstrap only reads server variables and table schemas.
             source.bootstrap(&mut admin).await?;
+            resolve_mysql_parent_keys(
+                &cfg,
+                &mut admin,
+                &mut src_cfg.children,
+                &mut src_cfg.aggregates,
+            )
+            .await?;
             check_target_reachable(sink_for_preflight.as_ref()).await?;
             Ok(tables)
         },
@@ -4477,6 +4553,13 @@ async fn attempt_mysql(
 
     let mut src_cfg = mysql_config_for(cfg, source_url, Some(live.tables.clone()))?;
     resolve_mysql_child_order(&mut src_cfg.children, &mut admin).await?;
+    resolve_mysql_parent_keys(
+        cfg,
+        &mut admin,
+        &mut src_cfg.children,
+        &mut src_cfg.aggregates,
+    )
+    .await?;
     let load_children = src_cfg.children.clone();
     src_cfg.start_file = Some(start_file);
     src_cfg.start_pos = start_pos;
@@ -6048,6 +6131,23 @@ foreign_key = "item_id"
                 .to_string();
         assert!(err.contains("composite primary key"), "{err}");
         assert!(err.contains("primary_key"), "{err}");
+
+        // resolve_catalog_pks updates pk_columns_for in one place for every caller.
+        let mut resolved_cfg = cfg.clone();
+        resolve_catalog_pks(&mut resolved_cfg, &key_columns).expect("resolve pks");
+        assert_eq!(
+            pk_columns_for(&resolved_cfg.sync["customers"]),
+            vec!["customer_id"]
+        );
+        assert_eq!(
+            pk_columns_for(&resolved_cfg.sync["tenants"]),
+            vec!["tenant_id", "code"]
+        );
+        let mut bad_resolved = bad_cfg;
+        let err2 = resolve_catalog_pks(&mut bad_resolved, &bad_keys)
+            .expect_err("composite parent without primary_key must be refused")
+            .to_string();
+        assert!(err2.contains("composite primary key"), "{err2}");
 
         let poll = poll_config(
             &cfg,

@@ -497,10 +497,16 @@ impl<'a> Pass<'a> {
             self.progress.rows_walked = true;
             self.save().await?;
         }
+        let pk_cols: Vec<String> = if table.primary_key.is_some() || reader.pk_columns().is_empty()
+        {
+            crate::run::pk_columns_for(table)
+        } else {
+            reader.pk_columns().to_vec()
+        };
         let template = table
             .id
             .as_deref()
-            .map(|spec| IdTemplate::parse(spec, &crate::run::pk_columns_for(table)))
+            .map(|spec| IdTemplate::parse(spec, &pk_cols))
             .transpose()
             .map_err(|e| anyhow::anyhow!("[sync.{key}] {e}"))?;
         let refusal = second_walk_refusal(
@@ -597,8 +603,14 @@ impl<'a> Pass<'a> {
         reader: &mut TableReader,
         template: Option<&IdTemplate>,
     ) -> Result<()> {
+        let pk_cols: Vec<String> = if table.primary_key.is_some() || reader.pk_columns().is_empty()
+        {
+            crate::run::pk_columns_for(table)
+        } else {
+            reader.pk_columns().to_vec()
+        };
         let target = table
-            .index_target(key, &crate::run::pk_columns_for(table))
+            .index_target(key, &pk_cols)
             .map_err(|e| anyhow::anyhow!("[sync.{key}] {e}"))?;
         let indices = match &target {
             IndexTarget::Static(name) => vec![name.clone()],

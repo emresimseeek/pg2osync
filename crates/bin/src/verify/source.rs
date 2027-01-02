@@ -226,6 +226,11 @@ impl TableReader {
         }
     }
 
+    /// All catalog primary-key columns for this table.
+    pub(crate) fn pk_columns(&self) -> &[String] {
+        &self.keys
+    }
+
     /// The end of the source's log: everything visible by now committed below
     /// it.
     pub(crate) async fn position(&self) -> Result<Lsn> {

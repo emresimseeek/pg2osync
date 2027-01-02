@@ -1043,6 +1043,9 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
     let secrets = cfg.resolve_secrets()?;
     let sink = run::build_sink(&cfg, secrets.target_password)?;
     let client = connect_pg_maintenance(&cfg, &secrets.source_url).await?;
+    let mut cfg = cfg;
+    let key_columns = run::key_columns_for(&cfg, &client).await?;
+    run::resolve_catalog_pks(&mut cfg, &key_columns)?;
 
     let shared = cfg.shared_indexes();
     let mut total_orphans = 0usize;
@@ -1084,7 +1087,11 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
             target: table
                 .index_target(key, &run::pk_columns_for(table))
                 .map_err(|e| anyhow::anyhow!("[sync.{key}] {e}"))?,
-            key_column: table.primary_key.clone().unwrap_or_else(|| "id".into()),
+            key_column: table
+                .primary_key
+                .clone()
+                .or_else(|| (table.catalog_pk.len() == 1).then(|| table.catalog_pk[0].clone()))
+                .unwrap_or_else(|| "id".into()),
             id: table.id.clone(),
             declared_key: run::pk_columns_for(table),
             polled: cfg.source.mode == "poll",
@@ -1553,7 +1560,7 @@ async fn replay_filter(
             .filter(|c| c.is_pk)
             .map(|c| c.name.clone())
             .collect();
-        if polled || columns.is_empty() {
+        if columns.is_empty() || (polled && table_cfg.primary_key.is_some()) {
             columns = declared;
         }
         let mut found = Vec::new();
@@ -3445,6 +3452,10 @@ async fn validate_mysql(cfg: &config::AppConfig, source_url: &str) -> Result<()>
     } else {
         println!("✓ commit visibility locking read (InnoDB + PRIMARY KEY + LOCK IN SHARE MODE)");
     }
+    let mut mysql_children = run::child_specs_for(cfg)?;
+    let mut mysql_aggregates = run::aggregate_specs_for(cfg)?;
+    run::resolve_mysql_parent_keys(cfg, &mut admin, &mut mysql_children, &mut mysql_aggregates)
+        .await?;
     for table in cfg.sync.values() {
         let (schema, name) = table
             .table
@@ -3471,36 +3482,25 @@ async fn validate_mysql(cfg: &config::AppConfig, source_url: &str) -> Result<()>
             check_child_columns(child, &child_live.column_names(), junction.as_ref())?;
             mysql_check_second_level(&mut admin, child, &child_live).await?;
         }
-        for agg in &table.aggregates {
-            // the grouped read itself, bounded to nothing: it checks the
-            // foreign key and the `where` against the real table
-            let mut spec = pg2osync_core::aggregate::AggregateSpec::new(
-                &agg.table,
-                &agg.field,
-                &agg.foreign_key,
-                &table.primary_key.clone().unwrap_or_else(|| "id".into()),
-            )?;
-            if let Some(predicate) = &agg.filter {
-                spec.filter = Some(
-                    pg2osync_core::filter::Filter::parse(predicate).map_err(|e| {
-                        anyhow::anyhow!("where {predicate:?} of {}: {e}", agg.table)
-                    })?,
-                );
-            }
+        let table_aggs = mysql_aggregates
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        for spec in &table_aggs {
             let probe = format!(
                 "SELECT 1 FROM ({}) c LIMIT 0",
-                pg2osync_source_mysql::aggregate::count_statement(&spec, &[])
+                pg2osync_source_mysql::aggregate::count_statement(spec, &[])
             );
             admin.query_text_rows(&probe).await.with_context(|| {
                 format!(
-                    "the aggregate {} of {} does not run against {}: check foreign_key and \
+                    "the aggregate {} of {} does not run against {}.{}: check foreign_key and \
                      where",
-                    agg.field, table.table, agg.table
+                    spec.field, table.table, spec.schema, spec.table
                 )
             })?;
             println!(
-                "✓ aggregate {} counts {} by {}",
-                agg.field, agg.table, agg.foreign_key
+                "✓ aggregate {} counts {}.{} by {}",
+                spec.field, spec.schema, spec.table, spec.foreign_key
             );
         }
         if table.append_only {
