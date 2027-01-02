@@ -1542,12 +1542,43 @@ async fn wait_until_caught_up(cfg: config::AppConfig, timeout_secs: u64) -> Resu
             };
             (current, reached)
         };
+        let loading_note = if cfg.source.flavor == "mysql" {
+            let key = pg2osync_core::load::load_manifest_key(&cfg.stream_id());
+            let unfinished = sink
+                .read_state(&key)
+                .await?
+                .and_then(|v| pg2osync_core::load::LoadManifest::from_doc(&v))
+                .is_some_and(|m| !m.finished);
+            unfinished.then(|| "initial load unfinished".to_string())
+        } else if cfg.source.mode != "poll" {
+            let configured = run::configured_table_indices(&cfg);
+            let (st, _) = pg2osync_core::stream_state::load_state(
+                sink.as_ref(),
+                &cfg.stream_id(),
+                &configured,
+                position.is_some(),
+            )
+            .await?;
+            let pending = st.tables_to_load(&configured);
+            if !pending.is_empty() {
+                Some(format!("tables pending load: {}", pending.join(", ")))
+            } else if st.has_pending_sweep() {
+                Some("version-border sweep pending".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let shown = position.clone().unwrap_or_else(|| "none".into());
-        if reached {
+        if reached && loading_note.is_none() {
             println!("caught up: checkpoint {shown} has reached {current}");
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
+            if let Some(note) = loading_note {
+                bail!("not caught up: checkpoint {shown}, source at {current} ({note})");
+            }
             bail!("not caught up: checkpoint {shown}, source at {current}");
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

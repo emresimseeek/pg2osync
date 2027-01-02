@@ -135,18 +135,43 @@ pub struct Live {
     /// The indices `/synced` refreshes before it answers, so a table added to
     /// the pipeline is one the endpoint can promise for.
     indices: watch::Sender<Arc<Vec<String>>>,
+    /// Active load state reported by `GET /synced`. Starts blocking until the
+    /// first attempt confirms no initial/resumed load or sweep is pending.
+    loading: watch::Sender<pg2osync_engine::api::LoadProgress>,
     load: LoadChannel,
 }
 
 impl Live {
     fn new(cfg: &AppConfig, tables: pg2osync_core::tables::TableSet) -> Result<Arc<Self>> {
+        let initial_loading = pg2osync_engine::api::LoadProgress {
+            blocking: true,
+            tables: Vec::new(),
+        };
         Ok(Arc::new(Self {
             cfg: watch::channel(Arc::new(cfg.clone())).0,
             rules: watch::channel(Arc::new(rule_set(cfg)?)).0,
             tables: pg2osync_core::tables::SharedTables::new(tables),
             indices: watch::channel(Arc::new(index_names(cfg)?)).0,
+            loading: watch::channel(initial_loading).0,
             load: LoadChannel::default(),
         }))
+    }
+
+    fn begin_blocking_load(&self, mut tables: Vec<String>) {
+        tables.sort();
+        tables.dedup();
+        self.loading
+            .send_replace(pg2osync_engine::api::LoadProgress {
+                blocking: true,
+                tables,
+            });
+    }
+
+    fn finish_blocking_load(&self, finished: &[String]) {
+        self.loading.send_modify(|progress| {
+            progress.blocking = false;
+            progress.tables.retain(|t| !finished.contains(t));
+        });
     }
 
     fn config(&self) -> Arc<AppConfig> {
@@ -2281,6 +2306,7 @@ async fn run_postgres(
         &rt,
         pg2osync_engine::api::SourceEndpoints {
             acked: ack_rx,
+            loading: live.loading.subscribe(),
             parse_position: parse,
             render_position: render.clone(),
             sink: sink.clone(),
@@ -2652,48 +2678,52 @@ async fn attempt_postgres(
             shutdown_rx.clone(),
         );
         let poll_keys = src_cfg.tables.snapshot().key_columns.clone();
-        let poll_runner =
-            async {
-                let init_poll = pg2osync_source::poll::PollSource::new(poll_config(
-                    cfg,
-                    source_url,
-                    tls.clone(),
-                    HashMap::new(),
-                    &poll_keys,
-                )?);
-                let initial_cursors = init_poll.read_initial_cursors().await?;
-                metrics.set_state(SourceState::Loading);
-                init_poll.load_tables_jsonb(&copy_tx, &shutdown_rx).await?;
-                let mark = marks.next();
-                copy_tx
-                    .send(ChangeEvent::LoadMark(mark))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("engine stopped before poll initial load mark"))?;
-                load_done_rx.wait_for(|w| *w >= mark).await.map_err(|_| {
-                    anyhow::anyhow!("engine stopped before poll initial load flushed")
-                })?;
-                copy_tx.send(ChangeEvent::LoadFinished).await.map_err(|_| {
-                    anyhow::anyhow!("engine stopped before poll initial load finished")
-                })?;
-                metrics.set_state(SourceState::Streaming);
-                streaming_since.mark_load_done();
-                streaming_since.mark_connected();
-                let mut poll = pg2osync_source::poll::PollSource::new(poll_config(
-                    cfg,
-                    source_url,
-                    tls.clone(),
-                    initial_cursors,
-                    &poll_keys,
-                )?);
-                tokio::select! {
-                    biased;
-                    res = poll.stream(events_tx.clone(), shutdown_rx.clone()) => res?,
-                    _ = events_tx.closed() => {}
-                }
-                streaming_since.freeze();
-                drop(events_tx);
-                Ok::<(), anyhow::Error>(())
-            };
+        let poll_runner = async {
+            let init_poll = pg2osync_source::poll::PollSource::new(poll_config(
+                cfg,
+                source_url,
+                tls.clone(),
+                HashMap::new(),
+                &poll_keys,
+            )?);
+            let initial_cursors = init_poll.read_initial_cursors().await?;
+            let poll_loading: Vec<String> = cfg.sync.values().map(|t| t.table.clone()).collect();
+            live.begin_blocking_load(poll_loading.clone());
+            metrics.set_state(SourceState::Loading);
+            init_poll.load_tables_jsonb(&copy_tx, &shutdown_rx).await?;
+            let mark = marks.next();
+            copy_tx
+                .send(ChangeEvent::LoadMark(mark))
+                .await
+                .map_err(|_| anyhow::anyhow!("engine stopped before poll initial load mark"))?;
+            load_done_rx
+                .wait_for(|w| *w >= mark)
+                .await
+                .map_err(|_| anyhow::anyhow!("engine stopped before poll initial load flushed"))?;
+            copy_tx
+                .send(ChangeEvent::LoadFinished)
+                .await
+                .map_err(|_| anyhow::anyhow!("engine stopped before poll initial load finished"))?;
+            live.finish_blocking_load(&poll_loading);
+            metrics.set_state(SourceState::Streaming);
+            streaming_since.mark_load_done();
+            streaming_since.mark_connected();
+            let mut poll = pg2osync_source::poll::PollSource::new(poll_config(
+                cfg,
+                source_url,
+                tls.clone(),
+                initial_cursors,
+                &poll_keys,
+            )?);
+            tokio::select! {
+                biased;
+                res = poll.stream(events_tx.clone(), shutdown_rx.clone()) => res?,
+                _ = events_tx.closed() => {}
+            }
+            streaming_since.freeze();
+            drop(events_tx);
+            Ok::<(), anyhow::Error>(())
+        };
         let result = poll_runner.await;
         streaming_since.freeze();
         live.load.close();
@@ -2881,6 +2911,12 @@ async fn attempt_postgres(
             state.generation_reason.as_deref().unwrap_or("resume"),
             load_tables);
     }
+    let sweep_tables: Vec<String> = state
+        .sweeps_due
+        .iter()
+        .filter(|(_, s)| s.blocked.is_none())
+        .map(|(t, _)| t.clone())
+        .collect();
     *shared_state.lock().await = state;
 
     let mut src_cfg = src_cfg.clone();
@@ -2923,8 +2959,15 @@ async fn attempt_postgres(
     let load_configured = configured.clone();
     let load = async {
         let copy_tx = copy_tx.clone();
+        let mut blocking_tables = load_tables.clone();
+        if sweep_due {
+            blocking_tables.extend(sweep_tables.iter().cloned());
+        }
         if !load_tables.is_empty() || sweep_due {
+            live.begin_blocking_load(blocking_tables.clone());
             load_metrics.set_state(SourceState::Loading);
+        } else {
+            live.finish_blocking_load(&[]);
         }
         let exec_src = PgSlotSource {
             admin,
@@ -2971,6 +3014,7 @@ async fn attempt_postgres(
         load_metrics.set_slot_lost(false);
         let operator_incomplete = load_state.lock().await.has_operator_incomplete();
         load_metrics.set_recovery_incomplete(operator_incomplete);
+        live.finish_blocking_load(&blocking_tables);
         load_metrics.set_state(SourceState::Streaming);
         streaming_since.mark_load_done();
         Ok::<(), anyhow::Error>(())
@@ -3841,6 +3885,7 @@ async fn run_mysql(
             &rt,
             pg2osync_engine::api::SourceEndpoints {
                 acked: ack_rx,
+                loading: live.loading.subscribe(),
                 parse_position: parse,
                 render_position: render,
                 sink: sink.clone(),
@@ -4624,6 +4669,7 @@ async fn attempt_mysql(
             ),
             (Some(_), pg2osync_core::load::LoadPlan::Complete) => None,
         };
+        let mut blocking_tables: Vec<String> = Vec::new();
         if let Some(scope) = scope {
             let admitted = src_cfg.tables.snapshot();
             // Load only configured [sync.*] tables; child, junction, grandchild
@@ -4643,6 +4689,13 @@ async fn attempt_mysql(
                 .filter(|t| synced_set.contains(*t))
                 .cloned()
                 .collect();
+            blocking_tables = scope.only_tables.clone().unwrap_or_else(|| {
+                load_tables
+                    .iter()
+                    .map(|(s, t)| format!("{s}.{t}"))
+                    .collect()
+            });
+            live.begin_blocking_load(blocking_tables.clone());
             let sweep_indices = exclusive_mysql_sweep_indices(cfg);
             let scope = scope
                 .with_marks(marks.clone())
@@ -4671,6 +4724,8 @@ async fn attempt_mysql(
             .await
             .map_err(anyhow::Error::from);
             copied?;
+        } else {
+            live.finish_blocking_load(&[]);
         }
         // Said rather than implied by the channel closing: see the PostgreSQL
         // attempt.
@@ -4678,6 +4733,7 @@ async fn attempt_mysql(
             .send(ChangeEvent::LoadFinished)
             .await
             .map_err(|_| anyhow::anyhow!("the engine stopped before the load finished"))?;
+        live.finish_blocking_load(&blocking_tables);
         load_metrics.set_state(SourceState::Streaming);
         streaming_since.mark_load_done();
         Ok::<(), anyhow::Error>(())
@@ -5102,6 +5158,7 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
             &deps.shared_state,
         )
         .await?;
+        let _hot_add = HotAddGuard::enter(deps.live.loading.clone(), tbl.table.clone());
         crate::backfill::run_with_state(
             &one,
             &deps.source_url,
@@ -5330,6 +5387,7 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
     } else {
         Default::default()
     };
+    let _hot_add = HotAddGuard::enter(deps.live.loading.clone(), tbl.table.clone());
     pg2osync_source_mysql::load::run(
         &mut conn,
         &admitted,
@@ -5353,6 +5411,31 @@ async fn add_table_mysql(deps: &MySqlSections, key: &str, file: &AppConfig) -> R
     .await?;
     tracing::info!(target: "pg2osync::reload", "[sync.{key}] {} is synced", tbl.table);
     Ok(())
+}
+
+struct HotAddGuard {
+    tx: watch::Sender<pg2osync_engine::api::LoadProgress>,
+    table: String,
+}
+
+impl HotAddGuard {
+    fn enter(tx: watch::Sender<pg2osync_engine::api::LoadProgress>, table: String) -> Self {
+        tx.send_modify(|progress| {
+            if !progress.tables.iter().any(|t| t == &table) {
+                progress.tables.push(table.clone());
+                progress.tables.sort();
+            }
+        });
+        Self { tx, table }
+    }
+}
+
+impl Drop for HotAddGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|progress| {
+            progress.tables.retain(|t| t != &self.table);
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

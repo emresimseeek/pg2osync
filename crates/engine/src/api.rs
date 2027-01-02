@@ -59,6 +59,19 @@ pub struct ApiConfig {
     pub token: Option<String>,
 }
 
+/// Tables currently loading on one source.
+///
+/// A blocking load (initial, resumed, border sweep, or whole-generation
+/// reload) holds `GET /synced` until it finishes and returns `408` with
+/// `"synced":false` on timeout. A single table hot-added to an already-running
+/// pipeline sets `blocking: false`, so `/synced` keeps answering `200` for the
+/// other tables while naming the table in `"loading"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadProgress {
+    pub blocking: bool,
+    pub tables: Vec<String>,
+}
+
 /// What one source answers `/synced` with.
 ///
 /// Cloned out of the map before a request waits on it: the wait lasts seconds,
@@ -67,6 +80,8 @@ pub struct ApiConfig {
 #[derive(Clone)]
 pub struct SourceEndpoints {
     pub acked: watch::Receiver<Option<Position>>,
+    /// Active load state for this source.
+    pub loading: watch::Receiver<LoadProgress>,
     pub parse_position: PositionParser,
     pub render_position: crate::PositionRenderer,
     pub sink: Arc<dyn Sink>,
@@ -301,9 +316,29 @@ async fn handle(state: &ApiState, request: &str) -> (&'static str, String) {
     }
 
     let started = Instant::now();
-    let reached = wait_for_position(&source.acked, source.nudge.as_ref(), &requested, timeout)
-        .instrument(wait.clone())
-        .await;
+    let deadline = started + timeout;
+    let reached = async {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !wait_for_load_done(&source.loading, remaining).await {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !wait_for_position(&source.acked, source.nudge.as_ref(), &requested, remaining).await
+            {
+                return false;
+            }
+            // Re-check in case a reconnect began a blocking load while waiting on `acked`.
+            if !source.loading.borrow().blocking {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+    .instrument(wait.clone())
+    .await;
     wait.record("synced", reached);
     if reached && refresh {
         // an accepted write is not searchable until the target refreshes, so
@@ -323,8 +358,15 @@ async fn handle(state: &ApiState, request: &str) -> (&'static str, String) {
         .borrow()
         .as_ref()
         .map(|position| (source.render_position)(position));
+    let loading = source.loading.borrow().tables.clone();
+    let loading_field = if loading.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = loading.iter().map(|t| json_string(t)).collect();
+        format!(r#","loading":[{}]"#, items.join(","))
+    };
     let body = format!(
-        r#"{{"source":{},"synced":{reached},"requested":{},"confirmed":{},"waited_ms":{}}}"#,
+        r#"{{"source":{},"synced":{reached},"requested":{},"confirmed":{},"waited_ms":{}{loading_field}}}"#,
         json_string(&name),
         json_string(&raw_position),
         confirmed
@@ -337,6 +379,29 @@ async fn handle(state: &ApiState, request: &str) -> (&'static str, String) {
         ("200 OK", body)
     } else {
         ("408 Request Timeout", body)
+    }
+}
+
+/// Wait until no blocking load (initial, resumed, sweep, or whole-generation
+/// reload) is running on this source.
+async fn wait_for_load_done(loading: &watch::Receiver<LoadProgress>, timeout: Duration) -> bool {
+    let mut loading = loading.clone();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !loading.borrow_and_update().blocking {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        // A closed channel means the source is gone; its last state never changes again.
+        if !matches!(
+            tokio::time::timeout(remaining, loading.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
     }
 }
 
@@ -712,6 +777,7 @@ mod tests {
         let (_tx, acked) = watch::channel(Some(at(10)));
         SourceEndpoints {
             acked,
+            loading: watch::channel(LoadProgress::default()).1,
             parse_position: Arc::new(|text| text.parse::<u64>().ok().map(at)),
             render_position: Arc::new(|position| {
                 u64::from_be_bytes(position.as_bytes().try_into().unwrap()).to_string()
@@ -822,5 +888,97 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 404 Not Found"), "{out}");
 
         server.abort();
+    }
+
+    fn state_with_loading(loading: watch::Receiver<LoadProgress>) -> ApiState {
+        let (_tx, acked) = watch::channel(Some(at(1000)));
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "orders".to_string(),
+            SourceEndpoints {
+                acked,
+                loading,
+                parse_position: Arc::new(|text| text.parse::<u64>().ok().map(at)),
+                render_position: Arc::new(|position| {
+                    u64::from_be_bytes(position.as_bytes().try_into().unwrap()).to_string()
+                }),
+                sink: Arc::new(UnusedSink),
+                nudge: None,
+                current_position: None,
+                indices: watch::channel(Arc::new(Vec::new())).1,
+            },
+        );
+        ApiState {
+            cfg: ApiConfig {
+                bind: "127.0.0.1:0".into(),
+                token: None,
+            },
+            names: vec!["orders".into()],
+            trace_link: None,
+            sources: RwLock::new(sources),
+        }
+    }
+
+    #[tokio::test]
+    async fn synced_waits_for_blocking_load_even_when_position_passed() {
+        let (_tx, rx) = watch::channel(LoadProgress {
+            blocking: true,
+            tables: vec!["public.customers".into(), "public.users".into()],
+        });
+        let st = state_with_loading(rx);
+        let (status, body) = synced(&st, "?position=100&timeout=40").await;
+        assert_eq!(status, "408 Request Timeout", "{body}");
+        assert!(body.contains(r#""synced":false"#), "{body}");
+        assert!(
+            body.contains(r#""loading":["public.customers","public.users"]"#),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn synced_returns_200_once_blocking_load_finishes() {
+        let (tx, rx) = watch::channel(LoadProgress {
+            blocking: true,
+            tables: vec!["public.users".into()],
+        });
+        let st = state_with_loading(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(LoadProgress::default());
+        });
+        let (status, body) = synced(&st, "?position=100&timeout=2000").await;
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(body.contains(r#""synced":true"#), "{body}");
+        assert!(!body.contains(r#""loading""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn synced_ends_when_the_source_goes_away_during_its_load() {
+        let (tx, rx) = watch::channel(LoadProgress {
+            blocking: true,
+            tables: vec!["public.users".into()],
+        });
+        let st = state_with_loading(rx);
+        drop(tx);
+        // On this single thread a loop that never yields would also keep the timer from firing.
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            synced(&st, "?position=100&timeout=60000"),
+        );
+        let (status, body) = waited.await.expect("answers at once");
+        assert_eq!(status, "408 Request Timeout", "{body}");
+    }
+
+    #[tokio::test]
+    async fn synced_returns_200_with_loading_for_hot_added_table() {
+        let (_tx, rx) = watch::channel(LoadProgress {
+            blocking: false,
+            tables: vec!["public.added".into()],
+        });
+        let st = state_with_loading(rx);
+        let (status, body) = synced(&st, "?position=100&timeout=200").await;
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(body.contains(r#""synced":true"#), "{body}");
+        assert!(body.contains(r#""loading":["public.added"]"#), "{body}");
     }
 }
