@@ -57,17 +57,15 @@ impl OldRow {
         }
     }
 
-    /// Why a table with this identity cannot be replicated, if it cannot.
-    /// `full` is whether it is REPLICA IDENTITY FULL, `carries` whether the
-    /// identity holds a column.
-    pub fn refusal(
-        &self,
-        table: &str,
-        full: bool,
-        carries: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+    /// Whether anything in the configuration needs the old row at all.
+    pub fn is_empty(&self) -> bool {
+        self.whole.is_empty() && self.columns.is_empty()
+    }
+
+    /// What a table with this identity fails to supply, if anything.
+    pub fn missing(&self, full: bool, carries: impl Fn(&str) -> bool) -> Vec<String> {
         if full {
-            return None;
+            return Vec::new();
         }
         let mut needs: Vec<String> = Vec::new();
         if !self.whole.is_empty() {
@@ -83,6 +81,19 @@ impl OldRow {
                 ));
             }
         }
+        needs
+    }
+
+    /// Why a table with this identity cannot be replicated, if it cannot.
+    /// `full` is whether it is REPLICA IDENTITY FULL, `carries` whether the
+    /// identity holds a column.
+    pub fn refusal(
+        &self,
+        table: &str,
+        full: bool,
+        carries: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let needs = self.missing(full, carries);
         (!needs.is_empty()).then(|| {
             format!(
                 "{table} is not REPLICA IDENTITY FULL, but {}: deletes and updates could not \
@@ -94,6 +105,54 @@ impl OldRow {
                 needs.join("; ")
             )
         })
+    }
+
+    /// Check a root table and every leaf partition together, naming every
+    /// failing relation with one copyable block of `ALTER TABLE` statements.
+    ///
+    /// Each entry in `leaves` is `(qualified_name, is_full, held_columns)`.
+    /// When `leaves` is empty, behaves like [`Self::refusal`] on `root`.
+    pub fn refusal_with_partitions(
+        &self,
+        root: &str,
+        root_full: bool,
+        root_held: &[String],
+        leaves: &[(&str, bool, &[String])],
+    ) -> Option<String> {
+        if leaves.is_empty() {
+            return self.refusal(root, root_full, |c| root_held.iter().any(|h| h == c));
+        }
+        let mut failing: Vec<(&str, Vec<String>)> = Vec::new();
+        let root_missing = self.missing(root_full, |c| root_held.iter().any(|h| h == c));
+        if !root_missing.is_empty() {
+            failing.push((root, root_missing));
+        }
+        for (leaf, leaf_full, leaf_held) in leaves {
+            let leaf_missing = self.missing(*leaf_full, |c| leaf_held.iter().any(|h| h == c));
+            if !leaf_missing.is_empty() {
+                failing.push((*leaf, leaf_missing));
+            }
+        }
+        if failing.is_empty() {
+            return None;
+        }
+        let details = failing
+            .iter()
+            .map(|(name, needs)| format!("  - {name}: {}", needs.join("; ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let alters = failing
+            .iter()
+            .map(|(name, _)| format!("ALTER TABLE {name} REPLICA IDENTITY FULL;"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "partitioned table {root} has relation(s) whose replica identity does not carry what \
+             the configuration needs (setting REPLICA IDENTITY FULL on {root} does not change \
+             existing or future partitions):\n{details}\nRun:\n{alters}\nIf any was changed while \
+             the pipeline ran, the slot still holds changes without the old row: after the ALTER \
+             TABLE statements, run `pg2osync drop-slot` and start again"
+        ))
     }
 }
 
@@ -248,5 +307,43 @@ mod tests {
 
     fn k(table: &str) -> (String, String) {
         ("public".to_string(), table.to_string())
+    }
+
+    #[test]
+    fn refusal_with_partitions_names_every_failing_leaf_with_one_alter_block() {
+        let needs_fk = OldRow {
+            whole: Vec::new(),
+            columns: vec![("fk".into(), "its parent".into())],
+        };
+        let pk_only = vec!["id".to_string(), "k".to_string()];
+        let idx_with_fk = vec!["id".to_string(), "k".to_string(), "fk".to_string()];
+        let leaves = vec![
+            ("public.m_ok_full", true, [].as_slice()),
+            ("public.m_ok_idx", false, idx_with_fk.as_slice()),
+            ("public.m_bad_1", false, pk_only.as_slice()),
+            ("public.m_bad_2", false, pk_only.as_slice()),
+        ];
+        let msg = needs_fk
+            .refusal_with_partitions("public.m", true, &[], &leaves)
+            .expect("must refuse bad leaves");
+        assert!(!msg.contains("ALTER TABLE public.m "), "{msg}");
+        assert!(!msg.contains("m_ok_full"), "{msg}");
+        assert!(!msg.contains("m_ok_idx"), "{msg}");
+        assert!(
+            msg.contains(
+                "ALTER TABLE public.m_bad_1 REPLICA IDENTITY FULL;\nALTER TABLE public.m_bad_2 REPLICA IDENTITY FULL;"
+            ),
+            "{msg}"
+        );
+        // When every leaf satisfies the column need (by FULL or index columns), accept.
+        let ok_leaves = vec![
+            ("public.m_ok_full", true, [].as_slice()),
+            ("public.m_ok_idx", false, idx_with_fk.as_slice()),
+        ];
+        assert!(
+            needs_fk
+                .refusal_with_partitions("public.m", true, &[], &ok_leaves)
+                .is_none()
+        );
     }
 }

@@ -250,6 +250,66 @@ pub async fn check_no_array_pk(
     Ok(())
 }
 
+/// Fetch replica identity mode, primary-key columns and (for `USING INDEX`)
+/// replica-identity index columns for every leaf partition of `schema.name`
+/// (including nested sub-partitions). Returns an empty list for an
+/// unpartitioned table or a partitioned table with no leaf partitions yet.
+pub async fn leaf_partition_infos(
+    client: &Client,
+    schema: &str,
+    name: &str,
+) -> Result<Vec<(String, String, TableCatalogInfo)>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT n.nspname::text,
+                   c.relname::text,
+                   c.relreplident::text,
+                   COALESCE((
+                       SELECT array_agg(a.attname ORDER BY k.ord)
+                       FROM pg_index i
+                       JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                           ON true
+                       JOIN pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                       WHERE i.indrelid = c.oid AND i.indisprimary
+                   ), '{}'),
+                   COALESCE((
+                       SELECT array_agg(a.attname ORDER BY k.ord)
+                       FROM pg_index i
+                       JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                           ON true
+                       JOIN pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                       WHERE i.indrelid = c.oid AND i.indisreplident
+                   ), '{}')
+            FROM pg_partition_tree(format('%I.%I', $1::text, $2::text)::regclass) pt
+            JOIN pg_class c ON c.oid = pt.relid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE pt.isleaf
+              AND NOT (n.nspname = $1 AND c.relname = $2)
+            ORDER BY n.nspname, c.relname
+            "#,
+            &[&schema, &name],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect leaf partitions of {schema}.{name}"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let repl: String = row.get::<_, String>(2);
+        out.push((
+            row.get(0),
+            row.get(1),
+            TableCatalogInfo {
+                relreplident: repl.chars().next().unwrap_or('d'),
+                pk_columns: row.get(3),
+                replident_columns: row.get(4),
+            },
+        ));
+    }
+    Ok(out)
+}
+
 /// Refuse replica identities that cannot supply the table's primary key on
 /// updates and deletes.
 ///
@@ -262,14 +322,19 @@ pub fn check_table_replica_identity(
     info: &TableCatalogInfo,
     append_only: bool,
 ) -> Result<()> {
-    if append_only {
-        return Ok(());
-    }
+    check_table_replica_identity_with_partitions(schema, name, info, &[], append_only)
+}
+
+fn replica_identity_problem(
+    schema: &str,
+    name: &str,
+    info: &TableCatalogInfo,
+) -> Option<(String, String)> {
     match info.relreplident {
-        'n' => Err(SourceError::Config(format!(
-            "table {schema}.{name} has REPLICA IDENTITY NOTHING; deletes and updates \
-             cannot be replicated. Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT"
-        ))),
+        'n' => Some((
+            format!("table {schema}.{name} has REPLICA IDENTITY NOTHING"),
+            format!("ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT;"),
+        )),
         'i' if !info.pk_columns.is_empty() => {
             let missing: Vec<&str> = info
                 .pk_columns
@@ -277,22 +342,119 @@ pub fn check_table_replica_identity(
                 .filter(|pk| !info.replident_columns.iter().any(|c| c == *pk))
                 .map(String::as_str)
                 .collect();
-            if missing.is_empty() {
-                Ok(())
-            } else {
-                Err(SourceError::Config(format!(
-                    "table {schema}.{name} has REPLICA IDENTITY USING INDEX covering [{}], \
-                     which omits primary key column(s) [{}]: snapshots key documents by \
-                     primary key while streamed updates/deletes only carry the identity index. \
-                     Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT \
-                     (or FULL if full before-images are required)",
-                    info.replident_columns.join(", "),
-                    missing.join(", "),
-                )))
-            }
+            (!missing.is_empty()).then(|| {
+                (
+                    format!(
+                        "table {schema}.{name} has REPLICA IDENTITY USING INDEX covering [{}], \
+                         which omits primary key column(s) [{}]",
+                        info.replident_columns.join(", "),
+                        missing.join(", "),
+                    ),
+                    format!("ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT;"),
+                )
+            })
         }
-        _ => Ok(()),
+        _ => None,
     }
+}
+
+/// Check a table and all of its leaf partitions together, reporting every
+/// failing relation with one copyable block of `ALTER TABLE` statements.
+pub fn check_table_replica_identity_with_partitions(
+    schema: &str,
+    name: &str,
+    info: &TableCatalogInfo,
+    leaves: &[(String, String, TableCatalogInfo)],
+    append_only: bool,
+) -> Result<()> {
+    if append_only {
+        return Ok(());
+    }
+    if leaves.is_empty() {
+        return match replica_identity_problem(schema, name, info) {
+            None => Ok(()),
+            Some((reason, _)) if info.relreplident == 'n' => Err(SourceError::Config(format!(
+                "{reason}; deletes and updates cannot be replicated. \
+                 Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY DEFAULT"
+            ))),
+            Some((reason, _)) => Err(SourceError::Config(format!(
+                "{reason}: snapshots key documents by primary key while streamed updates/deletes \
+                 only carry the identity index. Run: ALTER TABLE {schema}.{name} REPLICA IDENTITY \
+                 DEFAULT (or FULL if full before-images are required)"
+            ))),
+        };
+    }
+    let mut failing = Vec::new();
+    if let Some(problem) = replica_identity_problem(schema, name, info) {
+        failing.push(problem);
+    }
+    for (ls, ln, linfo) in leaves {
+        if let Some(problem) = replica_identity_problem(ls, ln, linfo) {
+            failing.push(problem);
+        }
+    }
+    if failing.is_empty() {
+        return Ok(());
+    }
+    let details = failing
+        .iter()
+        .map(|(reason, _)| format!("  - {reason}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let alters = failing
+        .iter()
+        .map(|(_, sql)| sql.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(SourceError::Config(format!(
+        "partitioned table {schema}.{name} has relation(s) whose replica identity cannot supply \
+         the primary key (changing REPLICA IDENTITY on {schema}.{name} does not change existing \
+         or future partitions):\n{details}\nRun:\n{alters}"
+    )))
+}
+
+/// Return the ancestor `(schema, table)` names of `schema.name` if it is a
+/// partition, closest parent first. Returns an empty list for ordinary tables
+/// and partition roots.
+pub async fn partition_ancestors(
+    client: &Client,
+    schema: &str,
+    name: &str,
+) -> Result<Vec<(String, String)>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT n.nspname::text, c.relname::text
+            FROM pg_partition_ancestors(
+                (SELECT c0.oid FROM pg_class c0
+                 JOIN pg_namespace n0 ON n0.oid = c0.relnamespace
+                 WHERE n0.nspname = $1 AND c0.relname = $2)
+            ) WITH ORDINALITY AS a(relid, ord)
+            JOIN pg_class c ON c.oid = a.relid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE NOT (n.nspname = $1 AND c.relname = $2)
+            ORDER BY a.ord
+            "#,
+            &[&schema, &name],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect partition ancestors of {schema}.{name}"))?;
+    Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// Check replica identity of `schema.name` and every leaf partition behind it.
+pub async fn check_replica_identity_with_partitions(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    info: &TableCatalogInfo,
+    append_only: bool,
+) -> Result<()> {
+    if append_only {
+        return Ok(());
+    }
+    let leaves = leaf_partition_infos(client, schema, name).await?;
+    check_table_replica_identity_with_partitions(schema, name, info, &leaves, append_only)
 }
 
 /// The tables whose row level security policies filter what `current_user`
@@ -2578,5 +2740,45 @@ mod tests {
         );
         // xid already wrapped into epoch 1; xmax is just before wrap in epoch 0.
         assert_eq!(reconstruct_xid8(5, 0xFFFF_FFFEu64), (1u64 << 32) | 5);
+    }
+
+    #[test]
+    fn check_table_replica_identity_with_partitions_catches_bad_leaves() {
+        let root = TableCatalogInfo {
+            relreplident: 'd',
+            pk_columns: vec!["id".into(), "k".into()],
+            replident_columns: Vec::new(),
+        };
+        let leaf_ok = TableCatalogInfo {
+            relreplident: 'i',
+            pk_columns: vec!["id".into(), "k".into()],
+            replident_columns: vec!["id".into(), "k".into(), "extra".into()],
+        };
+        let leaf_nothing = TableCatalogInfo {
+            relreplident: 'n',
+            pk_columns: vec!["id".into(), "k".into()],
+            replident_columns: Vec::new(),
+        };
+        let leaf_bad_idx = TableCatalogInfo {
+            relreplident: 'i',
+            pk_columns: vec!["id".into(), "k".into()],
+            replident_columns: vec!["id".into()],
+        };
+        let leaves = vec![
+            ("public".into(), "m_ok".into(), leaf_ok),
+            ("public".into(), "m_nothing".into(), leaf_nothing),
+            ("public".into(), "m_bad_idx".into(), leaf_bad_idx),
+        ];
+        let err =
+            check_table_replica_identity_with_partitions("public", "m", &root, &leaves, false)
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains("m_ok"), "{err}");
+        assert!(
+            err.contains(
+                "ALTER TABLE public.m_nothing REPLICA IDENTITY DEFAULT;\nALTER TABLE public.m_bad_idx REPLICA IDENTITY DEFAULT;"
+            ),
+            "{err}"
+        );
     }
 }

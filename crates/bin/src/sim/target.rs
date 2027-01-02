@@ -18,11 +18,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+#[derive(Clone)]
 struct Document {
     version: u64,
     source: Option<Value>,
     deleted_at: Option<Instant>,
     seq_no: u64,
+}
+
+/// An earlier state of the target, restored to model a snapshot restore or lost
+/// newest writes (e.g. `index.translog.durability: async`).
+#[derive(Clone)]
+pub(crate) struct TargetSnapshot {
+    documents: BTreeMap<String, Document>,
+    seq_no: u64,
+    checkpoint: Option<Checkpoint>,
+    state: BTreeMap<String, Value>,
+    index_base: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -86,6 +98,35 @@ impl Target {
     pub(crate) fn forget_seen(&mut self) {
         self.seen.clear();
         self.truncated = 0;
+    }
+
+    pub(crate) fn snapshot(&self) -> TargetSnapshot {
+        TargetSnapshot {
+            documents: self.documents.clone(),
+            seq_no: self.seq_no,
+            checkpoint: self.checkpoint.clone(),
+            state: self.state.clone(),
+            index_base: self.index_base.clone(),
+        }
+    }
+
+    /// Put the target back to `snap`. When `keep_state` is true, only documents
+    /// and checkpoint roll back while `stream-state` and index `_meta` stay
+    /// newer (partial loss of newest writes).
+    pub(crate) fn restore(&mut self, snap: TargetSnapshot, keep_state: bool) {
+        self.documents = snap.documents;
+        self.seq_no = snap.seq_no;
+        self.checkpoint = snap.checkpoint;
+        if !keep_state {
+            self.state = snap.state;
+            self.index_base = snap.index_base;
+        }
+        self.lease = None;
+        self.lease_owner = None;
+        self.forget_seen();
+        self.swept.clear();
+        self.revived.clear();
+        self.overtaken.clear();
     }
 
     /// Whether a write of this version has arrived.

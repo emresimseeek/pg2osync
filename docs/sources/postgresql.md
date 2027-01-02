@@ -135,8 +135,79 @@ then flags every column as part of the identity, and pg2osync still files a
 row under its primary key, read from the catalogue at startup — the same key
 the initial load used.
 
-pg2osync reads the actual setting from `pg_class.relreplident` and warns at
-startup when a table cannot support what your configuration asks of it.
+pg2osync reads the actual setting from `pg_class.relreplident` and refuses to
+start, reload, validate or resnapshot when a table — or any leaf partition of a
+partitioned table — cannot support what your configuration asks of it.
+
+#### Partitioned tables
+
+`ALTER TABLE parent REPLICA IDENTITY FULL` changes only the partitioned table
+itself, **not** its existing partitions and **not** partitions created or
+attached later. Every leaf partition (including nested sub-partitions) needs the
+setting of its own. Set it in two ways:
+
+1. In the job or migration that creates each partition, run
+   `ALTER TABLE <partition> REPLICA IDENTITY FULL;` right after `CREATE TABLE
+   ... PARTITION OF` or `ALTER TABLE ... ATTACH PARTITION`.
+2. Install an event trigger so new and attached partitions inherit `FULL`
+   automatically (tested on PostgreSQL 18 for direct, nested and attached
+   partitions):
+
+```sql
+CREATE OR REPLACE FUNCTION pg2osync_set_partition_replica_identity()
+RETURNS event_trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  cmd record;
+  parent_repl "char";
+  part regclass;
+BEGIN
+  FOR cmd IN
+    SELECT objid, command_tag
+    FROM pg_event_trigger_ddl_commands()
+    WHERE command_tag IN ('CREATE TABLE', 'ALTER TABLE')
+      AND object_type = 'table'
+  LOOP
+    SELECT p.relreplident INTO parent_repl
+    FROM pg_inherits i
+    JOIN pg_class c ON c.oid = i.inhrelid
+    JOIN pg_class p ON p.oid = i.inhparent
+    WHERE c.oid = cmd.objid
+      AND c.relispartition
+      AND c.relkind IN ('r', 'p')
+      AND c.relreplident <> 'f'
+      AND p.relkind = 'p'
+    LIMIT 1;
+
+    IF parent_repl = 'f' THEN
+      EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', cmd.objid::regclass);
+    END IF;
+
+    -- ATTACH PARTITION reports the parent table as objid, so walk its tree.
+    IF cmd.command_tag = 'ALTER TABLE' THEN
+      FOR part IN
+        SELECT pt.relid::regclass
+        FROM pg_partition_tree(cmd.objid) pt
+        JOIN pg_class root ON root.oid = cmd.objid
+        JOIN pg_class child ON child.oid = pt.relid
+        WHERE root.relkind = 'p'
+          AND root.relreplident = 'f'
+          AND child.relkind IN ('r', 'p')
+          AND child.relreplident <> 'f'
+      LOOP
+        EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', part);
+      END LOOP;
+    END IF;
+  END LOOP;
+END;
+$$;
+
+CREATE EVENT TRIGGER pg2osync_partition_replica_identity
+  ON ddl_command_end
+  WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE')
+  EXECUTE FUNCTION pg2osync_set_partition_replica_identity();
+```
 
 ### Column selection
 

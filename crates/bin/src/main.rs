@@ -3085,12 +3085,14 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
         pg2osync_source::catalog::check_no_array_pk(&client, schema, name, &info.pk_columns)
             .await?;
         if cfg.source.mode == "wal" {
-            pg2osync_source::catalog::check_table_replica_identity(
+            pg2osync_source::catalog::check_replica_identity_with_partitions(
+                &client,
                 schema,
                 name,
                 &info,
                 table.append_only,
-            )?;
+            )
+            .await?;
         }
         // the load would say the same thing later; here it also says what
         // to do about it
@@ -3206,7 +3208,25 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
     }
 
     if cfg.source.mode == "wal" {
+        run::check_derived_identity_requirements(cfg, &client).await?;
         report_privileges(&client, cfg, &tables).await?;
+        let url = url::Url::parse(source_url).context("source url is not a valid URL")?;
+        let app_name = cfg.source.sql_session_options().application_name;
+        pg2osync_source::catalog::fetch_live_identity_and_history(
+            url.host_str().unwrap_or("localhost"),
+            url.port().unwrap_or(5432),
+            url.username(),
+            url.password().unwrap_or_default(),
+            url.path().trim_start_matches('/'),
+            &cfg.source.slot_name,
+            &cfg.source.publication,
+            &tls,
+            Some(&app_name),
+            None,
+        )
+        .await
+        .context("replication connection check failed")?;
+        println!("✓ replication connection accepted (IDENTIFY_SYSTEM)");
     }
     Ok(())
 }

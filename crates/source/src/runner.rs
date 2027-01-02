@@ -512,6 +512,13 @@ impl WalSource {
         // RELATION messages arrive after every relcache invalidation, so the
         // registry is upserted rather than built once at startup.
         let mut relations: HashMap<u32, crate::pgoutput::Relation> = HashMap::new();
+        // Partitioned root tables that have emitted a leaf Relation using
+        // `REPLICA IDENTITY USING INDEX` that already passed the root's
+        // column-only `OldRow` check. When such a leaf updates only columns
+        // outside its identity index, pgoutput omits the old tuple even when
+        // the root Relation says FULL.
+        let mut index_leaves_for_root: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         // Keepalives may only advance the position between transactions: doing
         // it mid-transaction would acknowledge a position the buffered rows
         // have not reached yet.
@@ -781,6 +788,61 @@ impl WalSource {
                                     admitted.append_only.contains(&table_key),
                                 )
                                 .map_err(|e| SourceError::Config(e.to_string()))?;
+                            } else if !self.is_configured(&rel.schema, &rel.name)
+                                && rel.replica_identity != crate::pgoutput::ReplicaIdentity::Full
+                                && let Some(admin) = admin_client
+                            {
+                                let old_rows = self.cfg.tables.snapshot().old_rows.clone();
+                                if !old_rows.is_empty() {
+                                    let ancestors = match catalog::partition_ancestors(
+                                        admin,
+                                        &rel.schema,
+                                        &rel.name,
+                                    )
+                                    .await
+                                    {
+                                        Ok(ancestors) => ancestors,
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                target: "pg2osync::source",
+                                                "could not inspect partition ancestors of {}.{}: {e}; \
+                                                 falling back to per-message old-row checks",
+                                                rel.schema,
+                                                rel.name
+                                            );
+                                            Vec::new()
+                                        }
+                                    };
+                                    for anc in ancestors {
+                                        if let Some(needs) = old_rows.get(&anc)
+                                            && !needs.is_empty()
+                                        {
+                                            let leaf_name = format!("{}.{}", rel.schema, rel.name);
+                                            if let Some(refusal) =
+                                                needs.refusal(&leaf_name, false, |column| {
+                                                    rel.columns.iter().any(|c| {
+                                                        c.name == column && c.in_replica_identity
+                                                    })
+                                                })
+                                            {
+                                                return Err(SourceError::Config(format!(
+                                                    "partition {leaf_name} of {}.{} has a replica \
+                                                     identity that does not carry what the \
+                                                     configuration needs (setting REPLICA IDENTITY \
+                                                     FULL on a partitioned table does not change \
+                                                     existing or future partitions). {refusal}",
+                                                    anc.0, anc.1
+                                                )));
+                                            }
+                                            if rel.replica_identity
+                                                == crate::pgoutput::ReplicaIdentity::Index
+                                                && needs.whole.is_empty()
+                                            {
+                                                index_leaves_for_root.insert(anc.clone());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             relations.insert(rel.rel_id, rel.clone());
                         }
@@ -813,6 +875,7 @@ impl WalSource {
                         msg @ (crate::pgoutput::Message::Insert(_)
                         | crate::pgoutput::Message::Update(_)
                         | crate::pgoutput::Message::Delete(_)) => {
+                            self.check_old_row_present(&msg, &relations, &index_leaves_for_root)?;
                             match self.classify(&msg, &relations)? {
                                 Classified::Row(mut change, toast_meta) => {
                                     change.version = txn_version;
@@ -941,6 +1004,74 @@ impl WalSource {
 }
 
 impl WalSource {
+    /// Halt before applying an `UPDATE` or `DELETE` when the configuration
+    /// needs old-row data that the message did not carry.
+    ///
+    /// With `publish_via_partition_root = true`, a root table whose `Relation`
+    /// says `REPLICA IDENTITY FULL` still emits updates without an old tuple
+    /// (and deletes with NULL non-key columns) for any partition left at
+    /// `DEFAULT` or an insufficient index. Only a table whose `OldRow` needs
+    /// are non-empty is checked, and a columns-only need allows an omitted old
+    /// tuple when a validated `USING INDEX` leaf was seen for that root.
+    fn check_old_row_present(
+        &self,
+        msg: &crate::pgoutput::Message,
+        relations: &HashMap<u32, crate::pgoutput::Relation>,
+        index_leaves_for_root: &std::collections::HashSet<(String, String)>,
+    ) -> Result<()> {
+        use crate::pgoutput::{Message, OldTuple, ReplicaIdentity};
+        let rel_id = match msg {
+            Message::Update(u) => u.rel_id,
+            Message::Delete(d) => d.rel_id,
+            _ => return Ok(()),
+        };
+        let Some(rel) = relations.get(&rel_id) else {
+            return Ok(());
+        };
+        let table_key = (rel.schema.clone(), rel.name.clone());
+        let admitted = self.cfg.tables.snapshot();
+        let Some(needs) = admitted.old_rows.get(&table_key) else {
+            return Ok(());
+        };
+        if needs.is_empty() {
+            return Ok(());
+        }
+        let qualified = format!("{}.{}", rel.schema, rel.name);
+        match msg {
+            Message::Update(u) => match &u.old_tuple {
+                None if rel.replica_identity == ReplicaIdentity::Full => {
+                    if needs.whole.is_empty() && index_leaves_for_root.contains(&table_key) {
+                        return Ok(());
+                    }
+                    let wanted = if !needs.whole.is_empty() {
+                        format!("the whole old row ({})", needs.whole.join(", "))
+                    } else {
+                        needs
+                            .columns
+                            .iter()
+                            .map(|(c, w)| format!("{c} (for {w})"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    Err(SourceError::Config(format!(
+                        "{qualified} reports REPLICA IDENTITY FULL, but an UPDATE arrived without \
+                         an old tuple although this section needs {wanted}. Setting REPLICA \
+                         IDENTITY FULL on a partitioned table does not change existing or future \
+                         partitions: run ALTER TABLE <partition> REPLICA IDENTITY FULL; for every \
+                         leaf partition, then `pg2osync drop-slot` and start again"
+                    )))
+                }
+                Some(OldTuple::Key(t)) => check_key_tuple_has_needs(rel, &qualified, needs, t),
+                _ => Ok(()),
+            },
+            Message::Delete(d) => match &d.key_tuple {
+                OldTuple::Key(t) => check_key_tuple_has_needs(rel, &qualified, needs, t),
+                OldTuple::Full(_) => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Order a `TRUNCATE` against rows held in `pending`.
     ///
     /// Discarding buffered writes for any truncated parent table prevents an
@@ -2157,6 +2288,47 @@ impl WalSourceConfig {
     }
 }
 
+fn check_key_tuple_has_needs(
+    rel: &crate::pgoutput::Relation,
+    qualified: &str,
+    needs: &pg2osync_core::tables::OldRow,
+    tuple: &crate::pgoutput::Tuple,
+) -> Result<()> {
+    if !needs.whole.is_empty() {
+        return Err(SourceError::Config(format!(
+            "{qualified} sent a key-only tuple although this section needs the whole old row \
+             ({}). Setting REPLICA IDENTITY FULL on a partitioned table does not change existing \
+             or future partitions: run ALTER TABLE <partition> REPLICA IDENTITY FULL; for every \
+             leaf partition, then `pg2osync drop-slot` and start again",
+            needs.whole.join(", ")
+        )));
+    }
+    let missing: Vec<String> = needs
+        .columns
+        .iter()
+        .filter(|(col, _)| {
+            !rel.columns.iter().enumerate().any(|(idx, c)| {
+                c.name == *col
+                    && c.in_replica_identity
+                    && tuple
+                        .get(idx)
+                        .is_some_and(|v| !matches!(v, crate::pgoutput::TupleValue::UnchangedToast))
+            })
+        })
+        .map(|(c, w)| format!("{c} (for {w})"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(SourceError::Config(format!(
+        "{qualified} sent a key tuple without {}, which this section needs. Setting REPLICA \
+         IDENTITY FULL on a partitioned table does not change existing or future partitions: run \
+         ALTER TABLE <partition> REPLICA IDENTITY FULL; for every leaf partition, then \
+         `pg2osync drop-slot` and start again",
+        missing.join(", ")
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2696,6 +2868,147 @@ mod tests {
         assert!(
             !*rx2.borrow(),
             "refused handshake must never signal connected"
+        );
+    }
+
+    #[test]
+    fn old_row_stream_guard_halts_only_when_needed_data_is_missing() {
+        use crate::pgoutput::{
+            Delete, Message, OldTuple, Relation, RelationColumn, ReplicaIdentity, Tuple,
+            TupleValue, Update,
+        };
+        use pg2osync_core::tables::{OldRow, SharedTables, TableSet};
+
+        let make_rel = |ident: ReplicaIdentity| Relation {
+            rel_id: 1,
+            schema: "public".into(),
+            name: "m".into(),
+            replica_identity: ident,
+            columns: vec![
+                RelationColumn {
+                    name: "id".into(),
+                    type_oid: 23,
+                    typmod: -1,
+                    in_replica_identity: true,
+                },
+                RelationColumn {
+                    name: "fk".into(),
+                    type_oid: 23,
+                    typmod: -1,
+                    in_replica_identity: ident == ReplicaIdentity::Full,
+                },
+            ],
+        };
+        let make_source = |needs: OldRow| {
+            let mut old_rows = HashMap::new();
+            old_rows.insert(("public".into(), "m".into()), needs);
+            WalSource::new(WalSourceConfig {
+                host: String::new(),
+                port: 5432,
+                user: String::new(),
+                password: String::new(),
+                database: String::new(),
+                slot_name: "s".into(),
+                publication: "p".into(),
+                tables: SharedTables::new(TableSet {
+                    tables: vec![("public".into(), "m".into())],
+                    old_rows,
+                    ..Default::default()
+                }),
+                start_lsn: None,
+                admin_url: None,
+                tls: Default::default(),
+                children: HashMap::new(),
+                aggregates: HashMap::new(),
+                child_parents: HashMap::new(),
+                parent_pk_columns: HashMap::new(),
+                durable: None,
+                application_name: None,
+                auto_recover_lost_slot: true,
+                toast_column_filter: HashMap::new(),
+                toast_readbacks: None,
+                waiting_for_commit: None,
+                expected_read_server: None,
+                version_base: pg2osync_core::stream_state::VersionBase::ZERO,
+                on_connected: None,
+            })
+        };
+
+        let full_rel = make_rel(ReplicaIdentity::Full);
+        let default_rel = make_rel(ReplicaIdentity::Default);
+        let mut rels_full = HashMap::new();
+        rels_full.insert(1, full_rel);
+        let mut rels_def = HashMap::new();
+        rels_def.insert(1, default_rel);
+
+        let upd_no_old = Message::Update(Update {
+            rel_id: 1,
+            old_tuple: None,
+            new_tuple: Tuple(vec![
+                TupleValue::Text(b"1".to_vec()),
+                TupleValue::Text(b"2".to_vec()),
+            ]),
+        });
+        let del_key = Message::Delete(Delete {
+            rel_id: 1,
+            key_tuple: OldTuple::Key(Tuple(vec![
+                TupleValue::Text(b"1".to_vec()),
+                TupleValue::Null,
+            ])),
+        });
+
+        let no_leaves = std::collections::HashSet::new();
+
+        // Nothing needed: never halts.
+        let src_none = make_source(OldRow::default());
+        assert!(
+            src_none
+                .check_old_row_present(&upd_no_old, &rels_full, &no_leaves)
+                .is_ok()
+        );
+        assert!(
+            src_none
+                .check_old_row_present(&del_key, &rels_def, &no_leaves)
+                .is_ok()
+        );
+
+        // Whole old row needed: update without old tuple halts and cites partition rule.
+        let src_whole = make_source(OldRow {
+            whole: vec!["fan-out".into()],
+            columns: vec![],
+        });
+        let err = src_whole
+            .check_old_row_present(&upd_no_old, &rels_full, &no_leaves)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("partition"), "{err}");
+        assert!(err.contains("ALTER TABLE"), "{err}");
+
+        // Column-only need: key tuple lacking column halts.
+        let src_col = make_source(OldRow {
+            whole: vec![],
+            columns: vec![("fk".into(), "its parent".into())],
+        });
+        assert!(
+            src_col
+                .check_old_row_present(&del_key, &rels_def, &no_leaves)
+                .is_err()
+        );
+
+        // Column-only need without validated index leaf: missing old tuple halts.
+        assert!(
+            src_col
+                .check_old_row_present(&upd_no_old, &rels_full, &no_leaves)
+                .is_err()
+        );
+
+        // Column-only need with validated USING INDEX leaf for this root: allowed.
+        let mut idx_leaves = std::collections::HashSet::new();
+        idx_leaves.insert(("public".to_string(), "m".to_string()));
+        assert!(
+            src_col
+                .check_old_row_present(&upd_no_old, &rels_full, &idx_leaves)
+                .is_ok()
         );
     }
 }

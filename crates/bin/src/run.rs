@@ -730,7 +730,7 @@ fn routings(cfg: &AppConfig) -> pg2osync_engine::mapping::Routings {
 /// REPLICA IDENTITY FULL the WAL flags every column as identity, and the key
 /// the load filed a row under is the only thing a streamed change may address
 /// it by.
-async fn key_columns_for(
+pub(crate) async fn key_columns_for(
     cfg: &AppConfig,
     admin: &tokio_postgres::Client,
 ) -> Result<HashMap<(String, String), Vec<String>>> {
@@ -747,12 +747,14 @@ async fn key_columns_for(
                 .with_context(|| format!("cannot read the key of {}", tbl.table))?;
             pg2osync_source::catalog::check_no_array_pk(admin, schema, table, &info.pk_columns)
                 .await?;
-            pg2osync_source::catalog::check_table_replica_identity(
+            pg2osync_source::catalog::check_replica_identity_with_partitions(
+                admin,
                 schema,
                 table,
                 &info,
                 tbl.append_only,
-            )?;
+            )
+            .await?;
             info.pk_columns
         };
         out.insert((schema.to_string(), table.to_string()), key);
@@ -981,7 +983,7 @@ fn table_set(
 /// to name its parent's shard, and its routing comes from the same place its
 /// id does, and so is a section routed by a column: an update that changes
 /// that column has to delete the document under the routing it had before.
-async fn check_derived_identity_requirements(
+pub(crate) async fn check_derived_identity_requirements(
     cfg: &AppConfig,
     admin: &tokio_postgres::Client,
 ) -> Result<HashMap<(String, String), OldRow>> {
@@ -1109,16 +1111,34 @@ async fn check_derived_identity_requirements(
         let info = pg2osync_source::catalog::table_info(admin, schema, table)
             .await
             .with_context(|| format!("cannot inspect table {schema}.{table}"))?;
-        // what an identity holds: the key, or the columns of the index it uses
-        let held = match info.relreplident {
-            'd' => info.pk_columns.clone(),
-            'i' => info.replident_columns.clone(),
-            _ => Vec::new(),
+        let leaves = pg2osync_source::catalog::leaf_partition_infos(admin, schema, table).await?;
+        let held_for = |i: &pg2osync_source::catalog::TableCatalogInfo| -> Vec<String> {
+            match i.relreplident {
+                'd' => i.pk_columns.clone(),
+                'i' => i.replident_columns.clone(),
+                _ => Vec::new(),
+            }
         };
-        let refusal = needs.refusal(
+        let root_held = held_for(&info);
+        let leaf_owned: Vec<(String, bool, Vec<String>)> = leaves
+            .iter()
+            .map(|(ls, ln, linfo)| {
+                (
+                    format!("{ls}.{ln}"),
+                    linfo.relreplident == 'f',
+                    held_for(linfo),
+                )
+            })
+            .collect();
+        let leaf_refs: Vec<(&str, bool, &[String])> = leaf_owned
+            .iter()
+            .map(|(name, full, held)| (name.as_str(), *full, held.as_slice()))
+            .collect();
+        let refusal = needs.refusal_with_partitions(
             &format!("{schema}.{table}"),
             info.relreplident == 'f',
-            |column| held.iter().any(|c| c == column),
+            &root_held,
+            &leaf_refs,
         );
         if let Some(refusal) = refusal {
             bail!(refusal);
@@ -4678,7 +4698,7 @@ const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// configuration and walks its sections, so the cheapest way to run exactly
 /// those checks for exactly the new table is to hand them a configuration that
 /// has only it.
-fn only_section(cfg: &AppConfig, key: &str) -> AppConfig {
+pub(crate) fn only_section(cfg: &AppConfig, key: &str) -> AppConfig {
     let mut one = cfg.clone();
     one.sync.retain(|k, _| k == key);
     one

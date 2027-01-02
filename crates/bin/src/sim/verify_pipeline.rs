@@ -227,6 +227,7 @@ fn scenario(seed: u64) -> Scenario {
     // a refused row halts the pipeline a pass waits for
     scenario.failovers = 0;
     scenario.reindex = false;
+    scenario.target_rollback = false;
     scenario.poison = false;
     // a pass runs inside a pipeline, which has its slot by then
     scenario.fresh_slot = false;
@@ -359,6 +360,7 @@ fn passes_repair_what_a_late_write_of_the_same_transaction_left() {
         ddl: false,
         resnapshot: false,
         reindex: false,
+        target_rollback: false,
         derived_id: false,
         ..scenario(1)
     };

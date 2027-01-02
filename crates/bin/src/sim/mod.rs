@@ -83,6 +83,9 @@ pub(crate) struct Scenario {
     pub(crate) resnapshot: bool,
     /// The pipelines are stopped, the index is built again, and they go on.
     pub(crate) reindex: bool,
+    /// The target loses its newest writes (restored snapshot or lost tail)
+    /// while the replication slot keeps its confirmed position.
+    pub(crate) target_rollback: bool,
 }
 
 impl Scenario {
@@ -90,6 +93,7 @@ impl Scenario {
         let derived_id = rng.percent(40);
         let failovers = [0, 0, 4, 10][rng.n(4) as usize];
         let truncates = rng.percent(20);
+        let target_rollback = rng.percent(25) && failovers == 0;
         Self {
             derived_id,
             // a derived id needs the old row to delete what it was filed under
@@ -106,14 +110,16 @@ impl Scenario {
             fresh_slot: rng.percent(40),
             silences: [0, 0, 1][rng.n(3) as usize],
             mute_walsender: rng.percent(20),
-            // Not beside a failover. A `resnapshot` that lives across one has
-            // pages in flight that the new generation's sweep cannot reach.
+            // Not beside a failover or a target rollback: a `resnapshot` that
+            // lives across one has pages in flight that the new generation's
+            // sweep cannot reach.
             // not beside a promotion, whose standby has its own history of the
             // table
             ddl: failovers == 0 && rng.percent(40),
-            resnapshot: rng.percent(40) && failovers == 0,
+            resnapshot: rng.percent(40) && failovers == 0 && !target_rollback,
             // a failover would take the slot away while nothing recreates it
-            reindex: rng.percent(15) && failovers == 0,
+            reindex: rng.percent(15) && failovers == 0 && !target_rollback,
+            target_rollback,
         }
     }
 }
@@ -407,10 +413,20 @@ async fn drive(world: &Arc<World>) {
     let turn = |wanted: bool| wanted.then(|| world.rng().n(world.scenario.transactions));
     let resnapshot_at = turn(world.scenario.resnapshot);
     let reindex_at = turn(world.scenario.reindex);
+    let rollback_snap_at = turn(world.scenario.target_rollback);
+    let mut rollback_snap: Option<(u64, target::TargetSnapshot)> = None;
     let mut resnapshot = None;
     let mut reindex: Option<tokio::task::JoinHandle<()>> = None;
     for n in 0..world.scenario.transactions {
         world.pause(800).await;
+        if rollback_snap_at == Some(n) && rollback_snap.is_none() {
+            let target = world.target.lock().unwrap();
+            let ckpt = target.checkpointed();
+            if ckpt > 0 {
+                rollback_snap = Some((ckpt, target.snapshot()));
+                world.trace(|| format!("target snapshot taken at checkpoint {ckpt}"));
+            }
+        }
         // it repairs a pipeline that runs, which has its slot
         if resnapshot_at == Some(n) && world.pg.lock().unwrap().slot_usable() {
             let world = world.clone();
@@ -488,6 +504,30 @@ async fn drive(world: &Arc<World>) {
         stop = start(world, &mut processes);
     }
     catch_up(world).await;
+    if let Some((snap_ckpt, snap)) = rollback_snap {
+        let confirmed = world.pg.lock().unwrap().confirmed;
+        if confirmed > snap_ckpt && world.pg.lock().unwrap().slot_usable() {
+            let keep_state = world.rng().percent(50);
+            stop_all(world, &stop, &mut processes).await;
+            world.target.lock().unwrap().restore(snap, keep_state);
+            // The restarted attempt must finish reloading and sweeping before
+            // catch_up returns; the old attempt's loaded mark and confirmed
+            // slot are already past the last commit.
+            world.loaded.store(0, std::sync::atomic::Ordering::Relaxed);
+            world.count(if keep_state {
+                "target lost newest writes (state kept)"
+            } else {
+                "target restored to earlier snapshot"
+            });
+            world.trace(|| {
+                format!(
+                    "target rolled back to checkpoint {snap_ckpt} (slot confirmed {confirmed}, keep_state={keep_state})"
+                )
+            });
+            stop = start(world, &mut processes);
+            catch_up(world).await;
+        }
+    }
     // A stop between a write and its checkpoint, which the last one of a
     // stopping pipeline is. A clean stop with a target that answers leaves
     // nothing to read again.
@@ -590,6 +630,7 @@ mod tests {
             ddl: false,
             resnapshot: false,
             reindex: false,
+            target_rollback: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -642,6 +683,7 @@ mod tests {
             ddl: false,
             resnapshot: false,
             reindex: false,
+            target_rollback: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -693,6 +735,7 @@ mod tests {
             ddl: false,
             resnapshot: false,
             reindex: false,
+            target_rollback: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -738,6 +781,7 @@ mod tests {
             ddl: false,
             resnapshot: false,
             reindex: false,
+            target_rollback: false,
         };
         block_on(async {
             let world = World::with(1, Some(quiet));
@@ -758,6 +802,65 @@ mod tests {
                 .unwrap();
             assert!(drained, "{position}");
         });
+    }
+
+    /// Restoring an earlier target snapshot (with or without keeping
+    /// `stream-state`) leaves the slot ahead of the checkpoint; the restart
+    /// must notice, reload and sweep so no row written in between is lost.
+    #[test]
+    fn a_target_that_loses_its_newest_writes_is_reloaded_and_swept() {
+        for keep_state in [false, true] {
+            let quiet = Scenario {
+                derived_id: false,
+                identity_full: false,
+                wire_faults: 0,
+                stream_breaks: 0,
+                transactions: 0,
+                truncates: false,
+                poison: false,
+                processes: 1,
+                pauses: 0,
+                failovers: 0,
+                slow_commits: 0,
+                fresh_slot: false,
+                silences: 0,
+                mute_walsender: false,
+                ddl: false,
+                resnapshot: false,
+                reindex: false,
+                target_rollback: false,
+            };
+            block_on(async {
+                let world = World::with(1, Some(quiet));
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let mut processes = tokio::task::JoinSet::new();
+                processes.spawn(pipeline::process(world.clone(), 0, stopped));
+                world.pg.lock().unwrap().transaction(&world);
+                catch_up(&world).await;
+                let snap = world.target.lock().unwrap().snapshot();
+                let snap_ckpt = world.target.lock().unwrap().checkpointed();
+                assert!(snap_ckpt > 0);
+                for _ in 0..3 {
+                    world.pg.lock().unwrap().transaction(&world);
+                }
+                catch_up(&world).await;
+                let confirmed = world.pg.lock().unwrap().confirmed;
+                assert!(confirmed > snap_ckpt);
+                stop_all(&world, &stop, &mut processes).await;
+                world.target.lock().unwrap().restore(snap, keep_state);
+                world.loaded.store(0, std::sync::atomic::Ordering::Relaxed);
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                processes.spawn(pipeline::process(world.clone(), 0, stopped));
+                catch_up(&world).await;
+                stop_all(&world, &stop, &mut processes).await;
+                world.check_index();
+                let violations = world.violations.lock().unwrap().clone();
+                assert!(
+                    violations.is_empty(),
+                    "keep_state={keep_state}: {violations:#?}"
+                );
+            });
+        }
     }
 
     #[test]

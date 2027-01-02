@@ -995,11 +995,18 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
 
     // 5. Detect continuity loss, timeline change, publication change, or
     //    a newly/re-added table writing into an already non-empty index (B4).
-    let effective_ckpt = match (obs.checkpoint_lsn, state.accepted_slot_lsn) {
-        (Some(c), Some(a)) => Some(c.max(a)),
-        (Some(c), None) => Some(c),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
+    // Prefer the checkpoint the target actually stores right now: falling back
+    // to `max(checkpoint, accepted_slot_lsn)` would mask a rollback that moved
+    // the checkpoint back behind `accepted_slot_lsn` while `stream-state`
+    // stayed newer. A checkpoint from an older generation, however, predates
+    // this generation's `accepted_slot_lsn` (e.g. right after a recovery load
+    // finishes, before the first streaming commit writes a new checkpoint).
+    let ckpt_matches_gen =
+        state.generation == 0 || obs.checkpoint_generation == Some(state.generation);
+    let effective_ckpt = if ckpt_matches_gen {
+        obs.checkpoint_lsn.or(state.accepted_slot_lsn)
+    } else {
+        state.accepted_slot_lsn.or(obs.checkpoint_lsn)
     };
 
     let recovering_same_gen = state
@@ -1030,6 +1037,7 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
             (Some(curr), Some(ckpt)) if ckpt > curr
         );
 
+    let mut target_regressed = false;
     let continuity_loss: Option<String> = if awaiting_replacement_slot {
         None
     } else if obs.slot.lost {
@@ -1091,18 +1099,22 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     } else if let Some(ckpt) = effective_ckpt {
         if let Some(cf) = obs.slot.confirmed_flush_lsn {
             if ckpt < cf {
+                target_regressed = true;
                 Some(format!(
-                    "checkpoint {} predates slot confirmed_flush_lsn {}",
-                    fmt_lsn(ckpt),
-                    fmt_lsn(cf)
+                    "the target went back behind replication slot confirmed_flush_lsn {}: \
+                     stored checkpoint is {} (restored snapshot or lost newest writes)",
+                    fmt_lsn(cf),
+                    fmt_lsn(ckpt)
                 ))
             } else if let Some(restart) = obs.slot.restart_lsn
                 && ckpt < restart
             {
+                target_regressed = true;
                 Some(format!(
-                    "checkpoint {} predates slot restart_lsn {}",
-                    fmt_lsn(ckpt),
-                    fmt_lsn(restart)
+                    "the target went back behind replication slot restart_lsn {}: \
+                     stored checkpoint is {} (restored snapshot or lost newest writes)",
+                    fmt_lsn(restart),
+                    fmt_lsn(ckpt)
                 ))
             } else if wal_regressed && !timeline_changed {
                 Some(format!(
@@ -1144,10 +1156,18 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
     let mut is_continuity_loss = false;
 
     if let Some(reason) = continuity_loss {
-        if obs.slot.lost && !cfg.auto_recover_lost_slot {
+        if (obs.slot.lost || target_regressed) && !cfg.auto_recover_lost_slot {
+            let command = if obs.slot.lost {
+                "SELECT pg_drop_replication_slot('<slot>'); SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput');".into()
+            } else {
+                "PostgreSQL has already moved past the checkpoint stored in the target, so those \
+                 changes cannot be replayed from the slot: enable `auto_recover_lost_slot = true` \
+                 to reload and sweep stale documents, or run `pg2osync reindex` into fresh indices"
+                    .into()
+            };
             return Decision::Block {
                 reason: format!("{reason} and auto_recover_lost_slot = false"),
-                command: "SELECT pg_drop_replication_slot('<slot>'); SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput');".into(),
+                command,
                 is_cap: false,
             };
         }
@@ -1191,6 +1211,7 @@ pub fn decide(state: &StreamState, obs: &Observation, cfg: &DecisionConfig) -> D
             state.accepted_slot_lsn,
             current_lsn,
             obs.highest_handed_lsn,
+            obs.slot.confirmed_flush_lsn,
         ]
         .into_iter()
         .flatten()
@@ -2159,6 +2180,207 @@ mod tests {
                 );
             }
             other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slot_ahead_of_checkpoint_recovers_or_refuses_with_its_own_reason() {
+        let mut st = StreamState::new();
+        st.identity = Some(id("sys1", 1));
+        st.accepted_slot_lsn = Some(200);
+        st.set_table_loaded("public.a", "idx_a", 0);
+
+        // Partial rollback: checkpoint went back to 150 while stream-state
+        // still records accepted_slot_lsn = 200 and the slot is at 200.
+        let obs = Observation {
+            checkpoint_lsn: Some(150),
+            current_wal_lsn: Some(250),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(200, 190, 250),
+            configured_tables: tables(&[("public.a", "idx_a")]),
+            now_epoch: 1000,
+            ..Default::default()
+        };
+        match decide(
+            &st,
+            &obs,
+            &DecisionConfig {
+                auto_recover_lost_slot: true,
+                allow_recovery: false,
+            },
+        ) {
+            Decision::Run {
+                next_state,
+                tables_to_load,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 1);
+                assert_eq!(tables_to_load, vec!["public.a"]);
+                assert!(sweep_due);
+                let reason = next_state.generation_reason.as_deref().unwrap_or("");
+                assert!(
+                    reason.contains("target went back"),
+                    "expected distinct target-regression reason, got: {reason}"
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // With auto_recover_lost_slot = false, refuse with its own reason and
+        // do not instruct the operator to drop the healthy slot.
+        match decide(
+            &st,
+            &obs,
+            &DecisionConfig {
+                auto_recover_lost_slot: false,
+                allow_recovery: false,
+            },
+        ) {
+            Decision::Block {
+                reason,
+                command,
+                is_cap,
+            } => {
+                assert!(!is_cap);
+                assert!(
+                    reason.contains("target went back")
+                        && reason.contains("auto_recover_lost_slot = false"),
+                    "unexpected block reason: {reason}"
+                );
+                assert!(
+                    !command.contains("pg_drop_replication_slot"),
+                    "must not advise dropping a healthy slot: {command}"
+                );
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        // Normal cases must never trigger a target-regression recovery.
+        let no_ckpt_yet = Observation {
+            checkpoint_lsn: None,
+            slot: healthy_slot(200, 190, 250),
+            ..obs.clone()
+        };
+        match decide(&st, &no_ckpt_yet, &DecisionConfig::default()) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 0);
+                assert!(!sweep_due);
+            }
+            other => panic!("no checkpoint yet should continue normally: {other:?}"),
+        }
+
+        // 1.x checkpoint (no accepted_slot_lsn yet) equal to the slot.
+        let mut st_1x = StreamState::new();
+        st_1x.identity = Some(id("sys1", 1));
+        st_1x.set_table_loaded("public.a", "idx_a", 0);
+        let obs_1x = Observation {
+            checkpoint_lsn: Some(200),
+            slot: healthy_slot(200, 190, 250),
+            ..obs.clone()
+        };
+        match decide(&st_1x, &obs_1x, &DecisionConfig::default()) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 0);
+                assert!(!sweep_due);
+            }
+            other => panic!("1.x checkpoint at slot should continue normally: {other:?}"),
+        }
+
+        // Keepalive-confirmed position (slot == checkpoint).
+        match decide(&st, &obs_1x, &DecisionConfig::default()) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 0);
+                assert!(!sweep_due);
+            }
+            other => panic!("keepalive-confirmed slot should continue normally: {other:?}"),
+        }
+
+        // Failover to standby with a synced slot behind the checkpoint.
+        let obs_failover = Observation {
+            checkpoint_lsn: Some(200),
+            current_wal_lsn: Some(250),
+            identity: Some(id("sys1", 2)),
+            slot: healthy_slot(180, 170, 250),
+            ..obs
+        };
+        match decide(
+            &st,
+            &obs_failover,
+            &DecisionConfig {
+                auto_recover_lost_slot: false,
+                allow_recovery: false,
+            },
+        ) {
+            Decision::Run {
+                next_state,
+                sweep_due,
+                ..
+            } => {
+                assert_eq!(next_state.generation, 1);
+                assert!(sweep_due);
+                let reason = next_state.generation_reason.as_deref().unwrap_or("");
+                assert!(
+                    reason.contains("timeline changed") && !reason.contains("target went back"),
+                    "expected timeline-change reason only, got: {reason}"
+                );
+            }
+            other => panic!("expected Run on failover with synced slot behind ckpt: {other:?}"),
+        }
+
+        // Pre-recovery checkpoint from an older generation must not look like a
+        // target rollback right after a recovery load finishes.
+        let mut st_gen1 = StreamState::new();
+        st_gen1.generation = 1;
+        st_gen1.version_base = BASE_MARGIN + 100;
+        st_gen1.identity = Some(id("sys1", 1));
+        st_gen1.accepted_slot_lsn = Some(300);
+        st_gen1.set_table_loaded("public.a", "idx_a", 1);
+        let obs_stale_ckpt = Observation {
+            checkpoint_lsn: Some(100),
+            checkpoint_generation: None,
+            current_wal_lsn: Some(300),
+            identity: Some(id("sys1", 1)),
+            slot: healthy_slot(300, 290, 300),
+            configured_tables: tables(&[("public.a", "idx_a")]),
+            now_epoch: 2000,
+            ..Default::default()
+        };
+        match decide(&st_gen1, &obs_stale_ckpt, &DecisionConfig::default()) {
+            Decision::Run { next_state, .. } => assert_eq!(next_state.generation, 1),
+            other => panic!("older-generation checkpoint must not bump gen: {other:?}"),
+        }
+
+        // A rollback of a checkpoint that DOES belong to generation 1 is caught.
+        let obs_gen1_rollback = Observation {
+            checkpoint_lsn: Some(200),
+            checkpoint_generation: Some(1),
+            ..obs_stale_ckpt
+        };
+        match decide(
+            &st_gen1,
+            &obs_gen1_rollback,
+            &DecisionConfig {
+                auto_recover_lost_slot: false,
+                allow_recovery: false,
+            },
+        ) {
+            Decision::Block { reason, .. } => {
+                assert!(reason.contains("target went back"), "{reason}");
+            }
+            other => panic!("expected Block for gen-1 checkpoint rollback: {other:?}"),
         }
     }
 
