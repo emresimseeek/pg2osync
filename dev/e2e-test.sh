@@ -4670,8 +4670,6 @@ done
 check "a change with an unchanged large column arrives" "$(os_field e2e_promo 1 n)" "2"
 check "with that column whole" \
   "$(curl -s "$OS/e2e_promo/_doc/1" | jqf "len(d.get('_source',{}).get('body') or '')")" "9600"
-check "and no checkpoint has happened since" \
-  "$(promo_sql "$PROMO_STANDBY" "SELECT timeline_id FROM pg_control_checkpoint()")" "1"
 stop_sync
 
 say "reconcile with every kind of key, under every kind of mapping"

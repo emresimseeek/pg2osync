@@ -223,7 +223,6 @@ impl ElasticsearchSink {
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
         let what = format!("truncate {index}");
-        let observer = crate::lock(&self.auth_observer).clone();
         let mut scroll_id: Option<String> = None;
         let mut prev_page: Option<Vec<(String, String)>> = None;
         let mut result = Ok(());
@@ -324,39 +323,9 @@ impl ElasticsearchSink {
                 break;
             }
             prev_page = Some(page_keys);
-            let mut ndjson = String::new();
-            for (found_in, id, routing) in &hits {
-                ndjson.push_str(&format!(
-                    "{{\"delete\":{{\"_index\":{},\"_id\":{}{},\"version\":{version},\
-                     \"version_type\":\"external_gte\"}}}}\n",
-                    serde_json::to_string(found_in).unwrap_or_default(),
-                    serde_json::to_string(id).unwrap_or_default(),
-                    routing_field(routing.as_deref()),
-                ));
-            }
-            let del_res = crate::retry_transient_guarded(
-                &self.retry,
-                observer.as_ref(),
-                Some(&self.write_guard),
-                || {
-                    let ndjson = ndjson.clone();
-                    let expected: Vec<crate::ExpectedDelete<'_>> = hits
-                        .iter()
-                        .map(|(_, id, _)| crate::ExpectedDelete {
-                            id: id.as_str(),
-                            versioned: true,
-                        })
-                        .collect();
-                    let what = &what;
-                    async move {
-                        let (status, body) = self
-                            .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
-                            .await?;
-                        crate::count_bulk_deletes(status, what, &body, &expected)
-                    }
-                },
-            )
-            .await;
+            let ver = u64::try_from(version)
+                .map_err(|_| CoreError::Sink(format!("{what}: negative version {version}")))?;
+            let del_res = self.bulk_delete_with_split(&hits, Some(ver), &what).await;
             if let Err(e) = del_res {
                 result = Err(e);
                 break;
@@ -364,6 +333,73 @@ impl ElasticsearchSink {
         }
         self.clear_scroll(scroll_id.as_deref()).await;
         result
+    }
+
+    async fn bulk_delete_with_split(
+        &self,
+        items: &[(String, String, Option<String>)],
+        version: Option<u64>,
+        what: &str,
+    ) -> Result<(), CoreError> {
+        let observer = crate::lock(&self.auth_observer).clone();
+        let mut pending: Vec<&[(String, String, Option<String>)]> = vec![items];
+        while let Some(slice) = pending.pop() {
+            match crate::retry_transient_guarded(
+                &self.retry,
+                observer.as_ref(),
+                Some(&self.write_guard),
+                || {
+                    let mut ndjson = String::new();
+                    let mut build_err = None;
+                    for (found_in, id, routing) in slice {
+                        // never `require_alias`: the index here is the concrete one
+                        // a search found the document in, which has to be deleted from
+                        match action_header(
+                            "delete",
+                            found_in,
+                            id,
+                            routing.as_deref(),
+                            version,
+                            None,
+                            false,
+                        ) {
+                            Ok(line) => ndjson.push_str(&line),
+                            Err(e) => {
+                                build_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    let expected: Vec<crate::ExpectedDelete<'_>> = slice
+                        .iter()
+                        .map(|(_, id, _)| crate::ExpectedDelete {
+                            id: id.as_str(),
+                            versioned: version.is_some(),
+                        })
+                        .collect();
+                    async move {
+                        if let Some(e) = build_err {
+                            return Err(e);
+                        }
+                        let (status, body) = self
+                            .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
+                            .await?;
+                        crate::count_bulk_deletes_or_split(status, what, &body, &expected)
+                    }
+                },
+            )
+            .await?
+            {
+                crate::BulkDeleteAttempt::Done => {}
+                crate::BulkDeleteAttempt::Split(_) if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push(&slice[mid..]);
+                    pending.push(&slice[..mid]);
+                }
+                crate::BulkDeleteAttempt::Split(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     /// Remove every child of one parent, at the parent's own position, walking
@@ -389,7 +425,6 @@ impl ElasticsearchSink {
         let routing = query_string(&[("routing", parent_id)]);
         let what = format!("find children of {index}/{parent_id}");
         let delete_what = format!("delete children of {index}/{parent_id}");
-        let observer = crate::lock(&self.auth_observer).clone();
         let mut scroll_id: Option<String> = None;
         let mut prev_page: Option<Vec<(String, String)>> = None;
         let mut result = Ok(());
@@ -402,7 +437,9 @@ impl ElasticsearchSink {
                 None => {
                     self.send(
                         reqwest::Method::POST,
-                        &format!("/{index}/_search?scroll=1m&{routing}"),
+                        &format!(
+                            "/{index}/_search?scroll=1m&allow_no_indices=true&expand_wildcards=open&{routing}"
+                        ),
                         Some(
                             json!({
                                 "size": PAGE,
@@ -450,24 +487,34 @@ impl ElasticsearchSink {
                 )));
                 break;
             }
-            let mut ids = Vec::with_capacity(raw_hits.len());
+            let mut hits = Vec::with_capacity(raw_hits.len());
             let mut hit_err = None;
             for hit in raw_hits {
+                let Some(found_in) = hit["_index"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _index: {hit}"
+                    )));
+                    break;
+                };
                 let Some(id) = hit["_id"].as_str() else {
                     hit_err = Some(CoreError::Sink(format!(
                         "{what}: search hit missing _id: {hit}"
                     )));
                     break;
                 };
-                ids.push(id.to_string());
+                hits.push((
+                    found_in.to_string(),
+                    id.to_string(),
+                    Some(parent_id.to_string()),
+                ));
             }
             if let Some(e) = hit_err {
                 result = Err(e);
                 break;
             }
-            let page_keys: Vec<(String, String)> = ids
+            let page_keys: Vec<(String, String)> = hits
                 .iter()
-                .map(|id| (index.to_string(), id.clone()))
+                .map(|(i, id, _)| (i.clone(), id.clone()))
                 .collect();
             if prev_page.as_ref() == Some(&page_keys) {
                 result = Err(CoreError::Sink(format!(
@@ -476,44 +523,9 @@ impl ElasticsearchSink {
                 break;
             }
             prev_page = Some(page_keys);
-            let mut ndjson = String::new();
-            for id in &ids {
-                // never `require_alias`: the index here is the concrete one a
-                // search found the child in, which is what has to be deleted
-                // from, and the flag exists to catch a *configured* name
-                ndjson.push_str(&action_header(
-                    "delete",
-                    index,
-                    id,
-                    Some(parent_id),
-                    version,
-                    None,
-                    false,
-                )?);
-            }
-            let del_res = crate::retry_transient_guarded(
-                &self.retry,
-                observer.as_ref(),
-                Some(&self.write_guard),
-                || {
-                    let ndjson = ndjson.clone();
-                    let expected: Vec<crate::ExpectedDelete<'_>> = ids
-                        .iter()
-                        .map(|id| crate::ExpectedDelete {
-                            id: id.as_str(),
-                            versioned: version.is_some(),
-                        })
-                        .collect();
-                    let delete_what = &delete_what;
-                    async move {
-                        let (status, body) = self
-                            .send(reqwest::Method::POST, "/_bulk?refresh=true", Some(ndjson))
-                            .await?;
-                        crate::count_bulk_deletes(status, delete_what, &body, &expected)
-                    }
-                },
-            )
-            .await;
+            let del_res = self
+                .bulk_delete_with_split(&hits, version, &delete_what)
+                .await;
             if let Err(e) = del_res {
                 result = Err(e);
                 break;
@@ -884,7 +896,7 @@ impl ElasticsearchSink {
                     }
                 }
                 crate::BulkAttempt::Split { .. } if slice.len() > 1 => {
-                    let mid = slice.len() / 2;
+                    let mid = crate::split_point(slice);
                     pending.push((offset + mid, &slice[mid..]));
                     pending.push((offset, &slice[..mid]));
                 }
@@ -3476,7 +3488,7 @@ mod tests {
             (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
             (
                 200,
-                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_id":"1"}]}}"#.into(),
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
             ),
             (
                 200,
@@ -3954,5 +3966,586 @@ mod tests {
             vec![vec!["orders-alias".to_string()]],
             "must claim only the run before the cascade, never index-b"
         );
+    }
+
+    #[test]
+    fn split_point_keeps_same_document_groups_together() {
+        let mk_del = |index: &str, id: &str, routing: Option<&str>| LsnOp {
+            position: None,
+            op: DocumentOp::Delete {
+                index: index.into(),
+                id: id.into(),
+                routing: routing.map(str::to_string),
+                version: Some(1),
+                alias: None,
+            },
+        };
+        let mk_up = |index: &str, id: &str, routing: Option<&str>| LsnOp {
+            position: None,
+            op: DocumentOp::Upsert {
+                index: index.into(),
+                id: id.into(),
+                routing: routing.map(str::to_string),
+                doc: json!({"id": id}),
+                version: Some(1),
+                pipeline: None,
+                alias: None,
+            },
+        };
+
+        // Blind midpoint (2) would cut between Delete(idx, "b") and Upsert(idx, "b").
+        let slice = vec![
+            mk_up("idx", "a", None),
+            mk_del("idx", "b", Some("r1")),
+            mk_up("idx", "b", Some("r2")),
+            mk_up("idx", "c", None),
+        ];
+        let cut = crate::split_point(&slice);
+        assert!(
+            cut == 1 || cut == 3,
+            "unexpected cut {cut} inside move pair"
+        );
+
+        // Interleaved move across another document stays in one group.
+        let interleaved = vec![
+            mk_del("idx", "a", Some("r1")),
+            mk_up("idx", "b", None),
+            mk_up("idx", "a", Some("r2")),
+            mk_up("idx", "c", None),
+        ];
+        assert_eq!(crate::split_point(&interleaved), 3);
+
+        // Single indivisible pair falls back to midpoint so oversized moves can proceed.
+        let single_move = vec![
+            mk_del("idx", "a", Some("r1")),
+            mk_up("idx", "a", Some("r2")),
+        ];
+        assert_eq!(crate::split_point(&single_move), 1);
+    }
+
+    #[tokio::test]
+    async fn randomized_bulk_splits_and_failures_converge_to_model() {
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next() as usize) % upper
+            }
+        }
+
+        type TargetState = BTreeMap<(String, String, Option<String>), Value>;
+
+        fn apply_model(state: &mut TargetState, op: &DocumentOp) {
+            match op {
+                DocumentOp::Upsert {
+                    index,
+                    id,
+                    routing,
+                    doc,
+                    ..
+                } => {
+                    state.insert((index.clone(), id.clone(), routing.clone()), doc.clone());
+                }
+                DocumentOp::Delete {
+                    index, id, routing, ..
+                } => {
+                    state.remove(&(index.clone(), id.clone(), routing.clone()));
+                }
+                DocumentOp::DeleteChildren { .. } => {}
+            }
+        }
+
+        type ParsedBulkAction = (String, String, String, Option<String>, Option<Value>);
+
+        fn parse_bulk_ndjson(body: &str) -> Vec<ParsedBulkAction> {
+            let mut out = Vec::new();
+            let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+            while let Some(header_line) = lines.next() {
+                let header: Value = serde_json::from_str(header_line).expect("valid bulk header");
+                if let Some(d) = header.get("delete") {
+                    out.push((
+                        "delete".into(),
+                        d["_index"].as_str().unwrap().into(),
+                        d["_id"].as_str().unwrap().into(),
+                        d.get("routing").and_then(Value::as_str).map(str::to_string),
+                        None,
+                    ));
+                } else if let Some(ix) = header.get("index") {
+                    let doc: Value = serde_json::from_str(lines.next().expect("index doc body"))
+                        .expect("valid doc json");
+                    out.push((
+                        "index".into(),
+                        ix["_index"].as_str().unwrap().into(),
+                        ix["_id"].as_str().unwrap().into(),
+                        ix.get("routing")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        Some(doc),
+                    ));
+                }
+            }
+            out
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_state = Arc::new(Mutex::new(TargetState::new()));
+        let max_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let fail_countdown = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let split_violations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tracked_pairs = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+
+        let state_srv = Arc::clone(&target_state);
+        let max_srv = Arc::clone(&max_bytes);
+        let fail_srv = Arc::clone(&fail_countdown);
+        let viol_srv = Arc::clone(&split_violations);
+        let pairs_srv = Arc::clone(&tracked_pairs);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+
+                let (status, resp_body) = if head.contains("/_bulk") {
+                    let limit = max_srv.load(std::sync::atomic::Ordering::SeqCst);
+                    if body.len() > limit {
+                        (413, r#"{"error":"payload too large"}"#.to_string())
+                    } else if fail_srv.lock().unwrap().pop().unwrap_or(false) {
+                        (503, r#"{"error":"injected transient failure"}"#.to_string())
+                    } else {
+                        let actions = parse_bulk_ndjson(&body);
+                        // Check no move pair that fits within `limit` was split across requests.
+                        let pairs = pairs_srv.lock().unwrap();
+                        for (p_idx, p_id, p_old_r) in pairs.iter() {
+                            let has_del = actions.iter().any(|(kind, i, id, r, _)| {
+                                kind == "delete" && i == p_idx && id == p_id && r == p_old_r
+                            });
+                            let has_up = actions.iter().any(|(kind, i, id, _, _)| {
+                                kind == "index" && i == p_idx && id == p_id
+                            });
+                            if has_del && !has_up {
+                                viol_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        drop(pairs);
+
+                        let mut st = state_srv.lock().unwrap();
+                        let mut items = Vec::with_capacity(actions.len());
+                        for (kind, idx, id, routing, doc) in actions {
+                            if kind == "delete" {
+                                st.remove(&(idx.clone(), id.clone(), routing));
+                                items.push(json!({"delete": {"_index": idx, "_id": id, "status": 200, "result": "deleted"}}));
+                            } else {
+                                st.insert((idx.clone(), id.clone(), routing), doc.unwrap());
+                                items.push(json!({"index": {"_index": idx, "_id": id, "status": 200, "result": "created"}}));
+                            }
+                        }
+                        (200, json!({"errors": false, "items": items}).to_string())
+                    }
+                } else {
+                    // Index creation / metadata endpoints succeed immediately.
+                    (200, r#"{"acknowledged":true}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let sink = ElasticsearchSink::new(ElasticsearchSinkConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            api_key: None,
+            tls_verify: true,
+            sslrootcert: None,
+            // Single attempt per write so failures surface to our outer replay loop.
+            retry: crate::RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+
+        let mut rng = Rng(0x2027_0102_b17c_5917);
+        let mut model = TargetState::new();
+        let mut version = 1u64;
+
+        for round in 0..40 {
+            let mut batch = Vec::new();
+            let mut batch_pairs = Vec::new();
+            let n_items = 3 + rng.range(6);
+            for slot in 0..n_items {
+                let doc_id = format!("d-{round}-{slot}");
+                let pad = "x".repeat(20 + rng.range(60));
+                match rng.range(4) {
+                    0 => {
+                        // Simple upsert.
+                        let routing = Some(format!("r{}", rng.range(3)));
+                        batch.push(LsnOp {
+                            position: Some(pg2osync_core::position::Position::from_bytes(
+                                (version as u32).to_be_bytes(),
+                            )),
+                            op: DocumentOp::Upsert {
+                                index: "items".into(),
+                                id: doc_id,
+                                routing,
+                                doc: json!({"v": version, "p": pad}),
+                                version: Some(version),
+                                pipeline: None,
+                                alias: None,
+                            },
+                        });
+                        version += 1;
+                    }
+                    1 => {
+                        // same_doc_move: Delete(old routing) + Upsert(new routing).
+                        let old_r = Some(format!("r{}", rng.range(2)));
+                        let new_r = Some(format!("r{}", 2 + rng.range(2)));
+                        batch_pairs.push(("items".into(), doc_id.clone(), old_r.clone()));
+                        batch.push(LsnOp {
+                            position: None,
+                            op: DocumentOp::Delete {
+                                index: "items".into(),
+                                id: doc_id.clone(),
+                                routing: old_r,
+                                version: Some(version),
+                                alias: None,
+                            },
+                        });
+                        batch.push(LsnOp {
+                            position: Some(pg2osync_core::position::Position::from_bytes(
+                                (version as u32).to_be_bytes(),
+                            )),
+                            op: DocumentOp::Upsert {
+                                index: "items".into(),
+                                id: doc_id,
+                                routing: new_r,
+                                doc: json!({"v": version, "p": pad}),
+                                version: Some(version),
+                                pipeline: None,
+                                alias: None,
+                            },
+                        });
+                        version += 1;
+                    }
+                    2 => {
+                        // fan_out pre_delete + upsert of element documents.
+                        let elem_id = format!("{doc_id}#e0");
+                        let old_r = Some("old".into());
+                        let new_r = Some("new".into());
+                        batch_pairs.push(("items".into(), elem_id.clone(), old_r.clone()));
+                        batch.push(LsnOp {
+                            position: None,
+                            op: DocumentOp::Delete {
+                                index: "items".into(),
+                                id: elem_id.clone(),
+                                routing: old_r,
+                                version: Some(version),
+                                alias: None,
+                            },
+                        });
+                        batch.push(LsnOp {
+                            position: Some(pg2osync_core::position::Position::from_bytes(
+                                (version as u32).to_be_bytes(),
+                            )),
+                            op: DocumentOp::Upsert {
+                                index: "items".into(),
+                                id: elem_id,
+                                routing: new_r,
+                                doc: json!({"v": version, "p": pad}),
+                                version: Some(version),
+                                pipeline: None,
+                                alias: None,
+                            },
+                        });
+                        version += 1;
+                    }
+                    _ => {
+                        // Delete of an existing or fresh document.
+                        let routing = Some(format!("r{}", rng.range(3)));
+                        batch.push(LsnOp {
+                            position: Some(pg2osync_core::position::Position::from_bytes(
+                                (version as u32).to_be_bytes(),
+                            )),
+                            op: DocumentOp::Delete {
+                                index: "items".into(),
+                                id: doc_id,
+                                routing,
+                                version: Some(version),
+                                alias: None,
+                            },
+                        });
+                        version += 1;
+                    }
+                }
+            }
+
+            // Pick a 413 limit large enough for every individual move pair, small enough
+            // to force splitting the whole batch across multiple HTTP requests.
+            let max_pair_bytes = batch
+                .windows(2)
+                .map(|w| ndjson_body(w, false).unwrap().len())
+                .max()
+                .unwrap_or(256);
+            let full_bytes = ndjson_body(&batch, false).unwrap().len();
+            let limit = if full_bytes > max_pair_bytes + 1 {
+                max_pair_bytes + rng.range(full_bytes - max_pair_bytes)
+            } else {
+                max_pair_bytes
+            };
+            max_bytes.store(limit, std::sync::atomic::Ordering::SeqCst);
+            *tracked_pairs.lock().unwrap() = batch_pairs;
+
+            // Inject transient 503 on a random subset of attempts, then let replay succeed.
+            let mut fails = vec![false; 12];
+            for slot in &mut fails {
+                *slot = rng.range(4) == 0;
+            }
+            // Ensure replay terminates deterministically.
+            fails.insert(0, false);
+            *fail_countdown.lock().unwrap() = fails;
+
+            for op in &batch {
+                apply_model(&mut model, &op.op);
+            }
+
+            let mut acked = false;
+            for _ in 0..20 {
+                match sink.write(batch.clone()).await {
+                    Ok(ack) => {
+                        assert!(ack.rejected.is_empty(), "round {round}: {ack:?}");
+                        acked = true;
+                        break;
+                    }
+                    Err(CoreError::SinkTransient(_)) => continue,
+                    Err(e) => panic!("round {round}: unexpected error: {e}"),
+                }
+            }
+            assert!(acked, "round {round}: batch never succeeded on replay");
+            assert_eq!(
+                *target_state.lock().unwrap(),
+                model,
+                "round {round}: target diverged from model"
+            );
+        }
+
+        assert_eq!(
+            split_violations.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a move pair that fit under the 413 limit was split across requests"
+        );
+
+        // Indivisible pair (> limit together, fits separately) with transient failure
+        // between Delete and Upsert still converges to model after replay.
+        let big_pad = "z".repeat(400);
+        let indiv = vec![
+            LsnOp {
+                position: None,
+                op: DocumentOp::Delete {
+                    index: "items".into(),
+                    id: "big".into(),
+                    routing: Some("old".into()),
+                    version: Some(version),
+                    alias: None,
+                },
+            },
+            LsnOp {
+                position: Some(pg2osync_core::position::Position::from_bytes(
+                    (version as u32).to_be_bytes(),
+                )),
+                op: DocumentOp::Upsert {
+                    index: "items".into(),
+                    id: "big".into(),
+                    routing: Some("new".into()),
+                    doc: json!({"v": version, "p": big_pad}),
+                    version: Some(version),
+                    pipeline: None,
+                    alias: None,
+                },
+            },
+        ];
+        let del_bytes = ndjson_body(&indiv[..1], false).unwrap().len();
+        let up_bytes = ndjson_body(&indiv[1..], false).unwrap().len();
+        let pair_bytes = ndjson_body(&indiv, false).unwrap().len();
+        let indiv_limit = del_bytes.max(up_bytes) + 1;
+        assert!(indiv_limit < pair_bytes);
+        max_bytes.store(indiv_limit, std::sync::atomic::Ordering::SeqCst);
+        tracked_pairs.lock().unwrap().clear();
+        // First request: Delete succeeds; second request (Upsert): 503; replay succeeds.
+        *fail_countdown.lock().unwrap() = vec![false, false, true, false];
+        let first = sink.write(indiv.clone()).await;
+        assert!(
+            matches!(first, Err(CoreError::SinkTransient(_))),
+            "{first:?}"
+        );
+        sink.write(indiv.clone()).await.expect("replay succeeds");
+        for op in &indiv {
+            apply_model(&mut model, &op.op);
+        }
+        assert_eq!(*target_state.lock().unwrap(), model);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_children_uses_concrete_index_and_splits_on_413() {
+        let (url, seen) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders-2026-01","_id":"c1"},{"_index":"orders-2026-02","_id":"c2"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders-2026-01","_id":"c1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders-2026-02","_id":"c2","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        es_sink(url)
+            .delete_children("orders-alias", "relation", "customer", "7", Some(10))
+            .await
+            .expect("delete_children must split on 413 and target concrete indices");
+        let recorded = crate::lock(&seen).clone();
+        let search_line = recorded
+            .iter()
+            .find(|(l, _)| l.contains("/_search"))
+            .map(|(l, _)| l.as_str())
+            .expect("search request");
+        assert!(
+            search_line.contains("allow_no_indices=true")
+                && search_line.contains("expand_wildcards=open"),
+            "search missing wildcards flags: {search_line}"
+        );
+        let bulk_bodies: Vec<&str> = recorded
+            .iter()
+            .filter(|(l, _)| l.contains("/_bulk"))
+            .map(|(_, b)| b.as_str())
+            .collect();
+        assert_eq!(bulk_bodies.len(), 3, "{bulk_bodies:?}");
+        assert!(
+            bulk_bodies[1].contains(r#""_index":"orders-2026-01""#),
+            "{bulk_bodies:?}"
+        );
+        assert!(
+            bulk_bodies[2].contains(r#""_index":"orders-2026-02""#),
+            "{bulk_bodies:?}"
+        );
+        assert!(!bulk_bodies[1].contains("orders-alias"), "{bulk_bodies:?}");
+        assert!(!bulk_bodies[2].contains("orders-alias"), "{bulk_bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn truncate_at_version_splits_on_413_and_fails_on_oversized_single() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"},{"_index":"orders","_id":"2"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders","_id":"1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders","_id":"2","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        es_sink(url)
+            .truncate_index("orders", Some(10), None)
+            .await
+            .expect("truncate must split on 413");
+        let bulks = crate::lock(&seen)
+            .iter()
+            .filter(|(l, _)| l.contains("/_bulk"))
+            .count();
+        assert_eq!(bulks, 3);
+
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let err = es_sink(url)
+            .truncate_index("orders", Some(10), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("413"), "{err}");
     }
 }
