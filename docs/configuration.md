@@ -1406,11 +1406,15 @@ startup for the same reason.
 - **Not under `mode = "poll"`.** A polled parent row is written as the whole
   document, which would drop the arrays, and nothing polls the child tables;
   the combination is refused when the config is read.
-- **A `TRUNCATE` of a child table — or of a junction — is not applied to the
-  parents.** A truncate clears the index of the table it names, and a child has
-  no index of its own; the parents keep the arrays they had until something
-  else changes them. `pg2osync resnapshot --table public.customers` rebuilds
-  them.
+- **Composite primary keys on a PostgreSQL parent.** Nested children and
+  aggregates join and re-fetch a parent by the single `primary_key` column
+  (default `id`). Harmless when its values are unique across the whole table
+  (for example a UUID or sequence); otherwise `validate` and startup warn once
+  because rows sharing that column can attach each other's children.
+- **A `TRUNCATE` of a child, grandchild, junction or aggregate table refreshes
+  its parents.** On both PostgreSQL and MySQL/MariaDB, the parent table is
+  re-read in chunks so embedded arrays drop the truncated rows and aggregates
+  recount to zero, even when no other transaction follows.
 
 #### Many-to-many through a junction table
 
@@ -1698,8 +1702,8 @@ takes and rendered through the same parser for both dialects.
 - **Not under `mode = "poll"`**, exactly as for a child: a polled parent row is
   written as the whole document, which would drop the number, and nothing polls
   the counted table; the combination is refused when the config is read.
-- A `TRUNCATE` of the aggregated table is not applied to the parents, exactly as
-  for a child table; `pg2osync resnapshot --table public.contacts` rebuilds them.
+- A `TRUNCATE` of the aggregated table refreshes the parents in chunks on both
+  PostgreSQL and MySQL/MariaDB, so the counts return to zero.
 
 ### Join fields
 

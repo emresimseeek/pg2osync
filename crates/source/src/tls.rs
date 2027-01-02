@@ -114,6 +114,42 @@ fn database_key(host: &str, port: u16, database: &str) -> String {
     format!("{host}:{port}/{database}")
 }
 
+fn config_database_key(config: &tokio_postgres::Config) -> String {
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => host.as_str(),
+        _ => "",
+    };
+    database_key(
+        host,
+        config.get_ports().first().copied().unwrap_or(5432),
+        config
+            .get_dbname()
+            .or(config.get_user())
+            .unwrap_or_default(),
+    )
+}
+
+/// Share the `TimeZone` pinned for `from_url` with `to_url` so an admin URL
+/// reaching the same cluster through a different host or port (for example a
+/// pooler) keeps the exact same session time zone as the replication connection.
+pub fn share_pinned_zone(from_url: &str, to_url: &str) {
+    let (Ok(from_cfg), Ok(to_cfg)) = (
+        from_url.parse::<tokio_postgres::Config>(),
+        to_url.parse::<tokio_postgres::Config>(),
+    ) else {
+        return;
+    };
+    let from_key = config_database_key(&from_cfg);
+    let to_key = config_database_key(&to_cfg);
+    if from_key == to_key {
+        return;
+    }
+    let mut zones = TIME_ZONES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(zone) = zones.get(&from_key).cloned() {
+        zones.insert(to_key, zone);
+    }
+}
+
 fn pinned_zone(key: &str) -> Option<String> {
     TIME_ZONES
         .lock()
@@ -143,18 +179,7 @@ pub fn replication_text_options(host: &str, port: u16, database: &str) -> String
 /// Give a new session the text settings, after connecting rather than at
 /// startup so that a pooler which drops startup options still takes them.
 async fn set_text_settings(client: &Client, config: &tokio_postgres::Config) -> Result<()> {
-    let host = match config.get_hosts().first() {
-        Some(tokio_postgres::config::Host::Tcp(host)) => host.as_str(),
-        _ => "",
-    };
-    let key = database_key(
-        host,
-        config.get_ports().first().copied().unwrap_or(5432),
-        config
-            .get_dbname()
-            .or(config.get_user())
-            .unwrap_or_default(),
-    );
+    let key = config_database_key(config);
     let zone = match pinned_zone(&key) {
         Some(zone) => zone,
         None => {
@@ -573,5 +598,24 @@ mod tests {
                 .unwrap()
                 .starts_with("-c search_path=app -c lock_timeout=5000")
         );
+    }
+
+    #[test]
+    fn share_pinned_zone_copies_zone_across_different_host_or_port() {
+        let src = "postgres://u:p@pg-tz-src.internal:5432/tz_share_db";
+        let pooler = "postgres://u:p@pgbouncer-tz.internal:6432/tz_share_db";
+        {
+            let mut zones = TIME_ZONES.lock().unwrap_or_else(|e| e.into_inner());
+            zones.insert(
+                "pg-tz-src.internal:5432/tz_share_db".into(),
+                "Europe/Istanbul".into(),
+            );
+        }
+        share_pinned_zone(src, pooler);
+        assert_eq!(
+            pinned_zone("pgbouncer-tz.internal:6432/tz_share_db").as_deref(),
+            Some("Europe/Istanbul")
+        );
+        assert!(pinned_zone("other-pg.internal:5432/other_tz_db").is_none());
     }
 }

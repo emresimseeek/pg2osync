@@ -102,10 +102,16 @@ impl TableReader {
         let owner = (schema.to_string(), name.to_string());
         let mut children = run::child_specs_for(cfg)?;
         run::resolve_child_order(&mut children, &client, cfg.source.carried_by()).await?;
+        let mut aggregates = run::aggregate_specs_for(cfg)?;
+        let pk_columns = pg2osync_source::catalog::table_info(&client, schema, name)
+            .await
+            .with_context(|| format!("cannot inspect primary key of {}", table.table))?
+            .pk_columns;
+        let mut key_columns = std::collections::HashMap::new();
+        key_columns.insert(owner.clone(), pk_columns);
+        run::apply_catalog_parent_keys(cfg, &key_columns, &mut children, &mut aggregates, None)?;
         let child_specs = children.remove(&owner).unwrap_or_default();
-        let agg_specs = run::aggregate_specs_for(cfg)?
-            .remove(&owner)
-            .unwrap_or_default();
+        let agg_specs = aggregates.remove(&owner).unwrap_or_default();
         let second_level = if child_specs.iter().any(|spec| !spec.children.is_empty()) {
             Some(tokio::sync::Mutex::new(
                 pg2osync_source::tls::connect_with_options(&tls, source_url, &session)

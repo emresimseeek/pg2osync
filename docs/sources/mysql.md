@@ -310,9 +310,10 @@ until the index is rebuilt.
 If the binlog still reports a different column count than the catalog, the
 schema is resolved once more from `information_schema` — MySQL DDL is not
 transactional, so a row event under a new shape means the statement has already
-committed and a fresh read sees that shape. Only if the two still disagree does
-the process stop with a clear error rather than write shifted values. Restart it
-to resynchronize.
+committed and a fresh read sees that shape. If the two still disagree, those
+rows predate a DDL that has already committed and cannot be decoded: pg2osync
+counts the drift in `pg2osync_schema_drift_total{table}`, logs a warning, skips
+those pre-DDL rows, and continues streaming so later rows are not blocked.
 
 Column renames and drops need a re-index: existing documents keep the old
 field names. A `fields` entry in the config can absorb a source-side rename

@@ -17,20 +17,43 @@ const SECTIONS: [&str; 7] = [
     "source", "target", "engine", "verify", "metrics", "api", "log",
 ];
 
+fn toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).expect("string serializes to JSON")
+    }
+}
+
 fn scalar(value: &Value) -> String {
-    // Every TOML scalar and array of scalars has the same JSON form, and a
-    // config file holds nothing else — a nested table reaches the file through
-    // its own section header, or through extraConfig.
-    value.to_string()
+    match value {
+        Value::Object(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| format!("{} = {}", toml_key(k), scalar(v)))
+                .collect();
+            format!("{{ {} }}", entries.join(", "))
+        }
+        Value::Array(items) => {
+            let entries: Vec<String> = items.iter().filter(|v| !v.is_null()).map(scalar).collect();
+            format!("[{}]", entries.join(", "))
+        }
+        other => other.to_string(),
+    }
 }
 
 fn push_table(out: &mut String, header: &str, table: &Table, skip: &str) {
     out.push_str(&format!("[{header}]\n"));
     for (key, value) in table {
-        if key == skip {
+        if key == skip || value.is_null() {
             continue;
         }
-        out.push_str(&format!("{key} = {}\n", scalar(value)));
+        out.push_str(&format!("{} = {}\n", toml_key(key), scalar(value)));
     }
 }
 
@@ -68,11 +91,19 @@ pub fn render_tree(tree: &ConfigTree, target_ca_path: Option<&str>) -> String {
         }
     }
     for (key, table) in tree.sync.iter().flatten() {
-        push_table(&mut out, &format!("sync.{key}"), table, "transform");
+        push_table(
+            &mut out,
+            &format!("sync.{}", toml_key(key)),
+            table,
+            "transform",
+        );
         if let Some(Value::Object(transform)) = table.get("transform") {
-            out.push_str(&format!("\n[sync.{key}.transform]\n"));
+            out.push_str(&format!("\n[sync.{}.transform]\n", toml_key(key)));
             for (column, op) in transform {
-                out.push_str(&format!("{column} = {}\n", scalar(op)));
+                if op.is_null() {
+                    continue;
+                }
+                out.push_str(&format!("{} = {}\n", toml_key(column), scalar(op)));
             }
         }
         out.push('\n');
@@ -89,6 +120,12 @@ pub fn render_tree(tree: &ConfigTree, target_ca_path: Option<&str>) -> String {
 pub fn render_files(spec: &Pg2osyncSpec) -> Result<BTreeMap<String, String>, Invalid> {
     let mut rendered = BTreeMap::new();
     let target_ca_path = spec.target_ca.as_ref().map(|ca| ca.mount_file_path());
+    // The operator always probes <PodIP>:9100/healthz; default metrics.bind to
+    // 0.0.0.0:9100 when no file in the CR sets it (and metrics are not disabled)
+    // so minimal CRs do not restart on kubelet probes every 10 minutes.
+    let mut parsed_files: Vec<(String, String, toml::Value)> = Vec::new();
+    let mut any_metrics_bind = false;
+    let mut any_metrics_enabled = false;
     for (name, tree) in spec.files()? {
         let body = render_tree(tree, target_ca_path.as_deref());
         // Re-check the assembled TOML so quoted keys in the tree or an
@@ -109,7 +146,32 @@ pub fn render_files(spec: &Pg2osyncSpec) -> Result<BTreeMap<String, String>, Inv
             )));
         }
         crate::crd::check_toml_credentials(&name, &parsed)?;
-        rendered.insert(format!("{name}.toml"), body);
+        if let Some(m) = parsed.get("metrics").and_then(toml::Value::as_table) {
+            if m.get("bind").is_some() {
+                any_metrics_bind = true;
+            }
+            if m.get("enabled").and_then(toml::Value::as_bool) != Some(false) {
+                any_metrics_enabled = true;
+            }
+        } else {
+            any_metrics_enabled = true;
+        }
+        parsed_files.push((format!("{name}.toml"), body, parsed));
+    }
+    if !any_metrics_bind && any_metrics_enabled {
+        if let Some((_, body, _)) = parsed_files
+            .iter_mut()
+            .find(|(_, _, parsed)| parsed.get("metrics").is_none())
+        {
+            body.push_str("\n[metrics]\nbind = \"0.0.0.0:9100\"\n");
+        } else if let Some((_, body, _)) = parsed_files.first_mut()
+            && body.contains("[metrics]\n")
+        {
+            *body = body.replacen("[metrics]\n", "[metrics]\nbind = \"0.0.0.0:9100\"\n", 1);
+        }
+    }
+    for (file, body, _) in parsed_files {
+        rendered.insert(file, body);
     }
     Ok(rendered)
 }
@@ -212,7 +274,36 @@ mod tests {
             "config": { "engine": { "a_future_option": 7 } }
         }));
         let files = render_files(&spec).expect("a valid spec");
-        assert_eq!(files["pg2osync.toml"], "[engine]\na_future_option = 7\n");
+        assert_eq!(
+            files["pg2osync.toml"],
+            "[engine]\na_future_option = 7\n\n[metrics]\nbind = \"0.0.0.0:9100\"\n"
+        );
+    }
+
+    #[test]
+    fn parameterized_transforms_and_nulls_render_valid_toml() {
+        let spec = spec_from(serde_json::json!({
+            "config": {
+                "sync": {
+                    "orders.v1": {
+                        "table": "public.orders",
+                        "index": "orders",
+                        "soft_delete": null,
+                        "transform": {
+                            "created_at": { "op": "date", "from": "%Y-%m-%d %H:%M:%S%.f%#z" }
+                        }
+                    }
+                }
+            }
+        }));
+        let files = render_files(&spec).expect("valid TOML");
+        let parsed: toml::Value = toml::from_str(&files["pg2osync.toml"]).expect("TOML");
+        assert_eq!(
+            parsed["sync"]["orders.v1"]["transform"]["created_at"]["op"].as_str(),
+            Some("date")
+        );
+        assert!(parsed["sync"]["orders.v1"].get("soft_delete").is_none());
+        assert_eq!(parsed["metrics"]["bind"].as_str(), Some("0.0.0.0:9100"));
     }
 
     #[test]

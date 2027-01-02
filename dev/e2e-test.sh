@@ -4834,5 +4834,180 @@ check "loaded form feed is preserved" \
 pg "SELECT pg_drop_replication_slot('$FFSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$FFSLOT'); DROP PUBLICATION IF EXISTS ${FFSLOT}_pub; DROP TABLE IF EXISTS ff_probe;" > /dev/null 2>&1 || true
 rm -f "$FFCONFIG"
 
+say "rejects --replay after a version_base above zero"
+VBCONFIG=$(mktemp /tmp/pg2osync-vb.XXXXXX)
+VBSLOT="pg2osync_e2e_vb_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+VBASE=17592186044416
+cat > "$VBCONFIG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$VBSLOT"
+publication = "${VBSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[engine]
+on_permanent_rejection = "quarantine"
+max_rejects = 10
+
+[sync.vb_probe]
+table = "public.vb_probe"
+index = "e2e_vb"
+TOML
+pg "SELECT pg_drop_replication_slot('$VBSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$VBSLOT');" > /dev/null 2>&1 || true
+pg "DROP PUBLICATION IF EXISTS ${VBSLOT}_pub; DROP TABLE IF EXISTS vb_probe; CREATE TABLE vb_probe(id int PRIMARY KEY, amount text); INSERT INTO vb_probe VALUES (1, '10');" > /dev/null 2>&1
+curl -s -XDELETE "$OS/e2e_vb,.pg2osync_rejects?ignore_unavailable=true" > /dev/null
+curl -s -XPUT "$OS/e2e_vb" -H 'Content-Type: application/json' -d '{"mappings":{"properties":{"amount":{"type":"long"}}}}' > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$VBSLOT?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/stream-state-postgres-$VBSLOT?ignore_unavailable=true" > /dev/null
+sync_spawn "$VBCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_vb)" = "1" ] && [ "$(curl -s "$OS/.pg2osync_meta/_doc/postgres-$VBSLOT" | jqf "d.get('found', False)")" = "True" ] && break
+  sleep 0.5
+done
+stop_sync
+# Drop the slot so the next start performs a real recovery and advances
+# version_base above zero, without hand-editing stream-state past checkpoint.
+pg "SELECT pg_drop_replication_slot('$VBSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$VBSLOT');" > /dev/null 2>&1 || true
+sync_spawn "$VBCONFIG"
+VBASE=0
+for _ in $(seq 1 60); do
+  VBASE=$(curl -s "$OS/.pg2osync_meta/_doc/stream-state-postgres-$VBSLOT" | jqf "d.get('_source',{}).get('version_base',0)")
+  [ "$VBASE" -gt 0 ] 2>/dev/null && break
+  sleep 0.5
+done
+check "recovery raised version_base above zero" "$([ "$VBASE" -gt 0 ] 2>/dev/null && echo ok || echo "got $VBASE")" "ok"
+pg "INSERT INTO vb_probe VALUES (2, 'bad-num');" > /dev/null 2>&1 || true
+for _ in $(seq 1 30); do
+  curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null 2>&1 || true
+  [ "$(curl -s "$OS/.pg2osync_rejects/_count" 2>/dev/null | jqf "d.get('count', 0)")" = "1" ] && break
+  sleep 0.5
+done
+stop_sync
+curl -s -XPUT "$OS/e2e_vb/_doc/2?version=$((VBASE + 1))&version_type=external" -H 'Content-Type: application/json' -d '{"id":2,"amount":20}' > /dev/null
+refresh
+pg "DELETE FROM vb_probe WHERE id = 2;" > /dev/null 2>&1 || true
+check "doc 2 still present before version_base replay" "$(os_status e2e_vb 2)" "200"
+vb_out=$($BIN rejects -c "$VBCONFIG" --replay 2>&1 || true)
+echo "$vb_out" >> "$LOG"
+refresh
+case "$vb_out" in
+  *"replayed 1, still refused 0"*) ok "replay deleted row under version_base > 0" ;;
+  *) bad "replay failed under version_base > 0: $vb_out" ;;
+esac
+check "deleted row removed after version_base replay" "$(os_status e2e_vb 2)" "404"
+pg "SELECT pg_drop_replication_slot('$VBSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$VBSLOT'); DROP PUBLICATION IF EXISTS ${VBSLOT}_pub; DROP TABLE IF EXISTS vb_probe;" > /dev/null 2>&1 || true
+rm -f "$VBCONFIG"
+
+say "parent key not named id without primary_key: children and aggregate"
+NPKCFG=$(mktemp /tmp/pg2osync-npk.XXXXXX)
+NPKSLOT="pg2osync_e2e_npk_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+NPKIDX="e2e_npk_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+cat > "$NPKCFG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$NPKSLOT"
+publication = "${NPKSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 48))"
+
+[verify]
+enabled = true
+repair = true
+pass_interval = "1s"
+chunk_rows = 10
+
+[sync.customers]
+table = "public.npk_customers"
+index = "$NPKIDX"
+
+[[sync.customers.children]]
+table = "public.npk_orders"
+field = "orders"
+foreign_key = "customer_id"
+
+[[sync.customers.aggregates]]
+table = "public.npk_orders"
+field = "order_count"
+foreign_key = "customer_id"
+TOML
+pg "SELECT pg_drop_replication_slot('$NPKSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$NPKSLOT');
+    DROP PUBLICATION IF EXISTS ${NPKSLOT}_pub;
+    DROP TABLE IF EXISTS public.npk_orders, public.npk_customers;
+    CREATE TABLE public.npk_customers (customer_id int PRIMARY KEY, name text NOT NULL);
+    CREATE TABLE public.npk_orders (order_id int PRIMARY KEY, customer_id int NOT NULL, item text NOT NULL);
+    ALTER TABLE public.npk_orders REPLICA IDENTITY FULL;
+    INSERT INTO public.npk_customers VALUES (10, 'Alice'), (20, 'Bob');
+    INSERT INTO public.npk_orders VALUES (100, 10, 'book'), (101, 10, 'pen');
+    CREATE PUBLICATION ${NPKSLOT}_pub FOR TABLE public.npk_customers, public.npk_orders;" > /dev/null 2>&1
+curl -s -XDELETE "$OS/$NPKIDX?ignore_unavailable=true" > /dev/null
+sync_spawn "$NPKCFG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count "$NPKIDX")" = "2" ] && break
+  sync_alive "$SYNC_PID" || break
+  sleep 0.5
+done
+check "non-id parent loaded with children" "$(os_len "$NPKIDX" 10 orders)" "2"
+check "non-id parent loaded with aggregate" "$(os_field "$NPKIDX" 10 order_count)" "2"
+check "non-id parent without children has aggregate 0" "$(os_field "$NPKIDX" 20 order_count)" "0"
+
+# Insert child
+pg "INSERT INTO public.npk_orders VALUES (102, 10, 'ruler');" > /dev/null 2>&1
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_field "$NPKIDX" 10 order_count)" = "3" ] && break
+  sleep 0.5
+done
+check "child insert updates non-id parent children" "$(os_len "$NPKIDX" 10 orders)" "3"
+check "child insert updates non-id parent aggregate" "$(os_field "$NPKIDX" 10 order_count)" "3"
+
+# Update child (move from parent 10 to parent 20)
+pg "UPDATE public.npk_orders SET customer_id = 20 WHERE order_id = 102;" > /dev/null 2>&1
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_field "$NPKIDX" 20 order_count)" = "1" ] && [ "$(os_field "$NPKIDX" 10 order_count)" = "2" ] && break
+  sleep 0.5
+done
+check "child move updates old non-id parent children" "$(os_len "$NPKIDX" 10 orders)" "2"
+check "child move updates old non-id parent aggregate" "$(os_field "$NPKIDX" 10 order_count)" "2"
+check "child move updates new non-id parent children" "$(os_len "$NPKIDX" 20 orders)" "1"
+check "child move updates new non-id parent aggregate" "$(os_field "$NPKIDX" 20 order_count)" "1"
+
+# Delete child
+pg "DELETE FROM public.npk_orders WHERE order_id = 101;" > /dev/null 2>&1
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_field "$NPKIDX" 10 order_count)" = "1" ] && break
+  sleep 0.5
+done
+check "child delete updates non-id parent children" "$(os_len "$NPKIDX" 10 orders)" "1"
+check "child delete updates non-id parent aggregate" "$(os_field "$NPKIDX" 10 order_count)" "1"
+
+# Online verify repairs a deliberately stale aggregate on non-id parent
+curl -s -XPOST "$OS/$NPKIDX/_update/10" -H 'Content-Type: application/json' -d '{"doc":{"order_count":99}}' > /dev/null
+refresh
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_field "$NPKIDX" 10 order_count)" = "1" ] && break
+  sleep 0.5
+done
+check "verify repairs stale aggregate on non-id parent" "$(os_field "$NPKIDX" 10 order_count)" "1"
+check "verify preserves children on non-id parent" "$(os_len "$NPKIDX" 10 orders)" "1"
+stop_sync
+pg "SELECT pg_drop_replication_slot('$NPKSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$NPKSLOT');
+    DROP PUBLICATION IF EXISTS ${NPKSLOT}_pub;
+    DROP TABLE IF EXISTS public.npk_orders, public.npk_customers;" > /dev/null 2>&1 || true
+curl -s -XDELETE "$OS/$NPKIDX?ignore_unavailable=true" > /dev/null
+rm -f "$NPKCFG"
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

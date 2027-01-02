@@ -210,6 +210,60 @@ pub async fn table_info(client: &Client, schema: &str, name: &str) -> Result<Tab
     })
 }
 
+/// Whether `column` has a valid, non-partial single-column unique index of its own.
+pub async fn column_has_unique_index(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    column: &str,
+) -> Result<bool> {
+    let row = client
+        .query_one(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                WHERE n.nspname = $1
+                  AND c.relname = $2
+                  AND a.attname = $3
+                  AND i.indisunique
+                  AND i.indisvalid
+                  AND i.indpred IS NULL
+                  AND i.indnkeyatts = 1
+                  AND i.indexprs IS NULL
+            )
+            "#,
+            &[&schema, &name, &column],
+        )
+        .await
+        .catalog_ctx(|| format!("cannot inspect unique indexes on {schema}.{name}.{column}"))?;
+    Ok(row.get(0))
+}
+
+/// Warning text when a parent with embedded children or aggregates has a
+/// composite primary key and its single declared `primary_key` column is not
+/// unique on its own.
+pub fn composite_parent_warning(
+    table: &str,
+    pk_columns: &[String],
+    declared_key: &str,
+    has_unique_index: bool,
+) -> Option<String> {
+    if pk_columns.len() <= 1 || has_unique_index {
+        return None;
+    }
+    Some(format!(
+        "{table} has composite primary key ({}) and nested children or aggregates; \
+         declared key {declared_key:?} has no unique index of its own — harmless when \
+         its values are unique across the whole table (for example a UUID or sequence), \
+         otherwise children can attach to the wrong document",
+        pk_columns.join(", ")
+    ))
+}
+
 /// Refuse array-typed primary-key columns before loading or streaming.
 pub async fn check_no_array_pk(
     client: &Client,
@@ -2779,6 +2833,25 @@ mod tests {
                 "ALTER TABLE public.m_nothing REPLICA IDENTITY DEFAULT;\nALTER TABLE public.m_bad_idx REPLICA IDENTITY DEFAULT;"
             ),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn composite_parent_warning_fires_only_without_unique_index() {
+        let pk = vec!["tenant_id".into(), "id".into()];
+        assert!(
+            composite_parent_warning("public.orders", &pk, "id", true).is_none(),
+            "unique single column on composite PK is valid"
+        );
+        assert!(
+            composite_parent_warning("public.orders", &["id".into()], "id", false).is_none(),
+            "single-column PK does not warn"
+        );
+        let msg = composite_parent_warning("public.orders", &pk, "id", false)
+            .expect("must warn without unique index");
+        assert!(
+            msg.contains("tenant_id, id") && msg.contains("\"id\""),
+            "{msg}"
         );
     }
 }

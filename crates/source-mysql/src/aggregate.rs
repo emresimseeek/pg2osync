@@ -10,7 +10,7 @@
 pub use pg2osync_core::aggregate::{AggregateSpec, apply_count};
 
 use crate::catalog;
-use crate::children::key_list;
+use crate::children::key_list_typed;
 use crate::connection::MySqlConnection;
 use crate::error::{Context as _, Result};
 use pg2osync_core::children::key_lookup;
@@ -23,10 +23,20 @@ use std::collections::HashMap;
 /// startup probe asks the server to plan and nothing else uses: a read for
 /// nobody would be a statement with an empty `IN ()`.
 pub fn count_statement(spec: &AggregateSpec, keys: &[Value]) -> String {
+    count_statement_typed(spec, keys, &crate::typemap::ValueShape::Text)
+}
+
+/// Same as [`count_statement`], formatting keys according to the foreign key's
+/// declared shape so binary keys become `x'...'` literals instead of base64 text.
+pub fn count_statement_typed(
+    spec: &AggregateSpec,
+    keys: &[Value],
+    fk_shape: &crate::typemap::ValueShape,
+) -> String {
     let fk = format!("t.{}", catalog::quote_ident(&spec.foreign_key));
     let mut conditions: Vec<String> = Vec::new();
     if !keys.is_empty() {
-        conditions.push(format!("{fk} IN ({})", key_list(keys)));
+        conditions.push(format!("{fk} IN ({})", key_list_typed(keys, fk_shape)));
     }
     // Which rows count, rendered from the parsed predicate rather than pasted
     // in: the operator's `where` never reaches the server as text of its own.
@@ -77,7 +87,7 @@ pub async fn fetch_counts(
         .find(|c| c.name == spec.foreign_key)
         .map(|c| c.shape.clone())
         .unwrap_or(crate::typemap::ValueShape::Text);
-    let sql = count_statement(spec, keys);
+    let sql = count_statement_typed(spec, keys, &shape);
     let mut rows = conn
         .text_query(&sql)
         .await
@@ -154,6 +164,19 @@ mod tests {
         assert!(
             sql.find("WHERE").expect("where") < sql.find("GROUP BY").expect("group"),
             "counted before grouping: {sql}"
+        );
+    }
+
+    #[test]
+    fn binary_foreign_keys_are_encoded_as_hex_literals() {
+        let sql = count_statement_typed(
+            &spec(),
+            &[json!("AP8Q")],
+            &crate::typemap::ValueShape::Bytes,
+        );
+        assert!(
+            sql.contains("WHERE t.`contact_id` IN (x'00ff10')"),
+            "binary aggregate keys must be encoded as hex literals: {sql}"
         );
     }
 }

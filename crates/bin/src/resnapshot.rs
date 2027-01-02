@@ -580,7 +580,9 @@ async fn postgres(
     let mut children = run::child_specs_for(cfg)?;
     run::resolve_child_order(&mut children, &admin, cfg.source.carried_by()).await?;
     run::check_generated_columns(cfg, &admin).await?;
-    let aggregates = run::aggregate_specs_for(cfg)?;
+    let mut aggregates = run::aggregate_specs_for(cfg)?;
+    let key_columns = run::key_columns_for(cfg, &admin).await?;
+    run::apply_catalog_parent_keys(cfg, &key_columns, &mut children, &mut aggregates, None)?;
     crate::backfill::run_guarded(
         cfg,
         source_url,
