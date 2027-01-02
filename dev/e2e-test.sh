@@ -5003,6 +5003,79 @@ done
 check "verify repairs stale aggregate on non-id parent" "$(os_field "$NPKIDX" 10 order_count)" "1"
 check "verify preserves children on non-id parent" "$(os_len "$NPKIDX" 10 orders)" "1"
 stop_sync
+
+# reconcile on non-id parent without primary_key
+curl -s -XPUT "$OS/$NPKIDX/_doc/999" -H 'Content-Type: application/json' -d '{"customer_id":999,"name":"Ghost","orders":[],"order_count":0}' > /dev/null
+refresh
+npk_rec=$($BIN reconcile -c "$NPKCFG" --delete 2>&1 || true)
+echo "$npk_rec" >> "$LOG"
+refresh
+check "reconcile removes orphan doc on non-id parent" "$(os_status "$NPKIDX" 999)" "404"
+
+# reindex on non-id parent without primary_key
+NPKALIAS="${NPKIDX}_alias"
+npk_reidx=$($BIN reindex -c "$NPKCFG" --table public.npk_customers --alias "$NPKALIAS" 2>&1 || true)
+echo "$npk_reidx" >> "$LOG"
+refresh
+check "reindex rebuilds non-id parent with children" "$(os_len "$NPKALIAS" 10 orders)" "1"
+check "reindex rebuilds non-id parent with aggregate" "$(os_field "$NPKALIAS" 10 order_count)" "1"
+curl -s -XDELETE "$OS/${NPKIDX}-*?ignore_unavailable=true" > /dev/null
+
+# rejects --replay on non-id parent without primary_key
+NPKRIDX="e2e_npkr_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+NPKRSLOT="pg2osync_e2e_npkr_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+NPKRCFG=$(mktemp /tmp/pg2osync-npkr.XXXXXX)
+cat > "$NPKRCFG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$NPKRSLOT"
+publication = "${NPKRSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[engine]
+on_permanent_rejection = "quarantine"
+max_rejects = 10
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 49))"
+
+[sync.npkr]
+table = "public.npkr_customers"
+index = "$NPKRIDX"
+TOML
+pg "SELECT pg_drop_replication_slot('$NPKRSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$NPKRSLOT');
+    DROP PUBLICATION IF EXISTS ${NPKRSLOT}_pub;
+    DROP TABLE IF EXISTS public.npkr_customers;
+    CREATE TABLE public.npkr_customers (customer_id int PRIMARY KEY, score text);
+    INSERT INTO public.npkr_customers VALUES (42, 'bad');
+    CREATE PUBLICATION ${NPKRSLOT}_pub FOR TABLE public.npkr_customers;" > /dev/null 2>&1
+curl -s -XDELETE "$OS/$NPKRIDX,.pg2osync_rejects?ignore_unavailable=true" > /dev/null
+curl -s -XPUT "$OS/$NPKRIDX" -H 'Content-Type: application/json' -d '{"mappings":{"properties":{"score":{"type":"long"}}}}' > /dev/null
+sync_spawn "$NPKRCFG"
+for _ in $(seq 1 40); do
+  curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null 2>&1 || true
+  [ "$(curl -s "$OS/.pg2osync_rejects/_count" 2>/dev/null | jqf "d.get('count', 0)")" = "1" ] && break
+  sleep 0.5
+done
+stop_sync
+pg "UPDATE public.npkr_customers SET score = '7' WHERE customer_id = 42;" > /dev/null 2>&1
+npk_rep=$($BIN rejects -c "$NPKRCFG" --replay 2>&1 || true)
+echo "$npk_rep" >> "$LOG"
+refresh
+case "$npk_rep" in
+  *"replayed 1, still refused 0"*) ok "rejects --replay succeeded on non-id parent" ;;
+  *) bad "rejects --replay failed on non-id parent: $npk_rep" ;;
+esac
+check "rejects --replay indexed fixed non-id parent" "$(os_field "$NPKRIDX" 42 score)" "7"
+pg "SELECT pg_drop_replication_slot('$NPKRSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$NPKRSLOT');
+    DROP PUBLICATION IF EXISTS ${NPKRSLOT}_pub;
+    DROP TABLE IF EXISTS public.npkr_customers;" > /dev/null 2>&1 || true
+curl -s -XDELETE "$OS/$NPKRIDX?ignore_unavailable=true" > /dev/null
+rm -f "$NPKRCFG"
+
 pg "SELECT pg_drop_replication_slot('$NPKSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$NPKSLOT');
     DROP PUBLICATION IF EXISTS ${NPKSLOT}_pub;
     DROP TABLE IF EXISTS public.npk_orders, public.npk_customers;" > /dev/null 2>&1 || true

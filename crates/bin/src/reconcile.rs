@@ -464,13 +464,7 @@ async fn one_index_bounded(
     let mut key_types = pg2osync_source::children::ColumnTypeCache::new();
     loop {
         let page = sink
-            .scan_keys_guarded(
-                &report.index,
-                &table.key_column,
-                only,
-                after.as_ref(),
-                PAGE + 1,
-            )
+            .scan_keys_guarded(&report.index, &rows.column, only, after.as_ref(), PAGE + 1)
             .await
             .with_context(|| format!("cannot page index {}", report.index))?;
         if page.is_empty() {

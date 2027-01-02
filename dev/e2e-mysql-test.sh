@@ -3200,5 +3200,72 @@ check "wide ENUM streamed next column" "$(os_field e2e_mysql_en 2 n)" "99"
 my "DROP TABLE IF EXISTS en_probe;"
 rm -f "$ENCONFIG"
 
+say "MySQL parent key not named id without primary_key: children and aggregate"
+NPKMCONFIG=$(mktemp /tmp/pg2osync-npkm.XXXXXX)
+NPKMSID=990044
+cat > "$NPKMCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $NPKMSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 37))"
+
+[sync.customers]
+table = "sourcedb.npkm_customers"
+index = "e2e_mysql_npkm"
+
+[[sync.customers.children]]
+table = "sourcedb.npkm_orders"
+field = "orders"
+foreign_key = "customer_id"
+
+[[sync.customers.aggregates]]
+table = "sourcedb.npkm_orders"
+field = "order_count"
+foreign_key = "customer_id"
+TOML
+my "DROP TABLE IF EXISTS npkm_orders, npkm_customers; CREATE TABLE npkm_customers(customer_id int PRIMARY KEY, name varchar(16)); CREATE TABLE npkm_orders(order_id int PRIMARY KEY, customer_id int, sku varchar(16), INDEX(customer_id)); INSERT INTO npkm_customers VALUES (10,'Alice'),(20,'Bob'); INSERT INTO npkm_orders VALUES (100,10,'a'),(101,10,'b');"
+curl -s -XDELETE "$OS/e2e_mysql_npkm?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$NPKMSID?ignore_unavailable=true" > /dev/null
+sync_spawn "$NPKMCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_mysql_npkm)" = "2" ] && break
+  sleep 0.5
+done
+check "MySQL non-id parent loaded children" "$(os_len e2e_mysql_npkm 10 orders)" "2"
+check "MySQL non-id parent loaded aggregate" "$(os_field e2e_mysql_npkm 10 order_count)" "2"
+my "INSERT INTO npkm_orders VALUES (102,10,'c');"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_field e2e_mysql_npkm 10 order_count)" = "3" ] && break
+  sleep 0.5
+done
+check "MySQL non-id parent stream insert children" "$(os_len e2e_mysql_npkm 10 orders)" "3"
+my "UPDATE npkm_orders SET customer_id=20 WHERE order_id=102;"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_field e2e_mysql_npkm 20 order_count)" = "1" ] && [ "$(os_field e2e_mysql_npkm 10 order_count)" = "2" ] && break
+  sleep 0.5
+done
+check "MySQL non-id parent stream move updates both" "$(os_field e2e_mysql_npkm 10 order_count)/$(os_field e2e_mysql_npkm 20 order_count)" "2/1"
+my "DELETE FROM npkm_orders WHERE order_id=101;"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_field e2e_mysql_npkm 10 order_count)" = "1" ] && break
+  sleep 0.5
+done
+check "MySQL non-id parent stream delete updates aggregate" "$(os_field e2e_mysql_npkm 10 order_count)" "1"
+stop_sync
+my "DROP TABLE IF EXISTS npkm_orders, npkm_customers;"
+curl -s -XDELETE "$OS/e2e_mysql_npkm?ignore_unavailable=true" > /dev/null
+rm -f "$NPKMCONFIG"
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
