@@ -103,7 +103,7 @@ if [ -z "${OS_URL:-}" ]; then
     -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" "$os_image" > /dev/null
   OS="http://localhost:$(published_port "$OWN_OS" 9200)"
   for _ in $(seq 1 90); do
-    curl -s "$OS/_cluster/health" | grep -q '"status":"green"' && break
+    curl -s "$OS/_cluster/health" | grep '"status":"green"' > /dev/null && break
     sleep 2
   done
 else

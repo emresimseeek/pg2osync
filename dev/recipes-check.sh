@@ -536,12 +536,12 @@ EOF
     local deadline=$(( $(date +%s) + 30 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       curl -sf -X POST "${turl}/tenant_items/_refresh" >/dev/null 2>&1 || true
-      if curl -sf "${turl}/tenant_items/_doc/${uuid}" | grep -q '"closed"'; then
+      if curl -sf "${turl}/tenant_items/_doc/${uuid}" | grep '"closed"' > /dev/null ; then
         break
       fi
       sleep 1
     done
-    curl -sf "${turl}/tenant_items/_doc/${uuid}" | grep -q '"closed"' || { docker logs "$ck2" >&2 || true; die "[$name] tenant_items update did not land"; }
+    curl -sf "${turl}/tenant_items/_doc/${uuid}" | grep '"closed"' > /dev/null || { docker logs "$ck2" >&2 || true; die "[$name] tenant_items update did not land"; }
     tail -n1 "$rdir/ck2_mut.sql" | docker exec -i "$PG_NAME" psql -U postgres -d appdb -v ON_ERROR_STOP=1 >/dev/null
     wait_for_404 "$turl" "tenant_items" "$uuid" || { docker logs "$ck2" >&2 || true; die "[$name] tenant_items delete did not land"; }
     log "OK $name: composite PK with unique id={id} handled INSERT/UPDATE/DELETE with REPLICA IDENTITY DEFAULT"
@@ -633,12 +633,12 @@ run_rejected_rows() {
   local rej_out=""
   while [ "$(date +%s)" -lt "$deadline" ]; do
     rej_out="$(docker run --rm --network "$NETWORK" -v "$rdir/cfg:/cfg:ro" -e "PG2OSYNC_SOURCE_URL=$src_url" "$PG2OSYNC_IMAGE" rejects -c /cfg/pg2osync.toml 2>&1 || true)"
-    if echo "$rej_out" | grep -q "orders"; then
+    if echo "$rej_out" | grep "orders" > /dev/null ; then
       break
     fi
     sleep 1
   done
-  echo "$rej_out" | grep -q "orders" || { docker logs "$runner" >&2 || true; die "[$name] row 2 was not quarantined: $rej_out"; }
+  echo "$rej_out" | grep "orders" > /dev/null || { docker logs "$runner" >&2 || true; die "[$name] row 2 was not quarantined: $rej_out"; }
   log "OK $name: row 2 quarantined while row 1 landed"
 
   docker exec "$PG_NAME" psql -U postgres -d appdb -v ON_ERROR_STOP=1 \
@@ -940,7 +940,7 @@ YAML
   local i
   for i in $(seq 1 60); do
     curl -sf -X POST http://127.0.0.1:19209/products/_refresh >/dev/null 2>&1 || true
-    if curl -sf http://127.0.0.1:19209/products/_doc/1 2>/dev/null | grep -q '"espresso machine"'; then
+    if curl -sf http://127.0.0.1:19209/products/_doc/1 2>/dev/null | grep '"espresso machine"' > /dev/null ; then
       found=1
       break
     fi
@@ -982,7 +982,7 @@ YAML
   found=0
   for i in $(seq 1 60); do
     curl -sf -X POST http://127.0.0.1:19209/products/_refresh >/dev/null 2>&1 || true
-    if curl -sf http://127.0.0.1:19209/products/_doc/1 2>/dev/null | grep -q '"espresso machine"'; then
+    if curl -sf http://127.0.0.1:19209/products/_doc/1 2>/dev/null | grep '"espresso machine"' > /dev/null ; then
       found=1
       break
     fi

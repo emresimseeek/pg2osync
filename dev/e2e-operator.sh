@@ -115,7 +115,7 @@ await_field() {
 await_match() {
   local resource=$1 path=$2 pattern=$3
   for _ in $(seq 1 90); do
-    if k get "$resource" -o jsonpath="$path" 2> /dev/null | grep -q "$pattern"; then
+    if k get "$resource" -o jsonpath="$path" 2> /dev/null | grep "$pattern" > /dev/null ; then
       printf 'yes'
       return
     fi

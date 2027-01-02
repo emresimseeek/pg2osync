@@ -91,7 +91,7 @@ await_count() {
 # a state set reports one 1 and five 0s, so the assertion is on the whole line
 await_state() {
   for _ in $(seq 1 120); do
-    metrics | grep -q "pg2osync_source_state{source=\"$1\",state=\"$2\"} 1" && return 0
+    metrics | grep "pg2osync_source_state{source=\"$1\",state=\"$2\"} 1" > /dev/null && return 0
     sleep 1
   done
   return 1
@@ -223,7 +223,7 @@ curl -s -XDELETE "$OS/e2e_multi_pg_users,e2e_multi_my_users,e2e_multi_late_users
 ok "two sources seeded, indices cleared"
 
 say "1. validate --config-dir"
-if $BIN validate --config-dir "$CONFIG_DIR" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate --config-dir "$CONFIG_DIR" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "both configs validate as one set"
 else
   bad "validate --config-dir failed"
@@ -327,8 +327,7 @@ check "the PostgreSQL source came back too" "$(state_of pgsrc)" "streaming"
 say "8. SIGTERM drains every source"
 pg "INSERT INTO users (id,name,email,password_hash) VALUES (4,'dan','dan@test.io','secret-4');"
 my "INSERT INTO shop_users (id,name,email,password_hash,balance) VALUES (5,'mysql-erin','me@test.io','secret-5',5.00);"
-# long enough for both streams to have carried the change into the pipeline;
-# what the signal then has to prove is that the drain writes what it holds
+# kept: waiting on /synced would drain both rows before SIGTERM; no pre-flush received metric exists yet for both sources
 sleep 5
 kill -TERM "$SYNC_PID" 2> /dev/null || true
 EXIT=0

@@ -407,7 +407,7 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 for _ in $(seq 1 90); do
-  if curl -s "$OS_URL/_cluster/health" | grep -q '"status":"\(green\|yellow\)"'; then break; fi
+  if curl -s "$OS_URL/_cluster/health" | grep '"status":"\(green\|yellow\)"' > /dev/null ; then break; fi
   sleep 2
 done
 note "postgres   localhost:$PG_PORT      opensearch $OS_URL"

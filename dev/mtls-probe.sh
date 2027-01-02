@@ -134,7 +134,7 @@ TOML
 say "without a client certificate"
 write_config ""
 out=$($BIN validate -c "$CONFIG" 2>&1 || true)
-if printf '%s' "$out" | grep -qi "sslcert"; then
+if printf '%s' "$out" | grep -i "sslcert" > /dev/null ; then
   ok "validate fails and names the missing options"
 else
   bad "validate did not point at sslcert/sslkey: $(printf '%s' "$out" | tail -3)"
@@ -144,10 +144,10 @@ say "with the client certificate"
 write_config "sslcert = \"$CERTS/client.crt\"
 sslkey = \"$CERTS/client.key\""
 if out=$($BIN validate -c "$CONFIG" 2>&1); then
-  printf '%s' "$out" | grep -q "client certificate presented" \
+  printf '%s' "$out" | grep "client certificate presented" > /dev/null \
     && ok "validate reports the certificate it presented" \
     || bad "no 'client certificate presented' line"
-  printf '%s' "$out" | grep -q "server accepted the client certificate" \
+  printf '%s' "$out" | grep "server accepted the client certificate" > /dev/null \
     && ok "the server reported the DN back through pg_stat_ssl" \
     || bad "no 'server accepted' line: $(printf '%s' "$out" | tail -3)"
 else

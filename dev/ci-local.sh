@@ -229,7 +229,7 @@ CHANGED=$(git diff --name-only origin/main...HEAD 2> /dev/null || true)
 CHANGED="$CHANGED
 $(git status --porcelain | sed 's|^...||')"
 
-changed_matches() { printf '%s\n' "$CHANGED" | grep -Eq "$1"; }
+changed_matches() { printf '%s\n' "$CHANGED" | grep -E "$1" > /dev/null ; }
 
 case "$MATRIX" in
   force) MATRIX_ON=1; MATRIX_REASON="--matrix" ;;
@@ -494,11 +494,11 @@ pick_port_base() {
 # then stops it and starts the real one. The socket answers during the first,
 # so a seed sent then meets "the database system is shutting down".
 pg_ready() { docker exec "$1" pg_isready -h 127.0.0.1 -U postgres -d sourcedb; }
-os_green() { curl -s "$1/_cluster/health" | grep -q green; }
+os_green() { curl -s "$1/_cluster/health" | grep green > /dev/null ; }
 # The dev stack's OpenSearch is a single node that outlives one run, so an index
 # left behind with a replica keeps the cluster yellow for good. This is the
 # healthcheck dev/docker-compose.yml uses; a throwaway cell still waits on green.
-os_ready() { curl -s "$1/_cluster/health" | grep -q '"status":"\(green\|yellow\)"'; }
+os_ready() { curl -s "$1/_cluster/health" | grep '"status":"\(green\|yellow\)"' > /dev/null ; }
 es_yellow() { curl -sf "$1/_cluster/health?wait_for_status=yellow"; }
 mysql_ready() { docker exec "$1" mysqladmin ping -h 127.0.0.1 -pmysqlpw; }
 maria_ready() { docker exec "$1" mariadb-admin ping -h 127.0.0.1 -uroot -pmysqlpw; }
@@ -584,14 +584,22 @@ release_build() {
 }
 
 # ---------------------------------------------------------------------- ci.yml
+# Under `set -o pipefail`, never pipe into `grep -q` or `head -1`: closing the
+# pipe early sends SIGPIPE to the writer and fails the pipeline. Redirect `grep`
+# to `/dev/null` or drain with `awk` instead.
 job_lint() {
+  if grep -En '[|][[:space:]]*grep[[:space:]]+-[a-zA-Z]*q' dev/*.sh | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' > /dev/null; then
+    echo "forbidden quiet grep after a pipe under pipefail (redirect grep to /dev/null instead):" >&2
+    grep -En '[|][[:space:]]*grep[[:space:]]+-[a-zA-Z]*q' dev/*.sh | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' >&2
+    return 1
+  fi
   cargo fmt --all -- --check || return 1
   cargo clippy --workspace --all-targets -- -D warnings || return 1
   cargo test --workspace || return 1
 }
 
 job_msrv() {
-  if ! rustup toolchain list | grep -q "^$MSRV"; then
+  if ! rustup toolchain list | grep "^$MSRV" > /dev/null ; then
     echo "installing the $MSRV toolchain"
     rustup toolchain install "$MSRV" --profile minimal || return 1
   fi
@@ -720,7 +728,7 @@ job_pr_title() {
       return 78
     fi
   fi
-  if printf '%s' "$title" | grep -Eq "$TITLE_PATTERN"; then
+  if printf '%s' "$title" | grep -E "$TITLE_PATTERN" > /dev/null ; then
     echo "ok: $title"
     return 0
   fi
