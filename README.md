@@ -45,7 +45,7 @@ Against your own database, use a [release binary](https://github.com/emresimseee
 ```sh
 docker run --rm -e PG2OSYNC_SOURCE_URL="postgres://user:pass@db/mydb" \
   -v "$PWD/pg2osync.toml:/etc/pg2osync/pg2osync.toml:ro" \
-  ghcr.io/emresimseeek/pg2osync:2.1.0 validate
+  ghcr.io/emresimseeek/pg2osync:2.2.0 validate
 ```
 <!-- x-release-please-end -->
 
@@ -58,7 +58,7 @@ Install the Helm chart from GitHub Container Registry:
 <!-- x-release-please-start-version -->
 ```sh
 helm install pg2osync oci://ghcr.io/emresimseeek/charts/pg2osync \
-  --version 2.1.0 \
+  --version 2.2.0 \
   --namespace pg2osync --create-namespace \
   -f my-values.yaml
 ```
