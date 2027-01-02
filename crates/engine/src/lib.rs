@@ -1616,6 +1616,13 @@ impl TxnTracker {
         self.tables
             .push((qualified_table.to_string(), index_pattern.to_string()));
         self.table_ids.insert(qualified_table.to_string(), id);
+        if self.tables.len() == 2 {
+            // Single-table txns skip `claimant_tables`; backfill table 0's
+            // existing claimants when a second table joins so a later
+            // TRUNCATE of table 0 can find and drop them.
+            self.claimant_tables
+                .extend(self.claimants.keys().map(|&doc| (doc, 0)));
+        }
         id
     }
 
@@ -8961,6 +8968,35 @@ mod pipeline_tests {
             seen_while_child_open,
             vec!["upsert:child-1".to_string()],
             "cascade must wait until in-flight child upsert completes"
+        );
+    }
+
+    #[test]
+    fn truncate_drops_first_table_claimants_after_second_table_joins() {
+        let mut tracker = TxnTracker::default();
+        let ta = tracker.table_id("public.a", "idx");
+        let doc_a = TxnTracker::doc_hash("idx", "1");
+        let rk_a = TxnTracker::row_key(ta, &json!(1));
+        tracker.set_claimant(doc_a, ta, rk_a, 1, Some("r1"));
+        assert!(tracker.claimant_tables.is_empty());
+
+        let tb = tracker.table_id("public.b", "idx");
+        let doc_b = TxnTracker::doc_hash("idx", "2");
+        let rk_b = TxnTracker::row_key(tb, &json!(2));
+        tracker.set_claimant(doc_b, tb, rk_b, 2, Some("r2"));
+
+        tracker.clear_for_truncate("public.a", "idx", true);
+        assert!(
+            !tracker.claimants.contains_key(&doc_a),
+            "table A's claimant must be removed on TRUNCATE A"
+        );
+        assert!(
+            !tracker.claimant_routings.contains_key(&doc_a),
+            "table A's routing must be removed on TRUNCATE A"
+        );
+        assert!(
+            tracker.claimants.contains_key(&doc_b),
+            "table B's claimant must remain"
         );
     }
 }

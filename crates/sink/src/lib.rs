@@ -21,7 +21,7 @@ use pg2osync_core::sink::{
     index_matches_pattern,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -867,6 +867,25 @@ pub(crate) fn count_bulk_deletes(
     Ok(deleted)
 }
 
+pub(crate) enum BulkDeleteAttempt {
+    Done,
+    Split(CoreError),
+}
+
+/// Like [`count_bulk_deletes`], except HTTP `413` signals the caller to halve
+/// the batch and retry instead of failing immediately.
+pub(crate) fn count_bulk_deletes_or_split(
+    status: u16,
+    what: &str,
+    body: &Value,
+    expected: &[ExpectedDelete<'_>],
+) -> Result<BulkDeleteAttempt, CoreError> {
+    if status == 413 {
+        return Ok(BulkDeleteAttempt::Split(status_error(status, what, body)));
+    }
+    count_bulk_deletes(status, what, body, expected).map(|_| BulkDeleteAttempt::Done)
+}
+
 /// Extract the existing document version from an OpenSearch/Elasticsearch
 /// `version_conflict_engine_exception` reason string, when reported.
 pub(crate) fn parse_conflict_version(reason: &str) -> Option<u64> {
@@ -1699,6 +1718,51 @@ impl reqwest::dns::Resolve for SystemResolver {
     }
 }
 
+/// Pick a split point strictly in `1..slice.len()` that avoids separating
+/// operations targeting the same `(index, id)`.
+///
+/// Every operation for a document spans `[first..=last]`; merging overlapping
+/// spans yields boundaries that keep `same_doc_move` deletes, `fan_out`
+/// pre-deletes, and repeated writes for one document in the same HTTP request.
+/// Falls back to `slice.len() / 2` only when the whole slice forms one
+/// indivisible group (for example, a single move exceeding the proxy limit).
+pub(crate) fn split_point(slice: &[LsnOp]) -> usize {
+    debug_assert!(slice.len() > 1);
+    let mut spans: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
+    for (idx, op) in slice.iter().enumerate() {
+        let key = match &op.op {
+            DocumentOp::Upsert { index, id, .. } | DocumentOp::Delete { index, id, .. } => {
+                (index.as_str(), id.as_str())
+            }
+            DocumentOp::DeleteChildren { .. } => continue,
+        };
+        spans
+            .entry(key)
+            .and_modify(|span| span.1 = idx)
+            .or_insert((idx, idx));
+    }
+    let mut intervals: Vec<(usize, usize)> = spans.into_values().collect();
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let target = slice.len() / 2;
+    let mut best: Option<usize> = None;
+    let mut cur_end = match intervals.first() {
+        Some(&(_, end)) => end,
+        None => return target,
+    };
+    for (start, end) in intervals.into_iter().skip(1) {
+        if start > cur_end {
+            let cut = cur_end + 1;
+            if best.is_none_or(|b| cut.abs_diff(target) < b.abs_diff(target)) {
+                best = Some(cut);
+            }
+            cur_end = end;
+        } else {
+            cur_end = cur_end.max(end);
+        }
+    }
+    best.unwrap_or(target)
+}
+
 impl OpenSearchSink {
     pub fn new(cfg: OpenSearchSinkConfig) -> Result<Self, CoreError> {
         let (clean_url, url_auth) = split_url_userinfo(&cfg.url);
@@ -1833,7 +1897,6 @@ impl OpenSearchSink {
     ) -> Result<(), CoreError> {
         const PAGE: usize = 1000;
         let what = format!("truncate {index}");
-        let observer = lock(&self.auth_observer).clone();
         let mut scroll_id: Option<String> = None;
         let mut prev_page: Option<Vec<(String, String)>> = None;
         let mut result = Ok(());
@@ -1939,32 +2002,54 @@ impl OpenSearchSink {
             }
             prev_page = Some(page_keys);
 
-            let del_res = retry_transient_guarded(
+            let del_res = self
+                .bulk_delete_with_split(&hits, Some(version), &what)
+                .await;
+            if let Err(e) = del_res {
+                result = Err(e);
+                break;
+            }
+        }
+        self.clear_scroll(scroll_id.as_deref()).await;
+        result
+    }
+
+    async fn bulk_delete_with_split(
+        &self,
+        items: &[(String, String, Option<String>)],
+        version: Option<i64>,
+        what: &str,
+    ) -> Result<(), CoreError> {
+        let observer = lock(&self.auth_observer).clone();
+        let mut pending: Vec<&[(String, String, Option<String>)]> = vec![items];
+        while let Some(slice) = pending.pop() {
+            match retry_transient_guarded(
                 &self.retry,
                 observer.as_ref(),
                 Some(&self.write_guard),
                 || {
-                    let ops: Vec<BulkOperation<Value>> = hits
+                    let ops: Vec<BulkOperation<Value>> = slice
                         .iter()
                         .map(|(found_in, id, routing)| {
-                            let op = BulkOperation::delete(id.clone())
-                                .index(found_in.clone())
-                                .version(version)
-                                .version_type(VersionType::ExternalGte);
-                            match routing {
-                                Some(r) => op.routing(r.clone()).into(),
+                            let mut op = BulkOperation::delete(id.clone()).index(found_in.clone());
+                            if let Some(r) = routing {
+                                op = op.routing(r.clone());
+                            }
+                            match version {
+                                Some(v) => {
+                                    op.version(v).version_type(VersionType::ExternalGte).into()
+                                }
                                 None => op.into(),
                             }
                         })
                         .collect();
-                    let expected: Vec<ExpectedDelete<'_>> = hits
+                    let expected: Vec<ExpectedDelete<'_>> = slice
                         .iter()
                         .map(|(_, id, _)| ExpectedDelete {
                             id: id.as_str(),
-                            versioned: true,
+                            versioned: version.is_some(),
                         })
                         .collect();
-                    let what = &what;
                     async move {
                         let (status, body) = run_guarded(&self.write_guard, async {
                             let resp = self
@@ -1983,18 +2068,22 @@ impl OpenSearchSink {
                             read_opensearch_response(resp, what).await
                         })
                         .await?;
-                        count_bulk_deletes(status, what, &body, &expected)
+                        count_bulk_deletes_or_split(status, what, &body, &expected)
                     }
                 },
             )
-            .await;
-            if let Err(e) = del_res {
-                result = Err(e);
-                break;
+            .await?
+            {
+                BulkDeleteAttempt::Done => {}
+                BulkDeleteAttempt::Split(_) if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    pending.push(&slice[mid..]);
+                    pending.push(&slice[..mid]);
+                }
+                BulkDeleteAttempt::Split(err) => return Err(err),
             }
         }
-        self.clear_scroll(scroll_id.as_deref()).await;
-        result
+        Ok(())
     }
 
     /// Remove every child of one parent, at the parent's own position.
@@ -2031,7 +2120,6 @@ impl OpenSearchSink {
         }});
         let what = format!("find children of {index}/{parent_id}");
         let delete_what = format!("delete children of {index}/{parent_id}");
-        let observer = lock(&self.auth_observer).clone();
         let mut scroll_id: Option<String> = None;
         let mut prev_page: Option<Vec<(String, String)>> = None;
         let mut result = Ok(());
@@ -2045,6 +2133,8 @@ impl OpenSearchSink {
                     .client
                     .search(opensearch::SearchParts::Index(&[index]))
                     .scroll("1m")
+                    .allow_no_indices(true)
+                    .expand_wildcards(&[ExpandWildcards::Open])
                     .routing(&[parent_id])
                     .body(json!({
                         "size": PAGE,
@@ -2096,24 +2186,34 @@ impl OpenSearchSink {
                 )));
                 break;
             }
-            let mut ids = Vec::with_capacity(raw_hits.len());
+            let mut hits = Vec::with_capacity(raw_hits.len());
             let mut hit_err = None;
             for hit in raw_hits {
+                let Some(found_in) = hit["_index"].as_str() else {
+                    hit_err = Some(CoreError::Sink(format!(
+                        "{what}: search hit missing _index: {hit}"
+                    )));
+                    break;
+                };
                 let Some(id) = hit["_id"].as_str() else {
                     hit_err = Some(CoreError::Sink(format!(
                         "{what}: search hit missing _id: {hit}"
                     )));
                     break;
                 };
-                ids.push(id.to_string());
+                hits.push((
+                    found_in.to_string(),
+                    id.to_string(),
+                    Some(parent_id.to_string()),
+                ));
             }
             if let Some(e) = hit_err {
                 result = Err(e);
                 break;
             }
-            let page_keys: Vec<(String, String)> = ids
+            let page_keys: Vec<(String, String)> = hits
                 .iter()
-                .map(|id| (index.to_string(), id.clone()))
+                .map(|(i, id, _)| (i.clone(), id.clone()))
                 .collect();
             if prev_page.as_ref() == Some(&page_keys) {
                 result = Err(CoreError::Sink(format!(
@@ -2123,56 +2223,9 @@ impl OpenSearchSink {
             }
             prev_page = Some(page_keys);
 
-            let del_res = retry_transient_guarded(
-                &self.retry,
-                observer.as_ref(),
-                Some(&self.write_guard),
-                || {
-                    let ops: Vec<BulkOperation<Value>> = ids
-                        .iter()
-                        .map(|id| {
-                            let op = BulkOperation::delete(id.clone())
-                                .index(index.to_string())
-                                .routing(parent_id.to_string());
-                            match version {
-                                Some(v) => {
-                                    op.version(v).version_type(VersionType::ExternalGte).into()
-                                }
-                                None => op.into(),
-                            }
-                        })
-                        .collect();
-                    let expected: Vec<ExpectedDelete<'_>> = ids
-                        .iter()
-                        .map(|id| ExpectedDelete {
-                            id: id.as_str(),
-                            versioned: version.is_some(),
-                        })
-                        .collect();
-                    let delete_what = &delete_what;
-                    async move {
-                        let (status, body) = run_guarded(&self.write_guard, async {
-                            let resp = self
-                                .client
-                                .bulk(opensearch::BulkParts::None)
-                                .body(ops)
-                                .refresh(opensearch::params::Refresh::True)
-                                .send()
-                                .await
-                                .map_err(|e| {
-                                    CoreError::SinkTransient(format!(
-                                        "{delete_what}: bulk request failed: {}",
-                                        format_error_chain(&e)
-                                    ))
-                                })?;
-                            read_opensearch_response(resp, delete_what).await
-                        })
-                        .await?;
-                        count_bulk_deletes(status, delete_what, &body, &expected)
-                    }
-                },
-            )
-            .await;
+            let del_res = self
+                .bulk_delete_with_split(&hits, version, &delete_what)
+                .await;
             if let Err(e) = del_res {
                 result = Err(e);
                 break;
@@ -2485,7 +2538,7 @@ impl OpenSearchSink {
                     }
                 }
                 BulkAttempt::Split { .. } if slice.len() > 1 => {
-                    let mid = slice.len() / 2;
+                    let mid = split_point(slice);
                     pending.push((offset + mid, &slice[mid..]));
                     pending.push((offset, &slice[..mid]));
                 }
@@ -6677,7 +6730,7 @@ mod retry_tests {
             (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
             (
                 200,
-                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_id":"1"}]}}"#.into(),
+                r#"{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
             ),
             (
                 200,
@@ -8616,5 +8669,147 @@ mod retry_tests {
 
         let empty = json!({});
         assert!(resolve_live_mapping("users", &empty).is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_children_uses_concrete_index_and_splits_on_413() {
+        let (url, seen) = queued_target(vec![
+            (200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into()),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders-2026-01","_id":"c1"},{"_index":"orders-2026-02","_id":"c2"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders-2026-01","_id":"c1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders-2026-02","_id":"c2","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        sink.delete_children("orders-alias", "relation", "customer", "7", Some(10))
+            .await
+            .expect("delete_children must split on 413 and target concrete indices");
+        let recorded = lock(&seen).clone();
+        let search_line = recorded
+            .iter()
+            .find(|(l, _)| l.contains("/_search"))
+            .map(|(l, _)| l.as_str())
+            .expect("search request");
+        assert!(
+            search_line.contains("allow_no_indices=true")
+                && search_line.contains("expand_wildcards=open"),
+            "search missing wildcards flags: {search_line}"
+        );
+        let bulk_bodies: Vec<&str> = recorded
+            .iter()
+            .filter(|(l, _)| l.contains("/_bulk"))
+            .map(|(_, b)| b.as_str())
+            .collect();
+        assert_eq!(bulk_bodies.len(), 3, "{bulk_bodies:?}");
+        assert!(
+            bulk_bodies[1].contains(r#""_index":"orders-2026-01""#),
+            "{bulk_bodies:?}"
+        );
+        assert!(
+            bulk_bodies[2].contains(r#""_index":"orders-2026-02""#),
+            "{bulk_bodies:?}"
+        );
+        assert!(!bulk_bodies[1].contains("orders-alias"), "{bulk_bodies:?}");
+        assert!(!bulk_bodies[2].contains("orders-alias"), "{bulk_bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn truncate_at_version_splits_on_413_and_fails_on_oversized_single() {
+        let (url, seen) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"},{"_index":"orders","_id":"2"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders","_id":"1","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"errors":false,"items":[{"delete":{"_index":"orders","_id":"2","status":200,"result":"deleted"}}]}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}"#.into(),
+            ),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        sink.truncate_index("orders", Some(10), None)
+            .await
+            .expect("truncate must split on 413");
+        let bulks = lock(&seen)
+            .iter()
+            .filter(|(l, _)| l.contains("/_bulk"))
+            .count();
+        assert_eq!(bulks, 3);
+
+        let (url, _) = queued_target(vec![
+            (
+                200,
+                r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"_scroll_id":"sc1","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_index":"orders","_id":"1"}]}}"#.into(),
+            ),
+            (413, r#"{"error":"payload too large"}"#.into()),
+            (200, r#"{"succeeded":true,"num_freed":1}"#.into()),
+        ])
+        .await;
+        let sink = OpenSearchSink::new(OpenSearchSinkConfig {
+            url,
+            username: None,
+            password: None,
+            tls_verify: true,
+            sslrootcert: None,
+            retry: RetryPolicy::new(1, 1, None),
+            require_alias: false,
+        })
+        .unwrap();
+        let err = sink
+            .truncate_index("orders", Some(10), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("413"), "{err}");
     }
 }
