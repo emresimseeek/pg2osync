@@ -118,6 +118,35 @@ CREATE TABLE public.events_2026_03 PARTITION OF public.events
 
 To limit the trigger to one table family or schema, filter `pg_class` by `relnamespace` or `pg_inherits`. Alert on `pg2osync_source_state{state="halted"} == 1` and `pg2osync_slot_retained_bytes` in case a missing identity or stuck stream stalls the slot.
 
+## Removing or truncating partitions
+
+With `publish_via_partition_root = true`, PostgreSQL does not replicate a `TRUNCATE` performed directly on a leaf partition (see the [PostgreSQL 17 `CREATE PUBLICATION` docs](https://www.postgresql.org/docs/17/sql-createpublication.html): *"If this is enabled, TRUNCATE operations performed directly on partitions are not replicated."*). `ALTER TABLE ... DETACH PARTITION` and `DROP TABLE <partition>` do not emit row deletes either, so documents or embedded child arrays from that partition stay in the target until repaired.
+
+Choose one of these sequences:
+
+1. **Before removing a partition (keeps the stream exact):** delete through the parent table while the partition is still attached, then drop, detach, or truncate the empty partition:
+
+```sql
+DELETE FROM public.events WHERE created_at >= '2026-01-01' AND created_at < '2026-02-01';
+ALTER TABLE public.events DETACH PARTITION public.events_2026_01;
+-- or: DROP TABLE public.events_2026_01;
+-- or: TRUNCATE public.events_2026_01;
+```
+
+2. **After removing or truncating a parent leaf partition:** run `reconcile --delete` to remove documents whose rows are gone from PostgreSQL (leaves rows in other partitions intact):
+
+```sh
+pg2osync reconcile -c pg2osync.toml --delete
+```
+
+On a composite primary key such as `PRIMARY KEY (id, created_at)`, `reconcile` matches each document by both its lookup column (`id`) and its rendered `_id`, so duplicate `id` values across partitions are checked individually (including templated indices). If a live row for the same key renders the same index with a `_id` that is missing from the target, `reconcile` leaves that key alone and exits non-zero rather than deleting on a possible rendering mismatch. It refuses a table only if the configured `primary_key` column does not exist (for example `(tenant_id, item_id)` with no `id` column), or if more than 1,000 documents share one lookup key value in a single index; in those cases use option 1 before removing the partition, or rebuild onto an alias with `pg2osync reindex`.
+
+3. **After removing or truncating a child leaf partition:** `reconcile --delete` does not rewrite embedded child arrays on live parent documents. Touch the affected parent rows so the stream re-reads their children (or rebuild through an alias with `pg2osync reindex`):
+
+```sql
+UPDATE public.parents SET updated_col = updated_col WHERE id IN (/* affected parent keys */);
+```
+
 ## Check
 
 Verify `publish_via_partition_root` is enabled, check `relreplident` on every leaf partition (`f` for `FULL`), and fetch the document:

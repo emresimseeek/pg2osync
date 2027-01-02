@@ -1049,6 +1049,7 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
 
     let shared = cfg.shared_indexes();
     let mut total_orphans = 0usize;
+    let mut total_mismatched = 0usize;
     for (key, table) in &cfg.sync {
         // reconcile pages an index by one key column, and a fanned table has
         // many documents per row: the pagination would visit the same key
@@ -1115,6 +1116,7 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
         let verb = if delete { "removed" } else { "found" };
         for report in &reports {
             total_orphans += report.orphaned_count + report.stray_count;
+            total_mismatched += report.mismatched_count;
             if templated && report.scanned == 0 {
                 // the template claims it, so it is shown; nothing in it can be
                 // wrong, and an index is never removed by reconcile
@@ -1148,6 +1150,15 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
                     println!("    {id}: {why}");
                 }
             }
+            if report.mismatched_count > 0 {
+                println!(
+                    "  {} left alone: live row renders a different _id (possible rendering mismatch)",
+                    report.mismatched_count
+                );
+                for (id, why) in &report.mismatched {
+                    println!("    {id}: {why}");
+                }
+            }
             // enough to investigate with, without pasting a whole index into a
             // terminal when something has gone badly wrong
             let named = report.orphaned.iter().map(|(id, _)| id.clone()).chain(
@@ -1168,6 +1179,12 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
     }
     if total_orphans > 0 && !delete {
         println!("\nRe-run with --delete to remove them.");
+    }
+    if total_mismatched > 0 {
+        bail!(
+            "{total_mismatched} document(s) left alone because a live row for the same key \
+             renders a different _id"
+        );
     }
     Ok(())
 }

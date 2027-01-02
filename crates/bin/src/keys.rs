@@ -161,7 +161,7 @@ impl Identity<'_> {
 }
 
 /// The key the pipeline would make an id from, read out of a document.
-fn key_of(columns: &[String], source: &Value) -> Option<Value> {
+pub(crate) fn key_of(columns: &[String], source: &Value) -> Option<Value> {
     match columns {
         [one] => source.get(one).cloned(),
         many => many

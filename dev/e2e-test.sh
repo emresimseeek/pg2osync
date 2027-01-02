@@ -85,6 +85,13 @@ synced() {
 }
 
 start_sync() { sync_spawn "$CONFIG"; }
+# A new process loads, or waits for the lease that a killed one left behind. How
+# long that takes depends on the machine, so it is asked until it answers.
+started() {
+  curl -s -o /dev/null --retry 90 --retry-delay 1 --retry-all-errors --fail \
+    "http://127.0.0.1:$((PORT_BASE + 31))/synced?timeout=1000" || true
+  synced
+}
 stop_sync()  { sync_stop; }
 drop_own_slot() { pg "SELECT pg_drop_replication_slot('pg2osync_e2e') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e');" > /dev/null 2>&1 || true; }
 # Every probe section keeps its slot until the trap at exit, and the dev
@@ -225,8 +232,12 @@ check "the index was created with the configured mapping" \
 
 say "3. initial load"
 start_sync
-sleep 5
-refresh
+# The load runs beside the stream, so its own documents are what to wait for.
+for _ in $(seq 1 90); do
+  refresh
+  [ "$(os_count e2e_users)" = 3 ] && [ "$(os_count e2e_customers)" = 3 ] && break
+  sleep 1
+done
 check "users backfilled" "$(os_count e2e_users)" "3"
 check "customers backfilled" "$(os_count e2e_customers)" "3"
 check "excluded column absent" "$(os_has e2e_users 1 password_hash)" "False"
@@ -540,7 +551,7 @@ pg "INSERT INTO users (id,name,email) VALUES (8,'eve-during-downtime','eve@test.
 pg "DELETE FROM users WHERE id=2;" > /dev/null
 pg "INSERT INTO users (id,name,email) VALUES (2,'bob-recreated','bob@test.io');" > /dev/null
 start_sync
-sleep 6; refresh
+started
 check "row written while down is recovered" "$(os_field e2e_users 8 name)" "eve-during-downtime"
 check "row deleted and inserted again while down is present" "$(os_field e2e_users 2 name)" "bob-recreated"
 
@@ -4675,6 +4686,14 @@ stop_sync
 say "reconcile with every kind of key, under every kind of mapping"
 if PG2OSYNC_BIN=$BIN OS_URL=$OS TARGET_FLAVOR=$TARGET_FLAVOR PG_CONTAINER=$PG_CONTAINER PG_PORT=$PG_PORT \
   E2E_PORT_BASE=$PORT_BASE E2E_LOG=${LOG%.log}-reconcile-keys.log python3 -I dev/e2e-reconcile-keys.py; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+fi
+
+say "reconcile with composite keys across PostgreSQL types and session settings"
+if PG2OSYNC_BIN=$BIN OS_URL=$OS TARGET_FLAVOR=$TARGET_FLAVOR PG_CONTAINER=$PG_CONTAINER PG_PORT=$PG_PORT \
+  E2E_PORT_BASE=$PORT_BASE E2E_LOG=${LOG%.log}-reconcile-composite.log python3 -I dev/e2e-reconcile-composite.py; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1))

@@ -75,6 +75,12 @@ pub struct Report {
     pub unjudged_count: usize,
     /// Bounded sample of them, with why.
     pub unjudged: Vec<(String, String)>,
+    /// Documents whose key still has a live row rendering this index with a
+    /// different `_id` not present on the page (possible rendering mismatch).
+    /// Never deleted automatically.
+    pub mismatched_count: usize,
+    /// Bounded sample of them, with the expected live `_id`(s).
+    pub mismatched: Vec<(String, String)>,
 }
 
 impl Report {
@@ -89,6 +95,15 @@ impl Report {
             skipped: 0,
             unjudged_count: 0,
             unjudged: Vec::new(),
+            mismatched_count: 0,
+            mismatched: Vec::new(),
+        }
+    }
+
+    fn record_mismatch(&mut self, id: String, why: String) {
+        self.mismatched_count += 1;
+        if self.mismatched.len() < MAX_REPORT_EXAMPLES {
+            self.mismatched.push((id, why));
         }
     }
 
@@ -161,15 +176,59 @@ pub fn classify(found_in: &str, expected: Option<&BTreeSet<String>>) -> Verdict 
     }
 }
 
-/// Gather each key's rendered indices, every row of a shared key kept.
-fn by_key(
-    rendered: impl IntoIterator<Item = (String, String)>,
-) -> HashMap<String, BTreeSet<String>> {
-    let mut expected: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for (key, index) in rendered {
-        expected.entry(key).or_default().insert(index);
+/// For single-column untemplated keys (`id_columns` empty), `_id` is already
+/// the encoded form of `key` (e.g. base64 for `bytea` while `key` is `\x...`),
+/// so comparing `key` alone preserves `KeyLookup`'s conversion.
+fn doc_id_for_lookup(found: &Rows, id: &str) -> String {
+    if found.id_columns.is_empty() {
+        String::new()
+    } else {
+        id.to_string()
     }
-    expected
+}
+/// Gather each `(key, doc_id)` pair's rendered indices and each `(key, index)`
+/// pair's rendered `_id`s.
+fn build_expected(rendered: impl IntoIterator<Item = (String, String, String)>) -> Expected {
+    let mut by_doc: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut by_index: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    for (key, doc_id, index) in rendered {
+        by_doc
+            .entry((key.clone(), doc_id.clone()))
+            .or_default()
+            .insert(index.clone());
+        if !doc_id.is_empty() {
+            by_index.entry((key, index)).or_default().insert(doc_id);
+        }
+    }
+    Expected { by_doc, by_index }
+}
+
+/// For a key that has at least one unmatched document in `index`, return a
+/// reason when a live row for that key also renders `index` with a `_id` that
+/// is absent from `matched_ids`. That pattern looks like a `_id` rendering
+/// difference rather than a stale row, so the key must not be deleted.
+fn unmatched_live_id_reason(
+    expected: &Expected,
+    matched_ids: &HashMap<String, BTreeSet<String>>,
+    key: &str,
+    index: &str,
+) -> Option<String> {
+    let live_ids = expected
+        .by_index
+        .get(&(key.to_string(), index.to_string()))?;
+    let matched = matched_ids.get(key);
+    let missing: Vec<&str> = live_ids
+        .iter()
+        .filter(|id| !matched.is_some_and(|m| m.contains(*id)))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "live row for key {key} renders {} in {index}, not present in target",
+        missing.join(", ")
+    ))
 }
 
 /// How the rows behind the documents of one table are found.
@@ -180,6 +239,29 @@ struct Rows {
     /// The column a row is looked up by.
     column: String,
     lookup: KeyLookup,
+    /// Columns read from PostgreSQL to render each row's `_id` (empty when
+    /// [`Identity::id_is_the_key`] is true and `key` is already `_id`).
+    id_columns: Vec<(String, u32)>,
+}
+
+/// Refuse a composite-key table when the single lookup column does not exist
+/// (for example `(tenant_id, item_id)` with no `id` column), naming the real
+/// primary key and the way out.
+fn check_composite_pk_column(
+    qualified: &str,
+    pk_columns: &[String],
+    lookup_column: &str,
+    has_column: bool,
+) -> Result<()> {
+    if pk_columns.len() > 1 && !has_column {
+        let pk = pk_columns.join(", ");
+        anyhow::bail!(
+            "{qualified} has composite primary key ({pk}) and no column {lookup_column}; \
+             reconcile pages by a single column. Delete rows through the parent table \
+             before removing a partition, or rebuild onto an alias with `pg2osync reindex`"
+        );
+    }
+    Ok(())
 }
 
 impl Rows {
@@ -207,17 +289,44 @@ impl Rows {
             (None, [one]) => one.clone(),
             _ => table.key_column.clone(),
         };
-        let oid = catalog
-            .iter()
-            .find(|c| c.name == column)
+        let found_col = catalog.iter().find(|c| c.name == column);
+        if !table.polled && columns.len() > 1 {
+            check_composite_pk_column(&table.qualified, &columns, &column, found_col.is_some())?;
+        }
+        let oid = found_col
             .with_context(|| format!("{} has no column {column}", table.qualified))?
             .type_oid;
         let lookup = keys::lookup_of(client, oid, table.polled).await?;
+        let id_is_key = template.is_none() && matches!(columns.as_slice(), [one] if one == &column);
+        let id_columns = if id_is_key {
+            Vec::new()
+        } else {
+            let names: Vec<String> = match &template {
+                Some(tmpl) => tmpl.columns().into_iter().map(str::to_string).collect(),
+                None => columns.clone(),
+            };
+            names
+                .iter()
+                .map(|name| {
+                    catalog
+                        .iter()
+                        .find(|col| col.name == *name)
+                        .map(|col| (col.name.clone(), col.type_oid))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "the id template names {name}, which {} does not have",
+                                table.qualified
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         Ok(Self {
             columns,
             template,
             column,
             lookup,
+            id_columns,
         })
     }
 
@@ -276,6 +385,7 @@ pub async fn table(
     table: &Table,
     delete: bool,
 ) -> Result<Vec<Report>> {
+    let rows = &Rows::of(client, table).await?;
     let (indices, columns) = match &table.target {
         IndexTarget::Static(name) => (vec![name.clone()], Vec::new()),
         IndexTarget::Template { template, .. } => {
@@ -291,7 +401,6 @@ pub async fn table(
         }
     };
     let columns = &columns;
-    let rows = &Rows::of(client, table).await?;
     walk_then_delete(
         indices,
         |index| async move {
@@ -336,6 +445,7 @@ async fn recheck_candidates(
     found: &Rows,
     columns: &[(String, u32)],
     candidates: Vec<Candidate>,
+    matched_ids: &HashMap<String, BTreeSet<String>>,
 ) -> Result<(Vec<Candidate>, usize)> {
     let mut still_doomed = Vec::new();
     let mut skipped = 0usize;
@@ -349,7 +459,13 @@ async fn recheck_candidates(
                 skipped += 1;
                 continue;
             }
-            match classify(&candidate.index, expected.get(&candidate.key)) {
+            match classify(
+                &candidate.index,
+                expected.by_doc.get(&(
+                    candidate.key.clone(),
+                    doc_id_for_lookup(found, &candidate.id),
+                )),
+            ) {
                 Verdict::Ok => {
                     tracing::info!(
                         target: "pg2osync::reconcile",
@@ -359,7 +475,24 @@ async fn recheck_candidates(
                     );
                     skipped += 1;
                 }
-                Verdict::Orphan | Verdict::Stray { .. } => still_doomed.push(candidate.clone()),
+                Verdict::Orphan | Verdict::Stray { .. } => {
+                    if let Some(why) = unmatched_live_id_reason(
+                        &expected,
+                        matched_ids,
+                        &candidate.key,
+                        &candidate.index,
+                    ) {
+                        tracing::warn!(
+                            target: "pg2osync::reconcile",
+                            "skipping {}/{}: {why}",
+                            candidate.index,
+                            candidate.id
+                        );
+                        skipped += 1;
+                        continue;
+                    }
+                    still_doomed.push(candidate.clone());
+                }
             }
         }
     }
@@ -481,6 +614,24 @@ async fn one_index_bounded(
         let asked: Vec<String> = asked.into_iter().cloned().collect();
         let (expected, refused) =
             expected_indices(client, table, rows, columns, &asked, &mut key_types).await?;
+        let mut matched_ids: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (entry, key) in page.iter().zip(keys.iter()) {
+            let Ok(key) = key else {
+                continue;
+            };
+            if refused.contains(key) {
+                continue;
+            }
+            let doc_id = doc_id_for_lookup(rows, &entry.id);
+            if !doc_id.is_empty()
+                && classify(
+                    &report.index,
+                    expected.by_doc.get(&(key.clone(), doc_id.clone())),
+                ) == Verdict::Ok
+            {
+                matched_ids.entry(key.clone()).or_default().insert(doc_id);
+            }
+        }
         let mut page_candidates = Vec::new();
         for (entry, key) in page.iter().zip(keys) {
             let key = match key {
@@ -495,12 +646,29 @@ async fn one_index_bounded(
                     continue;
                 }
             };
-            match classify(&report.index, expected.get(&key)) {
+            match classify(
+                &report.index,
+                expected
+                    .by_doc
+                    .get(&(key.clone(), doc_id_for_lookup(rows, &entry.id))),
+            ) {
                 Verdict::Ok => continue,
                 Verdict::Orphan => {
+                    if let Some(why) =
+                        unmatched_live_id_reason(&expected, &matched_ids, &key, &report.index)
+                    {
+                        report.record_mismatch(entry.id.clone(), why);
+                        continue;
+                    }
                     report.record_orphan(entry.id.clone(), entry.routing.clone());
                 }
                 Verdict::Stray { belongs_in } => {
+                    if let Some(why) =
+                        unmatched_live_id_reason(&expected, &matched_ids, &key, &report.index)
+                    {
+                        report.record_mismatch(entry.id.clone(), why);
+                        continue;
+                    }
                     report.record_stray(entry.id.clone(), entry.routing.clone(), belongs_in);
                 }
             }
@@ -518,7 +686,8 @@ async fn one_index_bounded(
             && !page_candidates.is_empty()
         {
             let (still_doomed, recheck_skipped) =
-                recheck_candidates(client, table, rows, columns, page_candidates).await?;
+                recheck_candidates(client, table, rows, columns, page_candidates, &matched_ids)
+                    .await?;
             **skipped_total += recheck_skipped;
             if !still_doomed.is_empty() {
                 let deletes = build_conditional_deletes(&still_doomed)?;
@@ -594,12 +763,16 @@ pub(crate) async fn template_columns(
         .collect()
 }
 
-/// The indices the rows of each key would be filed in.
-type Expected = HashMap<String, BTreeSet<String>>;
+/// The indices rendered by live rows for each `(key, doc_id)` pair, plus
+/// the rendered `_id`s belonging to each `(key, index)`.
+struct Expected {
+    by_doc: HashMap<(String, String), BTreeSet<String>>,
+    by_index: HashMap<(String, String), BTreeSet<String>>,
+}
 
-/// For each of these keys the source still has a row for, the indices the
-/// stream would file its rows in, and the keys that are no value of the
-/// column's type.
+/// For each of these keys the source still has a row for, the indices each
+/// `(key, doc_id)` pair would be filed in, and the keys that are no value of
+/// the column's type.
 async fn expected_indices(
     client: &tokio_postgres::Client,
     table: &Table,
@@ -628,7 +801,7 @@ async fn expected_indices(
             Err(e) => return Err(e),
         }
     }
-    Ok((by_key(rendered), refused))
+    Ok((build_expected(rendered), refused))
 }
 
 fn is_data_error(e: &anyhow::Error) -> bool {
@@ -637,8 +810,9 @@ fn is_data_error(e: &anyhow::Error) -> bool {
         .is_some_and(|code| code.code().starts_with("22"))
 }
 
-/// The rows of these keys, each under the key as it was asked for: a row's own
-/// text of it may be written another way, and would then look like no row.
+/// The rows of these keys, each under the key as it was asked for and the
+/// rendered `_id` of that exact row: matching by `(key, doc_id)` prevents a
+/// live row that shares `key` from masking a stale sibling document.
 async fn rows_of(
     client: &tokio_postgres::Client,
     table: &Table,
@@ -646,7 +820,7 @@ async fn rows_of(
     columns: &[(String, u32)],
     keys: &[String],
     key_types: &mut pg2osync_source::children::ColumnTypeCache,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, String)>> {
     let (schema, tbl_name) = crate::backfill::split_qualified(&table.qualified);
     let array_type = pg2osync_source::children::array_type_of(
         client,
@@ -673,14 +847,19 @@ async fn rows_of(
             row_filter.to_sql(&crate::backfill::pg_dialect_bare())
         ));
     }
-    let selected: String = columns
+    let idx_selected: String = columns
+        .iter()
+        .map(|(name, _)| format!(", {}", streamed_text(&quote_ident(name))))
+        .collect();
+    let id_selected: String = found
+        .id_columns
         .iter()
         .map(|(name, _)| format!(", {}", streamed_text(&quote_ident(name))))
         .collect();
     let tbl = qualify(&table.qualified);
     // the key column stays uncast, so that its index is used
     let sql = format!(
-        "SELECT pg2osync_asked.pg2osync_key{selected} \
+        "SELECT pg2osync_asked.pg2osync_key{idx_selected}{id_selected} \
            FROM unnest($1::text[]) AS pg2osync_asked(pg2osync_key) \
            JOIN {tbl} ON {tbl}.{key} = pg2osync_asked.pg2osync_key::{scalar} \
           WHERE true{filter}",
@@ -704,15 +883,40 @@ async fn rows_of(
     rows.iter()
         .map(|row| {
             let key: String = row.get(0);
-            let values: Vec<Option<String>> = (1..=columns.len()).map(|i| row.get(i)).collect();
+            let idx_end = 1 + columns.len();
+            let values: Vec<Option<String>> = (1..idx_end).map(|i| row.get(i)).collect();
             // a live row whose name cannot be rendered is the row the stream
             // halts on; deciding here where its document belongs would be
             // inventing a name, so the walk stops the same way
             let index = render_row(&table.target, columns, &values)
                 .map_err(|e| anyhow::anyhow!("{}: the row with key {key}: {e}", table.qualified))?;
-            Ok((key, index))
+            let doc_id = if found.id_columns.is_empty() {
+                String::new()
+            } else {
+                let id_values: Vec<Option<String>> = (idx_end..idx_end + found.id_columns.len())
+                    .map(|i| row.get(i))
+                    .collect();
+                render_id(found, &id_values).map_err(|e| {
+                    anyhow::anyhow!("{}: the row with key {key}: {e}", table.qualified)
+                })?
+            };
+            Ok((key, doc_id, index))
         })
         .collect()
+}
+
+/// Render a row's document `_id` from its raw text columns, matching the
+/// stream and initial load.
+fn render_id(found: &Rows, values: &[Option<String>]) -> Result<String> {
+    let doc = decode_row(&found.id_columns, values)?;
+    match &found.template {
+        Some(template) => template.render(&doc).map_err(|e| anyhow::anyhow!(e)),
+        None => {
+            let pk = keys::key_of(&found.columns, &doc)
+                .ok_or_else(|| anyhow::anyhow!("row is missing a primary key column"))?;
+            Ok(pg2osync_engine::mapping::pk_to_id(&pk))
+        }
+    }
 }
 
 /// The index one row renders, from its template columns as text.
@@ -762,6 +966,66 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn composite_pk_missing_lookup_column_is_refused() {
+        let pk = vec!["tenant_id".to_string(), "item_id".to_string()];
+        let missing = check_composite_pk_column("public.parents", &pk, "id", false)
+            .expect_err("missing lookup column on composite PK must name the key");
+        assert!(
+            missing.to_string().contains("tenant_id, item_id"),
+            "{missing}"
+        );
+        assert!(missing.to_string().contains("reindex"), "{missing}");
+
+        check_composite_pk_column("public.events", &pk, "tenant_id", true)
+            .expect("existing lookup column on composite PK is allowed");
+        check_composite_pk_column("public.single", &["id".to_string()], "id", false)
+            .expect("single-column PK keeps its existing error path");
+    }
+
+    #[test]
+    fn duplicate_key_compares_by_rendered_doc_id() {
+        let expected = build_expected([(
+            "1".into(),
+            "1:2026-02-10".into(),
+            "events-2026-02-10".into(),
+        )]);
+        // Deleted sibling in the same static or templated index is an Orphan,
+        // never Ok and never mislabelled as Stray belonging to the live sibling.
+        assert_eq!(
+            classify(
+                "events-2026-01-10",
+                expected.by_doc.get(&("1".into(), "1:2026-01-10".into()))
+            ),
+            Verdict::Orphan
+        );
+        assert_eq!(
+            classify(
+                "events-2026-02-10",
+                expected.by_doc.get(&("1".into(), "1:2026-02-10".into()))
+            ),
+            Verdict::Ok
+        );
+        // When a live row renders this index with a `_id` not present on the page,
+        // flag a rendering mismatch instead of deleting the other document.
+        let same_idx = build_expected([("1".into(), "1:2026-02-10".into(), "events".into())]);
+        let empty_matched = HashMap::new();
+        assert!(
+            unmatched_live_id_reason(&same_idx, &empty_matched, "1", "events").is_some(),
+            "missing rendered _id in same index must refuse delete"
+        );
+        let mut with_live = HashMap::new();
+        with_live.insert("1".into(), BTreeSet::from(["1:2026-02-10".into()]));
+        assert!(
+            unmatched_live_id_reason(&same_idx, &with_live, "1", "events").is_none(),
+            "stale sibling may be deleted when the live row's _id is present"
+        );
+        assert!(
+            unmatched_live_id_reason(&expected, &empty_matched, "1", "events-2026-01-10").is_none(),
+            "live row in another templated index must not block deleting the orphan"
+        );
+    }
+
+    #[test]
     fn keys_render_the_way_a_text_cast_does() {
         assert_eq!(render_key(&json!(42)), "42");
         assert_eq!(render_key(&json!("abc")), "abc", "no JSON quotes around it");
@@ -792,26 +1056,59 @@ mod tests {
     fn a_key_two_live_rows_share_is_at_home_in_both_their_indices() {
         // a composite real key with one declared key column: (acme, 1) and
         // (globex, 1) are two rows, two documents, one key
-        let expected = by_key([
-            ("1".to_string(), "events-acme".to_string()),
-            ("1".to_string(), "events-globex".to_string()),
-            ("2".to_string(), "events-acme".to_string()),
+        let expected = build_expected([
+            (
+                "1".to_string(),
+                "acme:1".to_string(),
+                "events-acme".to_string(),
+            ),
+            (
+                "1".to_string(),
+                "globex:1".to_string(),
+                "events-globex".to_string(),
+            ),
+            (
+                "2".to_string(),
+                "acme:2".to_string(),
+                "events-acme".to_string(),
+            ),
         ]);
-        assert_eq!(classify("events-acme", expected.get("1")), Verdict::Ok);
-        assert_eq!(classify("events-globex", expected.get("1")), Verdict::Ok);
         assert_eq!(
-            classify("events-globex", expected.get("2")),
+            classify(
+                "events-acme",
+                expected.by_doc.get(&("1".into(), "acme:1".into()))
+            ),
+            Verdict::Ok
+        );
+        assert_eq!(
+            classify(
+                "events-globex",
+                expected.by_doc.get(&("1".into(), "globex:1".into()))
+            ),
+            Verdict::Ok
+        );
+        assert_eq!(
+            classify(
+                "events-globex",
+                expected.by_doc.get(&("2".into(), "acme:2".into()))
+            ),
             Verdict::Stray {
                 belongs_in: "events-acme".into()
             }
         );
-        assert_eq!(classify("events-acme", expected.get("3")), Verdict::Orphan);
         assert_eq!(
-            classify("events-other", expected.get("1")),
-            Verdict::Stray {
-                belongs_in: "events-acme or events-globex".into()
-            },
-            "every index the key's rows render is named"
+            classify(
+                "events-acme",
+                expected.by_doc.get(&("3".into(), "acme:3".into()))
+            ),
+            Verdict::Orphan
+        );
+        assert_eq!(
+            classify(
+                "events-acme",
+                expected.by_doc.get(&("1".into(), "deleted:1".into()))
+            ),
+            Verdict::Orphan
         );
     }
 
