@@ -3880,6 +3880,11 @@ fn mysql_source(
 }
 
 #[cfg(test)]
+mod children_load_model;
+#[cfg(test)]
+mod halt_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::workspace::fixtures::{TempDir, config as config_toml};
