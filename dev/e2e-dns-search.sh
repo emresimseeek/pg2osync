@@ -98,7 +98,7 @@ while True:
     header = query[:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, bool(answer), 0, 0)
     server.sendto(header + query[12 : at + 5] + answer, client)
 ' "$source_name=$(address "$source")" "$target_name=$(address "$target")" >/dev/null
-until docker logs "$dns" 2>&1 | grep -q READY; do running "$dns"; sleep 1; done
+until docker logs "$dns" 2>&1 | grep READY > /dev/null ; do running "$dns"; sleep 1; done
 
 cat >"$work/pg2osync.toml" <<TOML
 [source]

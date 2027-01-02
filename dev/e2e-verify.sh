@@ -263,7 +263,7 @@ damage() {
   os POST "$ITEMS/_update/i9?routing=t0" '{"doc":{"v":-1}}'
   os PUT "$ITEMS/_doc/i8?routing=elsewhere" '{"id":"i8","tenant":"t2","v":8}'
   os PUT "$ITEMS/_doc/i999?routing=t0" '{"id":"i999","tenant":"t0","v":0}'
-  # past gc_deletes, or the removed documents cannot be written yet
+  # kept: OpenSearch/Quorix holds tombstones for gc_deletes (5s default) with no API to skip it
   sleep 6
 }
 damage
@@ -324,7 +324,7 @@ seen=0
 for _ in 1 2 3 4; do
   wait_for "another pass under load" passed_since "$seen"
   seen=$(vf verify.last_completed)
-  # the timestamp counts seconds
+  # kept: verify.last_completed reports integer seconds, so passed_since needs the clock to tick
   sleep 1
 done
 touch "$WORK/stop"

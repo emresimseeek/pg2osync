@@ -92,6 +92,21 @@ started() {
     "http://127.0.0.1:$((PORT_BASE + 31))/synced?timeout=1000" || true
   synced
 }
+slot_active() { [ "$(pg "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$1' AND active;")" = "1" ]; }
+ckpt_at() {
+  local pos
+  pos=$(curl -s "$OS/.pg2osync_meta/_doc/postgres-$1" | jqf "(d.get('_source') or {}).get('position','')")
+  [ -n "$pos" ] && [ "$(pg "SELECT pg_wal_lsn_diff('$pos'::pg_lsn, '$2'::pg_lsn) >= 0;")" = "t" ]
+}
+log_or_dead() { grep -q "$1" "$2" 2>/dev/null || ! sync_alive "$SYNC_PID"; }
+doc_status_is() { refresh; [ "$(os_status "$1" "$2")" = "$3" ]; }
+doc_len_is() { refresh; [ "$(os_len "$1" "$2" "$3")" = "$4" ]; }
+pg_count_gt() { [ "$(pg "SELECT count(*) FROM $1;")" -gt "$2" ] 2>/dev/null; }
+ada_renamed() {
+  refresh
+  [ "$(curl -s "$OS/e2e_through/_doc/1" | jqf "sorted(a['name'] for a in d['_source']['authors'])[0]")" = "ada lovelace" ] \
+    && [ "$(curl -s "$OS/e2e_through/_doc/2" | jqf "d['_source']['authors'][0]['name']")" = "ada lovelace" ]
+}
 stop_sync()  { sync_stop; }
 drop_own_slot() { pg "SELECT pg_drop_replication_slot('pg2osync_e2e') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e');" > /dev/null 2>&1 || true; }
 # Every probe section keeps its slot until the trap at exit, and the dev
@@ -189,7 +204,7 @@ cat > "$MAPPING" <<'JSON'
 JSON
 
 say "1. validate"
-if $BIN validate -c "$CONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$CONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate passes"
 else
   bad "validate failed"
@@ -382,7 +397,7 @@ pg "INSERT INTO profiles (id,customer_id,bio) VALUES (31,1,'kept'),(32,1,'extra'
 synced
 check "the lowest-keyed row stands" \
   "$(curl -s "$OS/e2e_customers/_doc/1" | jqf "d['_source']['profile']['bio']")" "kept"
-if tail -n +$((dup_lines + 1)) "$LOG" | grep -q "public.profiles"; then
+if tail -n +$((dup_lines + 1)) "$LOG" | grep "public.profiles" > /dev/null ; then
   ok "the run warns that a one-to-one child matched twice"
 else
   bad "a second matching row was embedded without a word"
@@ -544,7 +559,7 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$((PORT_BASE + 3
 check "an unreachable position times out" "$code" "408"
 
 say "12. crash recovery"
-sync_kill; sleep 1
+sync_kill
 pg "INSERT INTO users (id,name,email) VALUES (8,'eve-during-downtime','eve@test.io');" > /dev/null
 # two transactions on one id: the replay coalesces them into one batch, where
 # the re-insert has to land after the delete
@@ -630,7 +645,7 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 done_at_kill=$(progress_done)
-sync_kill; sleep 1
+sync_kill
 if [ "$done_at_kill" -ge 2 ]; then ok "progress recorded per range ($done_at_kill done)"; else bad "no per-range progress recorded (got '$done_at_kill')"; fi
 
 # the interesting part: the source moves while nothing is watching it, so the
@@ -645,7 +660,7 @@ sync_spawn "$RCONFIG"
 # holding it is still being read. The streamed change carries a higher position
 # than the copy did, so it has to win — the version is the only thing stopping
 # the stale copied row from landing on top of it.
-sleep 1
+wait_until 60 "resumed slot $RSLOT active" slot_active "$RSLOT" || true
 pg "UPDATE resume_probe SET v='changed-during-the-copy' WHERE id = 199000;" > /dev/null
 # And a row deleted while the copy is still running. The version cannot protect
 # this one on its own: a delete leaves a tombstone that lives for gc_deletes, and
@@ -653,6 +668,7 @@ pg "UPDATE resume_probe SET v='changed-during-the-copy' WHERE id = 199000;" > /d
 # row instead of offering it. This case only pins the ordering — the starvation
 # that breaks it cannot be staged from a shell script.
 pg "DELETE FROM resume_probe WHERE id = 198000;" > /dev/null
+resume_lsn=$(pg "SELECT pg_current_wal_lsn();")
 # one row fewer to wait for, now that the load itself is racing a delete
 src_rows=$((src_rows - 1))
 for _ in $(seq 1 180); do
@@ -669,8 +685,9 @@ fi
 check "a row deleted while down is gone" "$(os_status e2e_resume 100000)" "404"
 check "a row added while down arrived" "$(os_field e2e_resume 400001 v)" "added-while-down"
 check "a row updated while down is current" "$(os_field e2e_resume 77 v)" "updated-while-down"
-# no /synced endpoint on this config, so give the stream a moment to catch up
-sleep 3; refresh
+# no /synced endpoint on this config, so wait for the checkpoint to pass the concurrent changes
+wait_until 60 "resume checkpoint past concurrent changes" ckpt_at "$RSLOT" "$resume_lsn" || true
+refresh
 check "a row changed during the copy is not overwritten by it" \
   "$(os_field e2e_resume 199000 v)" "changed-during-the-copy"
 check "a row deleted during the copy is not resurrected by it" \
@@ -790,7 +807,7 @@ stop_sync
 
 # now quarantine: the same row is recorded and the pipeline carries on
 sync_spawn "$QCONFIG"
-sleep 5
+wait_until 60 "quarantine slot $QSLOT active" slot_active "$QSLOT" || true
 pg "INSERT INTO reject_probe VALUES (3, '300');" > /dev/null
 for _ in $(seq 1 30); do
   refresh
@@ -805,7 +822,7 @@ check "it is in the quarantine store instead" \
 # at least one, not exactly one: the store is keyed by document id, while the
 # counter counts arrivals — and a restart replays the row, so the same refusal
 # is legitimately filed again under at-least-once
-if curl -s http://127.0.0.1:$((PORT_BASE + 15))/metrics | grep -qE "^pg2osync_rejected_total\{source=\"[^\"]*\"\} [1-9]"; then
+if curl -s http://127.0.0.1:$((PORT_BASE + 15))/metrics | grep -E "^pg2osync_rejected_total\{source=\"[^\"]*\"\} [1-9]" > /dev/null ; then
   ok "pg2osync_rejected_total reports it"
 else
   bad "pg2osync_rejected_total did not move"
@@ -814,7 +831,7 @@ fi
 # listing is right either way: the assertion is about what rejects prints, not
 # about which word the target chose
 if $BIN rejects -c "$QCONFIG" 2>&1 \
-  | grep -qE "e2e_reject/2 at .*(mapper_parsing_exception|document_parsing_exception)"; then
+  | grep -E "e2e_reject/2 at .*(mapper_parsing_exception|document_parsing_exception)" > /dev/null ; then
   ok "rejects names the document, its position and why"
 else
   bad "rejects did not list the refused document"
@@ -824,7 +841,7 @@ fi
 refusal_code=0
 refusal=$($BIN rejects -c "$QCONFIG" --replay 2>&1) || refusal_code=$?
 echo "$refusal" >> "$LOG"
-if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep -q "was refreshed while this was checking"; then
+if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep "was refreshed while this was checking" > /dev/null ; then
   ok "rejects --replay refuses a live pipeline by its lease (exit $refusal_code)"
 else
   bad "rejects --replay did not refuse live pipeline (exit $refusal_code): $refusal"
@@ -835,7 +852,7 @@ stop_sync
 curl -s -XDELETE "$OS/e2e_reject" > /dev/null
 curl -s -XPUT "$OS/e2e_reject" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"amount":{"type":"text"}}}}' > /dev/null
-if $BIN rejects -c "$QCONFIG" --replay 2>&1 | grep -q "replayed 1, still refused 0"; then
+if $BIN rejects -c "$QCONFIG" --replay 2>&1 | grep "replayed 1, still refused 0" > /dev/null ; then
   ok "replay indexed the document the target now accepts"
 else
   bad "replay did not accept the document"
@@ -859,7 +876,7 @@ curl -s -XDELETE "$OS/e2e_reject_t-acme?ignore_unavailable=true" > /dev/null
 curl -s -XPUT "$OS/e2e_reject_t-acme" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"amount":{"type":"long"}}}}' > /dev/null
 sync_spawn "$QTCONFIG"
-sleep 5
+wait_until 60 "tenant quarantine slot $QSLOT active" slot_active "$QSLOT" || true
 pg "INSERT INTO reject_tenants VALUES (1, 'not-a-number', 'acme');" > /dev/null
 for _ in $(seq 1 30); do
   curl -s -XPOST "$OS/.pg2osync_rejects/_refresh" > /dev/null
@@ -884,7 +901,7 @@ say "15. re-snapshot one table on demand"
 # resume_probe is still here from section 12, streaming under $RCONFIG, with a
 # composite-key table beside it — so this exercises one table out of two.
 sync_spawn "$RCONFIG"
-sleep 4
+wait_until 60 "resnapshot slot $RSLOT active" slot_active "$RSLOT" || true
 # A document that went missing: no version at all, so a re-snapshot restores it.
 curl -s -XDELETE "$OS/e2e_resume/_doc/500" > /dev/null
 # And one whose value is wrong. Corrupting it by hand uses internal versioning,
@@ -894,7 +911,7 @@ curl -s -XDELETE "$OS/e2e_resume/_doc/500" > /dev/null
 curl -s -XPUT "$OS/e2e_resume/_doc/600" -H 'Content-Type: application/json' \
   -d '{"id":600,"v":"CORRUPT"}' > /dev/null
 pg "INSERT INTO resume_probe VALUES (500001,'moves-the-wal-on');" > /dev/null
-sleep 2
+wait_until 60 "wal marker 500001" doc_status_is e2e_resume 500001 200 || true
 refresh
 check "a document was removed from the index" "$(os_status e2e_resume 500)" "404"
 check "and another holds a wrong value" "$(os_field e2e_resume 600 v)" "CORRUPT"
@@ -922,7 +939,7 @@ curl -s -XDELETE "$OS/e2e_resume/_doc/701" > /dev/null
 # the hand deletion leaves a tombstone one version past the source, so the source
 # moves on before the re-snapshot can replace it
 pg "INSERT INTO resume_probe VALUES (500003,'moves-the-wal-on-again');" > /dev/null
-sleep 2
+wait_until 60 "wal marker 500003" doc_status_is e2e_resume 500003 200 || true
 refresh
 $BIN resnapshot -c "$RCONFIG" --table public.resume_probe --where "id = 700" >> "$LOG" 2>&1
 refresh
@@ -945,7 +962,6 @@ esac
 # be attributed with the pipeline stopped: while it streams the position advances
 # on its own from whatever else the database is doing.
 stop_sync
-sleep 1
 before=$($BIN status -c "$RCONFIG" | grep -o 'position=[^ ]*' | head -1)
 $BIN resnapshot -c "$RCONFIG" --table public.resume_probe >> "$LOG" 2>&1
 check "a re-snapshot does not move the checkpoint" \
@@ -1001,9 +1017,10 @@ pg "DROP PUBLICATION IF EXISTS ${WSLOT}_pub; CREATE PUBLICATION ${WSLOT}_pub FOR
 curl -s -XDELETE "$OS/e2e_conc" > /dev/null
 src_rows=$(pg "SELECT count(*) FROM resume_probe;")
 sync_spawn "$WCONFIG"
-sleep 1
+wait_until 60 "concurrency slot $WSLOT active" slot_active "$WSLOT" || true
 pg "UPDATE resume_probe SET v='changed-under-concurrency' WHERE id = 150000;" > /dev/null
 pg "DELETE FROM resume_probe WHERE id = 150001;" > /dev/null
+conc_lsn=$(pg "SELECT pg_current_wal_lsn();")
 src_rows=$((src_rows - 1))
 for _ in $(seq 1 180); do
   refresh
@@ -1011,7 +1028,8 @@ for _ in $(seq 1 180); do
   sleep 1
 done
 check "every row is indexed with four requests open" "$(os_count e2e_conc)" "$src_rows"
-sleep 3; refresh
+wait_until 60 "concurrency checkpoint past concurrent changes" ckpt_at "$WSLOT" "$conc_lsn" || true
+refresh
 check "a streamed change still outranks the copy" \
   "$(os_field e2e_conc 150000 v)" "changed-under-concurrency"
 check "a deleted row is not resurrected by a concurrent write" \
@@ -1019,7 +1037,6 @@ check "a deleted row is not resurrected by a concurrent write" \
 # The checkpoint may only pass what is durable, and with several requests open
 # that is the property most at risk. A restart that loses nothing proves it.
 stop_sync
-sleep 1
 pg "INSERT INTO resume_probe VALUES (900001,'after-the-restart');" > /dev/null
 sync_spawn "$WCONFIG"
 for _ in $(seq 1 60); do
@@ -1073,7 +1090,7 @@ done
 check "the table is synced before the rename" "$(os_count e2e_rename)" "1"
 pg "ALTER TABLE rename_probe RENAME TO renamed_probe;" > /dev/null
 pg "INSERT INTO renamed_probe VALUES (2,'after-rename');" > /dev/null
-sleep 4
+wait_until 30 "renamed_probe warning" log_or_dead "renamed_probe is in publication" "$LOG" || true
 # The process has to still be there. A panic in a worker thread takes it down
 # and the replay repeats it, so "is it alive" is the whole assertion.
 if sync_pid > /dev/null; then
@@ -1148,7 +1165,7 @@ for _ in $(seq 1 400); do
   fi
   sleep 0.05
 done
-sync_kill; sleep 1
+sync_kill
 if [ "$done_at_kill" -gt 0 ]; then
   if [ $((done_at_kill % 4)) = 0 ]; then
     ok "progress advances a wave at a time ($done_at_kill ranges, a multiple of 4)"
@@ -1369,7 +1386,7 @@ pg "DROP PUBLICATION IF EXISTS ${BSLOT}_pub; CREATE PUBLICATION ${BSLOT}_pub FOR
 curl -s -XDELETE "$OS/e2e_bid" > /dev/null
 : > /tmp/pg2osync-e2e-bid-$TAG.log
 sync_spawn "$BCONFIG" /tmp/pg2osync-e2e-bid-$TAG.log
-sleep 3
+wait_until 30 "REPLICA IDENTITY FULL warning" log_or_dead "REPLICA IDENTITY FULL" "/tmp/pg2osync-e2e-bid-$TAG.log" || true
 sync_stop
 if grep -q "REPLICA IDENTITY FULL" /tmp/pg2osync-e2e-bid-$TAG.log; then
   ok "a non-key id on a non-FULL table is refused with the ALTER to run"
@@ -1661,7 +1678,7 @@ else
   ok "validate refuses two sections on one index with neither a join nor ids"
 fi
 rm -f "${JCONFIG}.bad"
-if $BIN validate -c "$JCONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$JCONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts the join pair"
 else
   bad "validate refused the join pair"
@@ -1716,7 +1733,7 @@ check "a deleted parent is gone" "$(os_status e2e_shop customer-1)" "404"
 check "and so is the child it still had" "$(os_rstatus e2e_shop order-11 customer-1)" "404"
 check "the child that had moved to another parent is untouched" "$(os_rstatus e2e_shop order-10 customer-2)" "200"
 check "and so is the other parent" "$(os_status e2e_shop customer-2)" "200"
-if curl -s 127.0.0.1:$((PORT_BASE + 25))/metrics | grep -qE '^pg2osync_events_total\{source="[^"]*",type="join_cascade"\} [1-9]'; then
+if curl -s 127.0.0.1:$((PORT_BASE + 25))/metrics | grep -E '^pg2osync_events_total\{source="[^"]*",type="join_cascade"\} [1-9]' > /dev/null ; then
   ok "the cascade is counted"
 else
   bad "pg2osync_events_total{type=\"join_cascade\"} did not move"
@@ -1736,7 +1753,6 @@ fi
 # a row gone while nothing was watching: reconcile has to remove exactly that
 # child, routed to the shard that holds it
 stop_sync
-sleep 1
 pg "DELETE FROM jord WHERE id=12;" > /dev/null
 refresh
 out=$($BIN reconcile -c "$JCONFIG" --delete 2>&1)
@@ -1750,7 +1766,7 @@ check "leaving its sibling alone" "$(os_rstatus e2e_shop order-13 customer-2)" "
 # a TRUNCATE of one half of the pair clears that relation only: the join
 # field is what tells the halves apart, so the customers stay
 sync_spawn "$JCONFIG"
-sleep 3
+wait_until 60 "join slot $JSLOT active" slot_active "$JSLOT" || true
 pg "TRUNCATE jord;" > /dev/null
 for _ in $(seq 1 30); do refresh; [ "$(os_rstatus e2e_shop order-13 customer-2)" = "404" ] && break; sleep 1; done
 check "a TRUNCATE of the children clears every child" "$(os_rstatus e2e_shop order-13 customer-2)" "404"
@@ -1993,7 +2009,7 @@ if [ "$(grep -c 'not a usable index name' "$LOG" || true)" -gt "$halts_before" ]
 else
   bad "the pipeline accepted an index name the target could not have created"
 fi
-if grep "not a usable index name" "$LOG" | tail -1 | grep -q "ACME"; then
+if grep "not a usable index name" "$LOG" | tail -1 | grep "ACME" > /dev/null ; then
   ok "and the halt names the value it rendered"
 else
   bad "the halt did not say which value was refused"
@@ -2214,7 +2230,7 @@ pg "INSERT INTO events_log VALUES ('2024-01-01T00:00:00Z','login','alice'), ('20
 pg "DROP PUBLICATION IF EXISTS ${ASLOT}_pub; CREATE PUBLICATION ${ASLOT}_pub FOR TABLE events_log;" > /dev/null 2>&1
 curl -s -XDELETE "$OS/e2e_append?ignore_unavailable=true" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$ASLOT" > /dev/null
-if $BIN validate -c "$ACONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$ACONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a keyless table declared append_only"
 else
   bad "validate refused an append_only table with no primary key"
@@ -2340,7 +2356,7 @@ else
 fi
 : > /tmp/pg2osync-e2e-routing-$TAG.log
 sync_spawn "$RTCONFIG" /tmp/pg2osync-e2e-routing-$TAG.log
-sleep 3
+wait_until 30 "REPLICA IDENTITY FULL warning" log_or_dead "REPLICA IDENTITY FULL" "/tmp/pg2osync-e2e-routing-$TAG.log" || true
 sync_stop
 if grep -q "REPLICA IDENTITY FULL" /tmp/pg2osync-e2e-routing-$TAG.log; then
   ok "a non-key routing column on a non-FULL table is refused with the ALTER to run"
@@ -2348,7 +2364,7 @@ else
   bad "the pipeline started despite a routing it could not derive on a delete"
 fi
 pg "ALTER TABLE tenanted REPLICA IDENTITY FULL;" > /dev/null 2>&1
-if $BIN validate -c "$RTCONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$RTCONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a routing column"
 else
   bad "validate refused a routing column"
@@ -2404,7 +2420,6 @@ else
   ok "reconcile finds no orphan in a routed index"
 fi
 stop_sync
-sleep 1
 pg "DELETE FROM tenanted WHERE id=2;" > /dev/null
 refresh
 out=$($BIN reconcile -c "$RTCONFIG" --delete 2>&1)
@@ -2416,7 +2431,7 @@ check "and removed it under its own routing" "$(os_rstatus e2e_routing 2 globex)
 
 # a TRUNCATE is index-wide, so routing has nothing to do with it
 sync_spawn "$RTCONFIG"
-sleep 3
+wait_until 60 "routing slot $RTSLOT active" slot_active "$RTSLOT" || true
 pg "TRUNCATE tenanted;" > /dev/null
 for _ in $(seq 1 30); do refresh; [ "$(os_count e2e_routing)" = "0" ] && break; sleep 1; done
 check "a TRUNCATE clears the index whatever the documents were routed by" "$(os_count e2e_routing)" "0"
@@ -3028,16 +3043,19 @@ check "the embedded element is the child row, not the junction row" \
 check "the junction is on the default replica identity" \
   "$(pg "SELECT relreplident FROM pg_class WHERE relname='book_author';")" "d"
 pg "INSERT INTO book_author VALUES (2,9);" > /dev/null
-sleep 2; refresh
+wait_until 30 "junction INSERT on book 2" doc_len_is e2e_through 2 authors 2 || true
+refresh
 check "a junction INSERT adds the author to the book" "$(os_len e2e_through 2 authors)" "2"
 pg "DELETE FROM book_author WHERE book_id=2 AND author_id=9;" > /dev/null
-sleep 2; refresh
+wait_until 30 "junction DELETE on book 2" doc_len_is e2e_through 2 authors 1 || true
+refresh
 check "a junction DELETE takes them away again" "$(os_len e2e_through 2 authors)" "1"
 
 # The other half: a changed CHILD row names no parent at all, so the junction is
 # asked which parents it belongs to — and every one of them is rewritten.
 pg "UPDATE authors SET name='ada lovelace' WHERE id=7;" > /dev/null
-sleep 3; refresh
+wait_until 30 "renamed author on both books" ada_renamed || true
+refresh
 check "a renamed author reaches their first book" \
   "$(curl -s "$OS/e2e_through/_doc/1" | jqf "sorted(a['name'] for a in d['_source']['authors'])[0]")" \
   "ada lovelace"
@@ -3051,7 +3069,8 @@ before_reads=$(pg "SELECT COALESCE(sum(calls),0) FROM pg_stat_statements
                      AND query NOT LIKE '%pg_stat_statements%';" 2>/dev/null || echo 0)
 pg "INSERT INTO authors SELECT 100 + g, 'writer ' || g FROM generate_series(1, 40) g;
     INSERT INTO book_author SELECT 3, 100 + g FROM generate_series(1, 40) g;" > /dev/null
-sleep 4; refresh
+wait_until 30 "40 junction rows on book 3" doc_len_is e2e_through 3 authors 40 || true
+refresh
 check "one transaction of 40 junction rows lands whole" "$(os_len e2e_through 3 authors)" "40"
 after_reads=$(pg "SELECT COALESCE(sum(calls),0) FROM pg_stat_statements
                   WHERE query LIKE '%FROM \"public\".\"authors\"%'
@@ -3125,7 +3144,7 @@ case "$out" in
 esac
 
 sync_spawn "$RACONFIG"
-sleep 3
+wait_until 60 "require_alias slot $XSLOT active" slot_active "$XSLOT" || true
 pg "INSERT INTO reindex_probe VALUES (5,'through-the-alias');" > /dev/null
 for _ in $(seq 1 60); do
   refresh
@@ -3150,7 +3169,7 @@ esac
 # an index and not an alias never becomes one — so it halts rather than retries
 halts_before=$(grep -c "must go through one" "$LOG" || true)
 sync_spawn "${RACONFIG}.raw"
-sleep 3
+wait_until 60 "require_alias raw slot $XSLOT active" slot_active "$XSLOT" || true
 pg "INSERT INTO reindex_probe VALUES (6,'past-the-alias');" > /dev/null
 for _ in $(seq 1 30); do
   [ "$(grep -c 'must go through one' "$LOG" || true)" -gt "$halts_before" ] && break
@@ -3310,7 +3329,7 @@ RLSLOT=pg2osync_e2e_reload
 RLLOG=/tmp/pg2osync-e2e-reload-$TAG.log
 : > "$RLLOG"
 drop_idle_probe_slots
-rl_metric() { curl -s 127.0.0.1:$((PORT_BASE + 36))/metrics | grep -v '^#' | grep -E "$1" | awk '{print $2}' | head -1; }
+rl_metric() { curl -s 127.0.0.1:$((PORT_BASE + 36))/metrics | awk -v pat="$1" '!/^#/ && $0 ~ pat && !found { print $2; found=1 }'; }
 rl_write_config() {
   cat > "$RLCONFIG" <<TOML
 [source]
@@ -3624,7 +3643,7 @@ rm -f "${AGCONFIG}.bad"
 # FULL: the warning has to name the ALTER before anything goes stale
 : > "$AGLOG"
 sync_spawn "$AGCONFIG" "$AGLOG"
-sleep 3
+wait_until 30 "REPLICA IDENTITY FULL warning" log_or_dead "ALTER TABLE public.agg_deal REPLICA IDENTITY FULL" "$AGLOG" || true
 sync_stop
 if grep -q "ALTER TABLE public.agg_deal REPLICA IDENTITY FULL" "$AGLOG"; then
   ok "an aggregated table without FULL is warned about, with the ALTER to run"
@@ -3773,7 +3792,7 @@ else
   ok "validate refuses an element parent without fan_out"
 fi
 rm -f "${ECONFIG}.bad"
-if $BIN validate -c "$ECONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$ECONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a fanned section whose elements are the parents"
 else
   bad "validate refused the element-parent pair"
@@ -3888,7 +3907,7 @@ else
   bad "validate accepted flatten without single: $out"
 fi
 rm -f "${FLCONFIG}.bad"
-if $BIN validate -c "$FLCONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$FLCONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts the flattened child"
 else
   bad "validate refused the flattened child"
@@ -3950,7 +3969,7 @@ ADCONFIG=$(mktemp /tmp/pg2osync-e2e-addtable.XXXXXX)
 ADSLOT=pg2osync_e2e_addtable
 ADLOG=/tmp/pg2osync-e2e-addtable-$TAG.log
 : > "$ADLOG"
-ad_metric() { curl -s 127.0.0.1:$((PORT_BASE + 41))/metrics | grep -v '^#' | grep -E "$1" | awk '{print $2}' | head -1; }
+ad_metric() { curl -s 127.0.0.1:$((PORT_BASE + 41))/metrics | awk -v pat="$1" '!/^#/ && $0 ~ pat && !found { print $2; found=1 }'; }
 ad_write_config() {
   cat > "$ADCONFIG" <<TOML
 [source]
@@ -4018,13 +4037,14 @@ ad_reconnects_before=$(ad_metric '^pg2osync_reconnects_total\{')
 # after the load has finished, so some of them land in every phase there is:
 # before the ALTER, between the ALTER and the filter swap, and during the load.
 rm -f "/tmp/pg2osync-e2e-addstop-$TAG"
+ad_before=$(pg "SELECT count(*) FROM add_late;")
 ( id=100000
   while [ ! -f "/tmp/pg2osync-e2e-addstop-$TAG" ]; do
     pg "INSERT INTO add_late VALUES ($id, 'during-$id');" > /dev/null 2>&1
     id=$((id + 1))
   done ) &
 AD_WRITER=$!
-sleep 1
+wait_until 30 "add_late writer started" pg_count_gt add_late "$ad_before" || true
 
 ad_write_config '
 [sync.late]
@@ -4040,8 +4060,9 @@ if grep -q "public.add_late is synced" "$ADLOG"; then
 else
   bad "the table never joined: $(grep -i 'sync.late' "$ADLOG" | tail -3)"
 fi
-# keep writing for a moment past the load, so the stream half is exercised too
-sleep 2
+# keep writing past the load, so the stream half is exercised too
+ad_at_sync=$(pg "SELECT count(*) FROM add_late;")
+wait_until 30 "add_late writer past load" pg_count_gt add_late "$ad_at_sync" || true
 touch "/tmp/pg2osync-e2e-addstop-$TAG"
 wait "$AD_WRITER" 2> /dev/null || true
 
@@ -5139,7 +5160,10 @@ sl_during=""
 for _ in $(seq 1 60); do
   sl_during=$(curl -s -w '\n%{http_code}' "http://127.0.0.1:$SLAPI/synced?timeout=100" 2>/dev/null || true)
   sl_code=$(tail -n1 <<< "$sl_during")
-  [ "$sl_code" = "408" ] && break
+  sl_body=$(sed '$d' <<< "$sl_during")
+  # Startup begins with blocking=true and an empty table list until the slot is ready;
+  # wait past that window so this captures the active initial load response.
+  [ "$sl_code" = "408" ] && grep -q '"loading"' <<< "$sl_body" && break
   [ "$sl_code" = "200" ] && break
   sleep 0.1
 done

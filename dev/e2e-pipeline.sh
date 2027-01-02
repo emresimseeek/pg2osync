@@ -7,6 +7,9 @@
 # report failures that are not real. Every spawn records its pid here, and
 # every stop signals only those pids.
 
+# Under `set -o pipefail`, never pipe into `grep -q` or `head -1`: they close
+# the pipe on the first match, giving the writer SIGPIPE and turning a hit into
+# a failed pipeline. Redirect `grep` to `/dev/null` or drain with `awk` instead.
 SYNC_PIDS=""
 SYNC_PID=""
 LIVE_SYNCS=""
@@ -56,6 +59,19 @@ sync_wait_gone() {
     waited=$((waited + 1))
   done
   return 0
+}
+
+# wait_until <seconds> <what> <command...>: polls every 0.2s until the command
+# succeeds, failing the run with a clear message if the limit passes.
+wait_until() {
+  local limit=$1 what=$2 i
+  shift 2
+  for i in $(seq 1 $((limit * 5))); do
+    if "$@"; then return 0; fi
+    sleep 0.2
+  done
+  bad "timed out after ${limit}s waiting for $what"
+  return 1
 }
 
 # Reaping a killed child is also what keeps bash from printing its own

@@ -122,6 +122,22 @@ synced() {
   [ "${answer##* }" = 200 ] || bad "/synced did not answer 200: $answer"
   refresh
 }
+mysql_streaming() {
+  [ "$(my "SELECT count(*) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%';")" -ge 1 ] 2>/dev/null
+}
+mysql_binlog_pos() {
+  local line
+  line=$(my "SHOW BINARY LOG STATUS;" 2>/dev/null)
+  [ -n "$line" ] || line=$(my "SHOW MASTER STATUS;" 2>/dev/null)
+  awk '{print $1":"$2}' <<< "$line"
+}
+mysql_ckpt_at() {
+  local pos
+  pos=$(curl -s "$OS/.pg2osync_meta/_doc/mysql-$1" | jqf "(d.get('_source') or {}).get('position','')")
+  # Strip any `;gtid=...` suffix before comparing file:offset coordinates.
+  [ -n "$pos" ] && python3 -c "import sys; a,b=sys.argv[1].split(';')[0].split(':'),sys.argv[2].split(';')[0].split(':'); sys.exit(0 if (a[0],int(a[1]))>=(b[0],int(b[1])) else 1)" "$pos" "$2" 2>/dev/null
+}
+my_count_gt() { [ "$(my "SELECT count(*) FROM $1;")" -gt "$2" ] 2>/dev/null; }
 
 start_sync() { sync_spawn "$CONFIG"; }
 stop_sync()  { sync_stop; }
@@ -179,7 +195,7 @@ curl -s -XDELETE "$OS/e2e_mysql_users,.pg2osync_meta?ignore_unavailable=true" > 
 ok "seeded 3 rows, indices cleared"
 
 say "1. validate"
-if $BIN validate -c "$CONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$CONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate passes"
 else
   bad "validate failed"
@@ -303,7 +319,7 @@ my "ALTER TABLE shop_users DROP COLUMN drift_probe;"
 
 say "9. crash recovery resumes from the binlog position"
 loads_before=$(grep -c 'rows from sourcedb' "$LOG")
-sync_kill; sleep 1
+sync_kill
 my "INSERT INTO shop_users (id,name,email) VALUES (5,'eve-during-downtime','eve@test.io');"
 start_sync
 await_field e2e_mysql_users 5 name eve-during-downtime
@@ -318,7 +334,7 @@ say "9b. a DDL replayed after a crash does not wedge the stream"
 # checkpoint, reached the same event and failed again, so nothing after it was
 # replicated. Running the whole DDL while the process is down is what makes
 # that replay certain rather than a race against the checkpoint interval.
-sync_kill; sleep 1
+sync_kill
 my "ALTER TABLE shop_users ADD COLUMN drift_probe varchar(32);"
 my "INSERT INTO shop_users (id,name,email,drift_probe) VALUES (92,'old-shape','o@test.io','gone');"
 my "DELETE FROM shop_users WHERE id=92;"
@@ -418,7 +434,7 @@ for _ in $(seq 1 120); do
   sleep 0.2
 done
 cursor_at_kill=$(cursor_len)
-sync_kill; sleep 1
+sync_kill
 if [ "$cursor_at_kill" -ge 1 ]; then
   ok "progress recorded per chunk, as a key"
 else
@@ -437,7 +453,7 @@ sync_spawn "$RCONFIG"
 # holding it is still being read. The streamed change carries a higher binlog
 # position than the chunk did, so it has to win — the version is the only thing
 # stopping the stale copied row from landing on top of it.
-sleep 1
+wait_until 60 "resumed binlog dump active" mysql_streaming || true
 my "UPDATE resume_probe SET v='changed-during-the-load' WHERE id = 131000;"
 # And a row deleted while the load is still running. The version cannot protect
 # this one on its own: a delete leaves a tombstone that lives for gc_deletes, and
@@ -445,6 +461,7 @@ my "UPDATE resume_probe SET v='changed-during-the-load' WHERE id = 131000;"
 # row instead of offering it. This case only pins the ordering — the starvation
 # that breaks it cannot be staged from a shell script.
 my "DELETE FROM resume_probe WHERE id = 130000;"
+resume_pos=$(mysql_binlog_pos)
 # one row fewer to wait for, now that the load itself is racing a delete
 src_rows=$((src_rows - 1))
 await_count e2e_mysql_resume "$src_rows"
@@ -456,9 +473,9 @@ else
 fi
 await_count e2e_mysql_composite "$composite_rows"
 check "a composite key loads completely" "$(os_count e2e_mysql_composite)" "$composite_rows"
-# no /synced endpoint on this config, and the row count matching only proves the
-# changes it counts have landed — the rest of the stream needs a moment
-sleep 3; refresh
+# no /synced endpoint on this config, so wait for the checkpoint to pass the concurrent changes
+wait_until 60 "resume checkpoint past concurrent changes" mysql_ckpt_at "$RSID" "$resume_pos" || true
+refresh
 check "a row deleted while down is gone" "$(os_status e2e_mysql_resume 100000)" "404"
 check "a row added while down arrived" "$(os_field e2e_mysql_resume 400001 v)" "added-while-down"
 check "a row updated while down is current" "$(os_field e2e_mysql_resume 77 v)" "updated-while-down"
@@ -499,7 +516,7 @@ check "no table is skipped as already loaded" \
   "$(grep -c "sourcedb.resume_probe is marked loaded in the manifest; skipping" "$LOG" || true)" "$skips_before"
 gap_warnings=$(grep "WARN.*last checkpointed by 1.x" "$LOG" || true)
 if [ "$(grep -c . <<< "$gap_warnings")" -gt "$gap_warnings_before" ] \
-  && tail -n 1 <<< "$gap_warnings" | grep -qF "pg2osync reindex --table sourcedb.resume_probe"; then
+  && tail -n 1 <<< "$gap_warnings" | grep -F "pg2osync reindex --table sourcedb.resume_probe" > /dev/null ; then
   ok "the upgrade warns that deletes since 1.x are not in its load, and names the rebuild"
 else
   bad "the upgrade did not warn of the deletes its load cannot see"
@@ -677,7 +694,6 @@ check "no load progress left behind" \
 # Attributable only with the pipeline stopped: while it streams the position
 # advances on its own from whatever else the server is doing.
 stop_sync
-sleep 1
 before=$($BIN status -c "$RCONFIG" | grep -o 'position=[^ ]*' | head -1)
 $BIN resnapshot -c "$RCONFIG" --table sourcedb.resume_probe >> "$LOG" 2>&1
 check "a re-snapshot does not move the checkpoint" \
@@ -834,14 +850,13 @@ check "past parentless rows, a re-attached child is back" "$(os_len e2e_mysql_ki
 # the same projected schema builds the load's and the re-fetch's select list, so
 # a change to the excluded column may not leak it into the array
 my "UPDATE kid_item SET internal_notes = 'still secret' WHERE id = 10;"
-sleep 3; refresh
+# Wait for a later binlog event (the profile delete) so strict binlog order
+# proves the UPDATE above has already been processed without sleeping.
+my "DELETE FROM kid_profile WHERE id = 30;"
+await_jq e2e_mysql_kid 1 "d['_source']['profile']" "None"
 check "the excluded child column stays out on the stream" \
   "$(curl -s "$OS/e2e_mysql_kid/_doc/1" | jqf "'internal_notes' in ((d.get('_source') or {}).get('items') or [{}])[0]")" \
   "False"
-
-# a one-to-one child that goes away leaves the field present and null
-my "DELETE FROM kid_profile WHERE id = 30;"
-await_jq e2e_mysql_kid 1 "d['_source']['profile']" "None"
 check "a deleted one-to-one child becomes null" \
   "$(curl -s "$OS/e2e_mysql_kid/_doc/1" | jqf "d['_source']['profile']")" "None"
 check "the field is still there" "$(os_has e2e_mysql_kid 1 profile)" "True"
@@ -852,7 +867,7 @@ my "INSERT INTO kid_profile VALUES (31,1,'kept'),(32,1,'extra');"
 await_jq e2e_mysql_kid 1 "(d['_source']['profile'] or {}).get('bio')" "kept"
 check "the lowest-keyed row stands" \
   "$(curl -s "$OS/e2e_mysql_kid/_doc/1" | jqf "(d['_source']['profile'] or {}).get('bio')")" "kept"
-if tail -n +$((dup_lines + 1)) "$LOG" | grep -q "sourcedb.kid_profile"; then
+if tail -n +$((dup_lines + 1)) "$LOG" | grep "sourcedb.kid_profile" > /dev/null ; then
   ok "the run warns that a one-to-one child matched twice"
 else
   bad "a second matching row was embedded without a word"
@@ -964,7 +979,7 @@ TOML
     check "it converged on the server's own position" \
       "$position" "$(my "SELECT @@global.gtid_binlog_pos;")"
   fi
-  stop_sync; sleep 1
+  stop_sync
   # And it resumes from it, without losing what happened while it was down
   my "INSERT INTO gtid_probe VALUES (3,'while-down');"
   sync_spawn "$GCONFIG"
@@ -1147,7 +1162,7 @@ if [ "$(grep -c 'not a usable index name' "$LOG" || true)" -gt "$halts_before" ]
 else
   bad "the pipeline accepted an index name the target could not have created"
 fi
-if grep "not a usable index name" "$LOG" | tail -1 | grep -q "ACME"; then
+if grep "not a usable index name" "$LOG" | tail -1 | grep "ACME" > /dev/null ; then
   ok "and the halt names the value it rendered"
 else
   bad "the halt did not say which value was refused"
@@ -1265,7 +1280,7 @@ my "CREATE TABLE events_log(\`at\` datetime, kind varchar(20), payload text);"
 my "INSERT INTO events_log VALUES ('2024-01-01 00:00:00','login','alice'), ('2024-01-01 00:00:01','logout','alice'), ('2024-01-01 00:00:00','login','alice');"
 curl -s -XDELETE "$OS/e2e_mysql_append?ignore_unavailable=true" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$ASID" > /dev/null
-if $BIN validate -c "$ACONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$ACONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a keyless table declared append_only"
 else
   bad "validate refused an append_only table with no primary key"
@@ -1341,7 +1356,7 @@ curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$RTSID" > /dev/null
 # no routing at all.
 curl -s -XPUT "$OS/e2e_mysql_routing" -H 'Content-Type: application/json' \
   -d '{"settings":{"number_of_shards":3}}' > /dev/null
-if $BIN validate -c "$RTCONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$RTCONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a routing column"
 else
   bad "validate refused a routing column"
@@ -1594,7 +1609,7 @@ RLCONFIG=$(mktemp /tmp/pg2osync-mysql-reload.XXXXXX)
 RLSID=990011
 RLLOG=/tmp/pg2osync-mysql-e2e-reload-$TAG.log
 : > "$RLLOG"
-rl_metric() { curl -s 127.0.0.1:$((PORT_BASE + 24))/metrics | grep -v '^#' | grep -E "$1" | awk '{print $2}' | head -1; }
+rl_metric() { curl -s 127.0.0.1:$((PORT_BASE + 24))/metrics | awk -v pat="$1" '!/^#/ && $0 ~ pat && !found { print $2; found=1 }'; }
 rl_write_config() {
   cat > "$RLCONFIG" <<TOML
 [source]
@@ -1921,7 +1936,7 @@ my "INSERT INTO enotes VALUES (1,'first'),(2,'second'),(3,'third');"
 my "INSERT INTO elinks VALUES (9,'1, 2');"
 curl -s -XDELETE "$OS/e2e_mysql_element?ignore_unavailable=true" > /dev/null
 curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$ELSID" > /dev/null
-if $BIN validate -c "$ELCONFIG" 2>&1 | grep -q "all checks passed"; then
+if $BIN validate -c "$ELCONFIG" 2>&1 | grep "all checks passed" > /dev/null ; then
   ok "validate accepts a fanned section whose elements are the parents"
 else
   bad "validate refused the element-parent pair"
@@ -2054,7 +2069,7 @@ ADCONFIG=$(mktemp /tmp/pg2osync-mysql-addtable.XXXXXX)
 ADSID=990013
 ADLOG=/tmp/pg2osync-mysql-e2e-addtable-$TAG.log
 : > "$ADLOG"
-ad_metric() { curl -s 127.0.0.1:$((PORT_BASE + 28))/metrics | grep -v '^#' | grep -E "$1" | awk '{print $2}' | head -1; }
+ad_metric() { curl -s 127.0.0.1:$((PORT_BASE + 28))/metrics | awk -v pat="$1" '!/^#/ && $0 ~ pat && !found { print $2; found=1 }'; }
 ad_write_config() {
   cat > "$ADCONFIG" <<TOML
 [source]
@@ -2109,13 +2124,14 @@ ad_reconnects_before=$(ad_metric '^pg2osync_reconnects_total\{')
 # The ordering proof: writes run continuously from before the SIGHUP until
 # after the load has finished, so some of them land in every phase there is.
 rm -f "/tmp/pg2osync-mysql-addstop-$TAG"
+ad_before=$(my "SELECT count(*) FROM add_late;")
 ( id=100000
   while [ ! -f "/tmp/pg2osync-mysql-addstop-$TAG" ]; do
     my "INSERT INTO add_late VALUES ($id, 'during-$id');" > /dev/null 2>&1
     id=$((id + 1))
   done ) &
 AD_WRITER=$!
-sleep 1
+wait_until 30 "add_late writer started" my_count_gt add_late "$ad_before" || true
 
 ad_write_config '
 [sync.late]
@@ -2131,8 +2147,9 @@ if grep -q "sourcedb.add_late is synced" "$ADLOG"; then
 else
   bad "the table never joined: $(grep -i 'sync.late' "$ADLOG" | tail -3)"
 fi
-# keep writing for a moment past the load, so the stream half is exercised too
-sleep 2
+# keep writing past the load, so the stream half is exercised too
+ad_at_sync=$(my "SELECT count(*) FROM add_late;")
+wait_until 30 "add_late writer past load" my_count_gt add_late "$ad_at_sync" || true
 touch "/tmp/pg2osync-mysql-addstop-$TAG"
 wait "$AD_WRITER" 2> /dev/null || true
 
@@ -2288,7 +2305,7 @@ check "it wrote nothing" "$(os_field e2e_mysql_users 1 name)" "indexed-by-1x"
 # one behind.
 refusal=$($BIN reindex -c "$CONFIG" --table sourcedb.shop_users --alias e2e_mysql_users_live 2>&1 || true)
 echo "$refusal" >> "$LOG"
-if echo "$refusal" | grep -qF 'start `pg2osync run` first'; then
+if echo "$refusal" | grep -F 'start `pg2osync run` first' > /dev/null ; then
   ok "a rebuild with only the 1.x checkpoint is refused the same way"
 else
   bad "a rebuild with only the 1.x checkpoint was not refused ($refusal)"
@@ -2673,7 +2690,7 @@ check "MySQL bad row is quarantined" \
 refusal_code=0
 refusal=$($BIN rejects -c "$RPCONFIG" --replay 2>&1) || refusal_code=$?
 echo "$refusal" >> "$LOG"
-if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep -q "was refreshed while this was checking"; then
+if [ "$refusal_code" -ne 0 ] && echo "$refusal" | grep "was refreshed while this was checking" > /dev/null ; then
   ok "MySQL rejects --replay refuses a live pipeline by its lease (exit $refusal_code)"
 else
   bad "MySQL rejects --replay did not refuse live pipeline (exit $refusal_code): $refusal"
@@ -2682,7 +2699,7 @@ stop_sync
 curl -s -XDELETE "$OS/e2e_mysql_replay" > /dev/null
 curl -s -XPUT "$OS/e2e_mysql_replay" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"amount":{"type":"text"}}}}' > /dev/null
-if out=$($BIN rejects -c "$RPCONFIG" --replay 2>&1) && echo "$out" | grep -q "replayed 1, still refused 0"; then
+if out=$($BIN rejects -c "$RPCONFIG" --replay 2>&1) && echo "$out" | grep "replayed 1, still refused 0" > /dev/null ; then
   ok "MySQL rejects --replay indexed the current row"
 else
   bad "MySQL rejects --replay failed: $out"
@@ -2916,7 +2933,7 @@ TOML
     local found=0
     for _ in $(seq 1 60); do
       refresh
-      if curl -sf "$OS/e2e_mysql_vis/_doc/1" 2>/dev/null | grep -q '"found":true'; then
+      if curl -sf "$OS/e2e_mysql_vis/_doc/1" 2>/dev/null | grep '"found":true' > /dev/null ; then
         found=1; break
       fi
       sleep 0.5
@@ -2962,7 +2979,7 @@ TOML
     local landed=0
     for _ in $(seq 1 60); do
       refresh
-      if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep -q "$note"; then
+      if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep "$note" > /dev/null ; then
         landed=1; break
       fi
       sleep 0.2
@@ -3016,7 +3033,7 @@ TOML
       local sp_ok=0
       for _ in $(seq 1 60); do
         refresh
-        if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep -q "sp-kept-2"; then
+        if curl -s "$OS/e2e_mysql_vis/_doc/1" | grep "sp-kept-2" > /dev/null ; then
           sp_ok=1; break
         fi
         sleep 0.2
