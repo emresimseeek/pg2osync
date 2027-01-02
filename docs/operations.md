@@ -366,9 +366,18 @@ running it again finishes the job.
 Reporting is the default because a wrong `primary_key` would otherwise empty an
 index, and that is not a recoverable mistake.
 
-Run it when the pipeline is caught up. A row inserted seconds ago and not yet
+Run it when the pipeline is caught up. A row changed seconds ago and not yet
 indexed looks exactly like an orphan, so a reconcile mid-load will name rows
-that are simply on their way.
+that are simply on their way. Before scanning each index (and again before
+re-checking `--delete` candidates), `reconcile` refreshes it so writes already
+acknowledged by the stream are visible and carry current `_seq_no` and
+`_primary_term` values. A missing, closed, or failing index stops `reconcile`;
+an authorization refusal (`401`/`403`) prints a warning and continues in report
+mode, and refuses in `--delete` mode. With `--delete`, only documents actually
+deleted by the target are counted as removed; any `409` conflict after the scan
+is reported separately and exits non-zero so you know to run it again. In
+report mode beside an active replication slot, `reconcile` warns if the
+checkpoint is behind `pg_current_wal_lsn()` (or cannot be read).
 
 It is the tool for three situations: poll mode, which cannot see a hard delete
 at all; after an incident where the index and the database might have diverged;

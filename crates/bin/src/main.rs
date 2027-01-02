@@ -1032,6 +1032,76 @@ fn setup_sql(cfg: config::AppConfig) -> Result<()> {
     Ok(())
 }
 
+async fn stream_lag_notice(
+    client: &tokio_postgres::Client,
+    sink: &std::sync::Arc<dyn pg2osync_core::sink::Sink>,
+    cfg: &config::AppConfig,
+) -> Option<String> {
+    if cfg.source.mode == "poll" {
+        return None;
+    }
+    let active: bool = match client
+        .query_opt(
+            "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+            &[&cfg.source.slot_name],
+        )
+        .await
+    {
+        Ok(Some(row)) => row.get(0),
+        Ok(None) => false,
+        Err(e) => {
+            return Some(format!(
+                "could not check whether slot {} is active ({e}); if a pipeline is running, \
+                 in-flight deletes may appear as orphans",
+                cfg.source.slot_name
+            ));
+        }
+    };
+    if !active {
+        return None;
+    }
+    let current_wal: String = match client
+        .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(e) => {
+            return Some(format!(
+                "stream {} is active, but pg_current_wal_lsn() failed ({e}); in-flight deletes \
+                 may appear as orphans",
+                cfg.source.slot_name
+            ));
+        }
+    };
+    let ckpt_pos = match sink.read_checkpoint(&cfg.stream_id()).await {
+        Ok(ckpt) => ckpt.map(|c| c.position),
+        Err(e) => {
+            return Some(format!(
+                "stream {} is active, but the checkpoint could not be read ({e}); in-flight \
+                 deletes may appear as orphans",
+                cfg.source.slot_name
+            ));
+        }
+    };
+    let caught_up = match (
+        ckpt_pos.as_deref().and_then(|p| p.parse::<Lsn>().ok()),
+        current_wal.parse::<Lsn>().ok(),
+    ) {
+        (Some(have), Some(want)) => have >= want,
+        _ => false,
+    };
+    if caught_up {
+        None
+    } else {
+        Some(format!(
+            "stream {} is active and checkpoint ({}) is behind PostgreSQL WAL ({current_wal}); \
+             deletes committed in PostgreSQL may still be in flight and appear as orphans",
+            cfg.source.slot_name,
+            ckpt_pos.as_deref().unwrap_or("none")
+        ))
+    }
+}
+
 /// Compare every configured index against its table.
 ///
 /// Run it when the pipeline is caught up: a document whose row was inserted
@@ -1047,8 +1117,18 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
     let key_columns = run::key_columns_for(&cfg, &client).await?;
     run::resolve_catalog_pks(&mut cfg, &key_columns)?;
 
+    let initial_lag_notice = if !delete {
+        stream_lag_notice(&client, &sink, &cfg).await
+    } else {
+        None
+    };
+    if let Some(notice) = &initial_lag_notice {
+        println!("warning: {notice}");
+    }
+
     let shared = cfg.shared_indexes();
     let mut total_orphans = 0usize;
+    let mut total_conflicts = 0usize;
     let mut total_mismatched = 0usize;
     for (key, table) in &cfg.sync {
         // reconcile pages an index by one key column, and a fanned table has
@@ -1113,32 +1193,87 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
         if templated && reports.is_empty() {
             println!("{}: no index matches", spec.target.pattern());
         }
-        let verb = if delete { "removed" } else { "found" };
         for report in &reports {
             total_orphans += report.orphaned_count + report.stray_count;
+            total_conflicts += report.conflicts;
             total_mismatched += report.mismatched_count;
             if templated && report.scanned == 0 {
                 // the template claims it, so it is shown; nothing in it can be
                 // wrong, and an index is never removed by reconcile
                 println!("{}: empty, left as it is", report.index);
+                if let Some(warning) = &report.refresh_warning {
+                    println!("  warning: {warning}");
+                }
                 continue;
             }
-            let stray = if templated {
-                format!(
-                    ", {} {verb} whose row belongs in another index",
-                    report.stray_count
-                )
+            if delete {
+                if !templated
+                    && report.removed_count == report.orphaned_count
+                    && report.stray_count == 0
+                {
+                    println!(
+                        "{}: {} document(s) scanned, {} removed with no row in {}",
+                        report.index, report.scanned, report.removed_count, spec.qualified
+                    );
+                } else if templated
+                    && report.removed_count == report.orphaned_count + report.stray_count
+                {
+                    println!(
+                        "{}: {} document(s) scanned, {} removed with no row in {}, {} removed \
+                         whose row belongs in another index",
+                        report.index,
+                        report.scanned,
+                        report.orphaned_count,
+                        spec.qualified,
+                        report.stray_count
+                    );
+                } else {
+                    let stray_found = if templated {
+                        format!(
+                            ", {} whose row belongs in another index",
+                            report.stray_count
+                        )
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{}: {} document(s) scanned, {} removed ({} found with no row in \
+                         {}{stray_found})",
+                        report.index,
+                        report.scanned,
+                        report.removed_count,
+                        report.orphaned_count,
+                        spec.qualified
+                    );
+                }
             } else {
-                String::new()
-            };
-            println!(
-                "{}: {} document(s) scanned, {} {verb} with no row in {}{stray}",
-                report.index, report.scanned, report.orphaned_count, spec.qualified
-            );
+                let stray = if templated {
+                    format!(
+                        ", {} found whose row belongs in another index",
+                        report.stray_count
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{}: {} document(s) scanned, {} found with no row in {}{stray}",
+                    report.index, report.scanned, report.orphaned_count, spec.qualified
+                );
+            }
+            if let Some(warning) = &report.refresh_warning {
+                println!("  warning: {warning}");
+            }
             if report.skipped > 0 {
                 println!(
-                    "  {} skipped because the row or document changed after the scan",
+                    "  {} skipped because the row changed in the source before delete",
                     report.skipped
+                );
+            }
+            if report.conflicts > 0 {
+                println!(
+                    "  {} skipped because the document changed on the target after the scan \
+                     (409 conflict); re-run reconcile --delete",
+                    report.conflicts
                 );
             }
             if report.unjudged_count > 0 {
@@ -1178,7 +1313,18 @@ async fn reconcile_cmd(cfg: config::AppConfig, delete: bool) -> Result<()> {
         }
     }
     if total_orphans > 0 && !delete {
+        if initial_lag_notice.is_none()
+            && let Some(notice) = stream_lag_notice(&client, &sink, &cfg).await
+        {
+            println!("\nwarning: {notice}");
+        }
         println!("\nRe-run with --delete to remove them.");
+    }
+    if total_conflicts > 0 {
+        bail!(
+            "{total_conflicts} document(s) changed on the target after the scan (409 conflict) \
+             and were not deleted; re-run reconcile --delete"
+        );
     }
     if total_mismatched > 0 {
         bail!(
