@@ -417,10 +417,17 @@ say "8. checkpoint and WAL safety"
 checkpoint=$(curl -s "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e" | jqf "d['_source']")
 echo "    $checkpoint"
 check "checkpoint source" "$(curl -s "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e" | jqf "d['_source']['source']")" "postgres"
-ckpt_lsn=$(curl -s "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e" | jqf "d['_source']['position']")
 # Acknowledging past the checkpoint would let PostgreSQL recycle WAL for rows
 # that are not indexed yet, which is exactly what loses data on crash-restart.
-behind=$(pg "SELECT pg_wal_lsn_diff('$ckpt_lsn'::pg_lsn, confirmed_flush_lsn) >= 0 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e';")
+# The pipeline runs on and may write a checkpoint and acknowledge it between two
+# reads, so the slot is read between two reads of the same checkpoint.
+ckpt_position() { curl -s "$OS/.pg2osync_meta/_doc/postgres-pg2osync_e2e" | jqf "d['_source']['position']"; }
+behind="the checkpoint changed between all reads"
+for _ in $(seq 1 20); do
+  ckpt_lsn=$(ckpt_position)
+  acked=$(pg "SELECT pg_wal_lsn_diff('$ckpt_lsn'::pg_lsn, confirmed_flush_lsn) >= 0 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e';")
+  [ "$(ckpt_position)" = "$ckpt_lsn" ] && { behind=$acked; break; }
+done
 check "slot never acked past the checkpoint" "$behind" "t"
 
 say "9. metrics endpoint"
@@ -2302,11 +2309,6 @@ curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$RTSLOT" > /dev/null
 # no routing at all.
 curl -s -XPUT "$OS/e2e_routing" -H 'Content-Type: application/json' \
   -d '{"settings":{"number_of_shards":3}}' > /dev/null
-if $BIN validate -c "$RTCONFIG" 2>&1 | grep -q "all checks passed"; then
-  ok "validate accepts a routing column"
-else
-  bad "validate refused a routing column"
-fi
 # a join child is already routed to its parent; a second owner of the shard
 # has to be refused where it can still be fixed
 printf '[sync.tenanted.join]\nfield = "rel"\nname = "doc"\n' | cat "$RTCONFIG" - > "${RTCONFIG}.bad"
@@ -2318,7 +2320,13 @@ else
 fi
 rm -f "${RTCONFIG}.bad"
 # the routing column is not the key, so a delete carries it only under FULL:
-# the pipeline refuses to start rather than strand documents on their shards
+# validate and run both refuse to start rather than strand documents on their shards
+out=$($BIN validate -c "$RTCONFIG" 2>&1 || true)
+if grep -q "REPLICA IDENTITY FULL" <<< "$out"; then
+  ok "validate refuses a non-key routing column on a non-FULL table"
+else
+  bad "validate accepted a routing it could not derive on a delete: $out"
+fi
 : > /tmp/pg2osync-e2e-routing-$TAG.log
 sync_spawn "$RTCONFIG" /tmp/pg2osync-e2e-routing-$TAG.log
 sleep 3
@@ -2329,6 +2337,11 @@ else
   bad "the pipeline started despite a routing it could not derive on a delete"
 fi
 pg "ALTER TABLE tenanted REPLICA IDENTITY FULL;" > /dev/null 2>&1
+if $BIN validate -c "$RTCONFIG" 2>&1 | grep -q "all checks passed"; then
+  ok "validate accepts a routing column"
+else
+  bad "validate refused a routing column"
+fi
 
 sync_spawn "$RTCONFIG"
 for _ in $(seq 1 60); do
@@ -4676,6 +4689,150 @@ if PG2OSYNC_BIN=$BIN OS_URL=$OS TARGET_FLAVOR=$TARGET_FLAVOR PG_CONTAINER=$PG_CO
 else
   FAIL=$((FAIL + 1))
 fi
+
+say "partitioned embedded child replica identity (#361)"
+PARTCFG=$(mktemp /tmp/pg2osync-e2e-part.XXXXXX)
+PARTLOG=${LOG%.log}-part.log
+pg "DROP PUBLICATION IF EXISTS pg2osync_e2e_part_pub;
+    SELECT pg_drop_replication_slot('pg2osync_e2e_part') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e_part');
+    DROP TABLE IF EXISTS part_children, part_parents CASCADE;
+    CREATE TABLE part_parents (id bigint PRIMARY KEY, name text);
+    CREATE TABLE part_children (id bigint, part int, parent_id bigint, note text, PRIMARY KEY (id, part)) PARTITION BY RANGE (part);
+    CREATE TABLE part_children_1 PARTITION OF part_children FOR VALUES FROM (0) TO (10);
+    CREATE TABLE part_children_2 PARTITION OF part_children FOR VALUES FROM (10) TO (20);
+    ALTER TABLE part_children REPLICA IDENTITY FULL;
+    INSERT INTO part_parents VALUES (1, 'p1'), (2, 'p2');
+    INSERT INTO part_children VALUES (1, 5, 1, 'initial');" > /dev/null
+curl -s -XDELETE "$OS/e2e_part_parents?ignore_unavailable=true" > /dev/null
+cat > "$PARTCFG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "pg2osync_e2e_part"
+publication = "pg2osync_e2e_part_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 46))"
+
+[api]
+enabled = true
+bind = "127.0.0.1:$((PORT_BASE + 47))"
+
+[sync.part_parents]
+table = "public.part_parents"
+index = "e2e_part_parents"
+
+[[sync.part_parents.children]]
+table = "public.part_children"
+field = "children"
+foreign_key = "parent_id"
+TOML
+part_refusal=$($BIN validate -c "$PARTCFG" 2>&1 || true)
+case "$part_refusal" in
+  *"ALTER TABLE public.part_children_1 REPLICA IDENTITY FULL;"*"ALTER TABLE public.part_children_2 REPLICA IDENTITY FULL;"*)
+    ok "validate refuses default leaf partitions with one ALTER block" ;;
+  *) bad "validate did not list both default leaf partitions: $part_refusal" ;;
+esac
+pg "ALTER TABLE part_children_1 REPLICA IDENTITY FULL; ALTER TABLE part_children_2 REPLICA IDENTITY FULL;" > /dev/null
+part_ok=$($BIN validate -c "$PARTCFG" 2>&1 || true)
+case "$part_ok" in
+  *"replication connection accepted (IDENTIFY_SYSTEM)"*"all checks passed"*)
+    ok "validate passes with FULL leaves and checks replication connection (#363)" ;;
+  *) bad "validate failed after setting leaves FULL: $part_ok" ;;
+esac
+# #363: a role without REPLICATION passes SQL connect and report_privileges
+# once the publication and slot exist, so only the replication handshake
+# (IDENTIFY_SYSTEM) catches it.
+$BIN bootstrap -c "$PARTCFG" > /dev/null
+pg "DROP ROLE IF EXISTS e2e_no_repl; CREATE ROLE e2e_no_repl WITH LOGIN NOREPLICATION PASSWORD 'pw';
+    GRANT CONNECT ON DATABASE sourcedb TO e2e_no_repl;
+    GRANT USAGE ON SCHEMA public TO e2e_no_repl;
+    GRANT SELECT ON part_parents, part_children, part_children_1, part_children_2 TO e2e_no_repl;" > /dev/null
+repl_out=$(PG2OSYNC_SOURCE_URL="postgres://e2e_no_repl:pw@localhost:$PG_PORT/sourcedb" $BIN validate -c "$PARTCFG" 2>&1 || true)
+pg "DROP ROLE IF EXISTS e2e_no_repl;" > /dev/null 2>&1 || true
+case "$repl_out" in
+  *"replication connection check failed"*|*"must be superuser or replication role"*)
+    ok "validate refuses a role that cannot open a replication connection (#363)" ;;
+  *) bad "validate did not catch missing replication permission: $repl_out" ;;
+esac
+# Run the partitioned embedded child pipeline and move a child between parents.
+rm -f "$PARTLOG"
+sync_spawn "$PARTCFG" "$PARTLOG"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_len e2e_part_parents 1 children)" = "1" ] && break
+  sync_alive "$SYNC_PID" || break
+  sleep 1
+done
+check "partitioned child loaded under parent 1" "$(os_len e2e_part_parents 1 children)" "1"
+pg "UPDATE part_children SET parent_id = 2 WHERE id = 1 AND part = 5;" > /dev/null
+for _ in $(seq 1 30); do
+  refresh
+  [ "$(os_len e2e_part_parents 1 children)" = "0" ] && [ "$(os_len e2e_part_parents 2 children)" = "1" ] && break
+  sync_alive "$SYNC_PID" || break
+  sleep 1
+done
+check "moved partitioned child left parent 1" "$(os_len e2e_part_parents 1 children)" "0"
+check "moved partitioned child arrived on parent 2" "$(os_len e2e_part_parents 2 children)" "1"
+# A new DEFAULT leaf partition added while streaming must halt before applying.
+pg "CREATE TABLE part_children_3 PARTITION OF part_children FOR VALUES FROM (20) TO (30);
+    INSERT INTO part_children VALUES (2, 25, 1, 'new-leaf');" > /dev/null
+for _ in $(seq 1 30); do
+  sync_alive "$SYNC_PID" || break
+  sleep 1
+done
+if sync_alive "$SYNC_PID"; then
+  bad "pipeline kept running after change in new DEFAULT leaf partition"
+  stop_sync
+else
+  part_log=$(cat "$PARTLOG" 2>/dev/null || true)
+  case "$part_log" in
+    *"part_children_3"*|*"partition"*) ok "pipeline halted on new DEFAULT leaf partition" ;;
+    *) bad "pipeline halted without mentioning partition: $(printf '%s' "$part_log" | tail -n 10)" ;;
+  esac
+fi
+pg "DROP PUBLICATION IF EXISTS pg2osync_e2e_part_pub;
+    SELECT pg_drop_replication_slot('pg2osync_e2e_part') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='pg2osync_e2e_part');
+    DROP TABLE IF EXISTS part_children, part_parents CASCADE;" > /dev/null 2>&1 || true
+curl -s -XDELETE "$OS/e2e_part_parents?ignore_unavailable=true" > /dev/null
+rm -f "$PARTCFG"
+
+say "form feed in a loaded text"
+FFCONFIG=$(mktemp /tmp/pg2osync-ff.XXXXXX)
+FFSLOT="pg2osync_e2e_ff_$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
+cat > "$FFCONFIG" <<TOML
+[source]
+url_env = "PG2OSYNC_SOURCE_URL"
+slot_name = "$FFSLOT"
+publication = "${FFSLOT}_pub"
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[sync.ff_probe]
+table = "public.ff_probe"
+index = "e2e_ff"
+TOML
+pg "SELECT pg_drop_replication_slot('$FFSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$FFSLOT');" > /dev/null 2>&1 || true
+pg "DROP PUBLICATION IF EXISTS ${FFSLOT}_pub; DROP TABLE IF EXISTS ff_probe; CREATE TABLE ff_probe(id int PRIMARY KEY, body text); INSERT INTO ff_probe VALUES (1, E'page one\\fpage two');" > /dev/null 2>&1
+curl -s -XDELETE "$OS/e2e_ff?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/postgres-$FFSLOT?ignore_unavailable=true" > /dev/null
+sync_spawn "$FFCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_ff)" = "1" ] && break
+  sleep 0.5
+done
+stop_sync
+check "loaded form feed is preserved" \
+  "$(curl -s "$OS/e2e_ff/_doc/1" | jqf "repr(d.get('_source',{}).get('body',''))")" \
+  "'page one\\x0cpage two'"
+pg "SELECT pg_drop_replication_slot('$FFSLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$FFSLOT'); DROP PUBLICATION IF EXISTS ${FFSLOT}_pub; DROP TABLE IF EXISTS ff_probe;" > /dev/null 2>&1 || true
+rm -f "$FFCONFIG"
 
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]

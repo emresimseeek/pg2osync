@@ -1225,9 +1225,12 @@ fn unescape_copy(field: &String) -> Option<Vec<u8>> {
             continue;
         }
         match chars.next() {
+            Some('b') => out.push(0x08),
+            Some('f') => out.push(0x0C),
             Some('t') => out.push(b'\t'),
             Some('n') => out.push(b'\n'),
             Some('r') => out.push(b'\r'),
+            Some('v') => out.push(0x0B),
             Some('\\') => out.push(b'\\'),
             Some(other) => {
                 let mut buf = [0u8; 4];
@@ -1490,6 +1493,18 @@ mod tests {
         assert_eq!(fields, vec!["1\\tx", "a\\nb", "\\N"]);
         assert_eq!(unescape_copy(&fields[0]), Some(b"1\tx".to_vec()));
         assert_eq!(unescape_copy(&fields[2]), None);
+    }
+
+    #[test]
+    fn copy_unescapes_backspace_form_feed_and_vertical_tab() {
+        let fields = split_copy_line("page one\\fpage two\ta\\vb\tc\\bd\t\\\\f");
+        assert_eq!(
+            unescape_copy(&fields[0]),
+            Some(b"page one\x0cpage two".to_vec())
+        );
+        assert_eq!(unescape_copy(&fields[1]), Some(b"a\x0bb".to_vec()));
+        assert_eq!(unescape_copy(&fields[2]), Some(b"c\x08d".to_vec()));
+        assert_eq!(unescape_copy(&fields[3]), Some(b"\\f".to_vec()));
     }
 
     fn child(field: &str, table: &str, fk: &str, parent_key: &str) -> ChildSpec {

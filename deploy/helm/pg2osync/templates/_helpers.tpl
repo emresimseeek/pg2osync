@@ -148,7 +148,7 @@ sslrootcert = {{ toJson $targetCaPath }}
 {{ end }}
 {{- end }}
 {{- range $key, $table := (index $tree "sync") }}
-[sync.{{ $key }}]
+[sync.{{ include "pg2osync.tomlKey" $key }}]
 {{- range $k, $v := $table }}
 {{- if and (ne $k "transform") (not (kindIs "invalid" $v)) }}
 {{ include "pg2osync.tomlKey" $k }} = {{ include "pg2osync.tomlValue" $v }}
@@ -156,7 +156,7 @@ sslrootcert = {{ toJson $targetCaPath }}
 {{- end }}
 {{- with $table.transform }}
 
-[sync.{{ $key }}.transform]
+[sync.{{ include "pg2osync.tomlKey" $key }}.transform]
 {{- range $col, $op := . }}
 {{ include "pg2osync.tomlKey" $col }} = {{ include "pg2osync.tomlValue" $op }}
 {{- end }}
@@ -188,6 +188,9 @@ and a rollout, never one without the other.
 {{- fail "config and configs are both set: a process reads one file or one directory, not both. Move the tables under `config` into an entry of `configs`, or leave `config.sync` empty" }}
 {{- end }}
 {{- range $name, $tree := .Values.configs }}
+{{- if not (regexMatch "^[A-Za-z0-9_-]+$" $name) }}
+{{- fail (printf "configs key %q must match ^[A-Za-z0-9_-]+$ so it is a valid ConfigMap key and source name" $name) }}
+{{- end }}
 {{ $name }}.toml: |
   {{- include "pg2osync.configTree" (dict "tree" $tree "targetCaPath" $targetCaPath) | trim | nindent 2 }}
 {{- end }}

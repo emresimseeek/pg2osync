@@ -323,6 +323,9 @@ pub async fn run_for(
     } else if cfg.source.mode != "poll" {
         let client = crate::connect_pg(cfg, source_url).await?;
         pg2osync_source::catalog::check_slot_follows(&client, &cfg.source.slot_name).await?;
+        let one = run::only_section(cfg, key);
+        run::key_columns_for(&one, &client).await?;
+        run::check_derived_identity_requirements(&one, &client).await?;
     }
     let specs: Vec<IndexSpec> = run::index_specs(cfg)?
         .into_iter()

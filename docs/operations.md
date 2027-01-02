@@ -669,6 +669,16 @@ pg2osync drop-slot -c pg2osync.toml
 pg2osync run -c pg2osync.toml
 ```
 
+On a partitioned table, `ALTER TABLE ... REPLICA IDENTITY FULL` changes neither
+existing partitions nor partitions created or attached later. Run the `ALTER
+TABLE` lines printed by the refusal for every leaf partition, and keep new
+partitions aligned either by running `ALTER TABLE <partition> REPLICA IDENTITY
+FULL;` in the job that creates them or by installing the event trigger in
+[PostgreSQL source: Partitioned tables](sources/postgresql.md#partitioned-tables).
+When a partition with an insufficient identity appears while streaming, the
+pipeline halts before applying its change rather than leaving stale documents in
+the target.
+
 The start finds the slot missing, reads the tables again into a new
 generation and removes the documents no row owns.
 
