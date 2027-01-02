@@ -239,7 +239,7 @@ impl<'a> Reader<'a> {
 
     fn tuple(&mut self) -> Result<Tuple, ParseError> {
         let ncols = self.u16()?;
-        let mut cols = Vec::with_capacity(ncols as usize);
+        let mut cols = Vec::with_capacity((ncols as usize).min(self.remaining()));
         for _ in 0..ncols {
             match self.u8()? {
                 b'n' => cols.push(TupleValue::Null),
@@ -269,7 +269,7 @@ impl<'a> Reader<'a> {
             _ => return Err(ParseError::UnknownMessage(b'R')),
         };
         let ncols = self.u16()?;
-        let mut columns = Vec::with_capacity(ncols as usize);
+        let mut columns = Vec::with_capacity((ncols as usize).min(self.remaining() / 10));
         for _ in 0..ncols {
             let flag = self.u8()?;
             let cname = self.string()?;
@@ -382,7 +382,7 @@ pub fn parse(msg: &[u8]) -> Result<Message, ParseError> {
         b'T' => {
             let nrels = r.u32()?;
             let flags = r.u8()?;
-            let mut rel_ids = Vec::with_capacity(nrels as usize);
+            let mut rel_ids = Vec::with_capacity((nrels as usize).min(r.remaining() / 4));
             for _ in 0..nrels {
                 rel_ids.push(r.u32()?);
             }
@@ -637,5 +637,13 @@ mod tests {
             parse(&trailing),
             Err(ParseError::TrailingBytes(1))
         ));
+    }
+
+    #[test]
+    fn truncated_truncate_with_huge_nrels_errors_without_oom() {
+        let mut m = vec![b'T'];
+        m.extend_from_slice(&u32::MAX.to_be_bytes());
+        m.push(0);
+        assert!(matches!(parse(&m), Err(ParseError::UnexpectedEnd)));
     }
 }

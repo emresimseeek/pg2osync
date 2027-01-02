@@ -30,6 +30,10 @@ const LITERAL_NULL: u8 = 0x00;
 const LITERAL_TRUE: u8 = 0x01;
 const LITERAL_FALSE: u8 = 0x02;
 
+/// Maximum container nesting depth, matching `serde_json`'s default limit and
+/// stopping self-referencing offsets in corrupt binary JSON from overflowing the stack.
+const MAX_JSON_DEPTH: usize = 128;
+
 /// Decode one binary JSON document.
 ///
 /// `None` for anything malformed: a column that cannot be decoded is worth
@@ -39,16 +43,23 @@ pub fn decode(doc: &[u8]) -> Option<Value> {
     if doc.is_empty() {
         return Some(Value::Null);
     }
-    decode_value(doc[0], &doc[1..])
+    // Every decoded value occupies at least one byte in a valid document; a
+    // budget equal to `doc.len()` stops branching offset DAGs from hanging.
+    let mut budget = doc.len();
+    decode_value(doc[0], &doc[1..], 0, &mut budget)
 }
 
 /// Decode a value of `type_code` whose bytes begin at `data`.
-fn decode_value(type_code: u8, data: &[u8]) -> Option<Value> {
+fn decode_value(type_code: u8, data: &[u8], depth: usize, budget: &mut usize) -> Option<Value> {
+    if depth > MAX_JSON_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     match type_code {
-        SMALL_OBJECT => decode_object(data, false),
-        LARGE_OBJECT => decode_object(data, true),
-        SMALL_ARRAY => decode_array(data, false),
-        LARGE_ARRAY => decode_array(data, true),
+        SMALL_OBJECT => decode_object(data, false, depth, budget),
+        LARGE_OBJECT => decode_object(data, true, depth, budget),
+        SMALL_ARRAY => decode_array(data, false, depth, budget),
+        LARGE_ARRAY => decode_array(data, true, depth, budget),
         LITERAL => literal(*data.first()?),
         INT16 => Some(Value::from(i16::from_le_bytes(head(data)?))),
         UINT16 => Some(Value::from(u16::from_le_bytes(head(data)?))),
@@ -112,52 +123,118 @@ fn field(data: &[u8], at: usize, large: bool) -> Option<usize> {
     }
 }
 
-fn decode_object(body: &[u8], large: bool) -> Option<Value> {
-    let width = if large { 4 } else { 2 };
+fn decode_object(body: &[u8], large: bool, depth: usize, budget: &mut usize) -> Option<Value> {
+    let width: usize = if large { 4 } else { 2 };
     // a key entry is an offset plus a length, and the length is two bytes wide
     // whatever the container is: a key cannot exceed what uint16 can say
     let key_entry = width + 2;
     let value_entry = width + 1;
     let count = field(body, 0, large)?;
+    let header_bytes = width.checked_mul(2)?;
+    let avail = body.len().checked_sub(header_bytes)?;
+    if count > avail / (key_entry + value_entry) {
+        return None;
+    }
+    let min_offset = header_bytes.checked_add(count.checked_mul(key_entry + value_entry)?)?;
     let mut map = Map::with_capacity(count);
     for i in 0..count {
-        let key_at = width * 2 + i * key_entry;
+        let key_at = header_bytes + i * key_entry;
         let key_offset = field(body, key_at, large)?;
         let key_len = u16::from_le_bytes(head(body.get(key_at + width..)?)?) as usize;
-        let key = String::from_utf8_lossy(body.get(key_offset..key_offset + key_len)?).into_owned();
+        let key_end = key_offset.checked_add(key_len)?;
+        if key_offset < min_offset {
+            return None;
+        }
+        let key = String::from_utf8_lossy(body.get(key_offset..key_end)?).into_owned();
 
-        let value_at = width * 2 + count * key_entry + i * value_entry;
-        map.insert(key, entry_value(body, value_at, large)?);
+        let value_at = header_bytes + count * key_entry + i * value_entry;
+        map.insert(
+            key,
+            entry_value(body, value_at, large, min_offset, depth + 1, budget)?,
+        );
     }
     Some(Value::Object(map))
 }
 
-fn decode_array(body: &[u8], large: bool) -> Option<Value> {
-    let width = if large { 4 } else { 2 };
+fn decode_array(body: &[u8], large: bool, depth: usize, budget: &mut usize) -> Option<Value> {
+    let width: usize = if large { 4 } else { 2 };
+    let header_bytes = width.checked_mul(2)?;
     let count = field(body, 0, large)?;
+    let avail = body.len().checked_sub(header_bytes)?;
+    if count > avail / (width + 1) {
+        return None;
+    }
+    let min_offset = header_bytes.checked_add(count.checked_mul(width + 1)?)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push(entry_value(body, width * 2 + i * (width + 1), large)?);
+        out.push(entry_value(
+            body,
+            header_bytes + i * (width + 1),
+            large,
+            min_offset,
+            depth + 1,
+            budget,
+        )?);
     }
     Some(Value::Array(out))
 }
 
 /// Resolve one value entry: small values live in the entry itself, larger ones
 /// are an offset into the container.
-fn entry_value(body: &[u8], at: usize, large: bool) -> Option<Value> {
+fn entry_value(
+    body: &[u8],
+    at: usize,
+    large: bool,
+    min_offset: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Value> {
     let type_code = *body.get(at)?;
     let inline = body.get(at + 1..)?;
     match type_code {
-        LITERAL => literal(*inline.first()?),
-        INT16 => Some(Value::from(i16::from_le_bytes(head(inline)?))),
-        UINT16 => Some(Value::from(u16::from_le_bytes(head(inline)?))),
+        LITERAL => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            literal(*inline.first()?)
+        }
+        INT16 => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            Some(Value::from(i16::from_le_bytes(head(inline)?)))
+        }
+        UINT16 => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            Some(Value::from(u16::from_le_bytes(head(inline)?)))
+        }
         // an entry in a large container is four bytes wide, so these fit; in a
         // small container they do not, and the entry holds an offset instead
-        INT32 if large => Some(Value::from(i32::from_le_bytes(head(inline)?))),
-        UINT32 if large => Some(Value::from(u32::from_le_bytes(head(inline)?))),
+        INT32 if large => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            Some(Value::from(i32::from_le_bytes(head(inline)?)))
+        }
+        UINT32 if large => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            Some(Value::from(u32::from_le_bytes(head(inline)?)))
+        }
         _ => {
             let offset = field(body, at + 1, large)?;
-            decode_value(type_code, body.get(offset..)?)
+            if offset < min_offset {
+                return None;
+            }
+            decode_value(type_code, body.get(offset..)?, depth, budget)
         }
     }
 }
@@ -409,5 +486,60 @@ mod tests {
         let mut doc = vec![DOUBLE];
         doc.extend_from_slice(&f64::INFINITY.to_le_bytes());
         assert_eq!(decode(&doc), None);
+    }
+
+    #[test]
+    fn corrupt_large_counts_and_self_referencing_arrays_return_none() {
+        // LARGE_OBJECT / LARGE_ARRAY claiming u32::MAX elements must not OOM.
+        let mut obj = vec![LARGE_OBJECT];
+        obj.extend_from_slice(&u32::MAX.to_le_bytes());
+        obj.extend_from_slice(&8u32.to_le_bytes());
+        assert_eq!(decode(&obj), None);
+
+        let mut arr = vec![LARGE_ARRAY];
+        arr.extend_from_slice(&u32::MAX.to_le_bytes());
+        arr.extend_from_slice(&8u32.to_le_bytes());
+        assert_eq!(decode(&arr), None);
+
+        // SMALL_ARRAY whose single element points back to offset 0 (itself).
+        let mut cyclic = vec![SMALL_ARRAY];
+        cyclic.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        cyclic.extend_from_slice(&7u16.to_le_bytes()); // size = 7
+        cyclic.push(SMALL_ARRAY); // element type = SMALL_ARRAY
+        cyclic.extend_from_slice(&0u16.to_le_bytes()); // offset = 0 (self)
+        assert_eq!(decode(&cyclic), None);
+
+        // Two elements both pointing to offset 0 (branching self-reference).
+        let mut branch_self = vec![SMALL_ARRAY];
+        branch_self.extend_from_slice(&2u16.to_le_bytes()); // count = 2
+        branch_self.extend_from_slice(&10u16.to_le_bytes()); // size = 10
+        for _ in 0..2 {
+            branch_self.push(SMALL_ARRAY);
+            branch_self.extend_from_slice(&0u16.to_le_bytes());
+        }
+        assert_eq!(decode(&branch_self), None);
+
+        // Two levels with overlapping children: both entries at level 0 point past
+        // the header to the same level-1 array, which contains two elements pointing
+        // to the same leaf cluster. Total expanded nodes exceed doc.len(), so the
+        // document-wide budget stops decoding without hanging.
+        let mut overlap = vec![SMALL_ARRAY];
+        // Level 0 (header_bytes = 4, 2 entries * 3 = 6 -> min_offset = 10).
+        overlap.extend_from_slice(&2u16.to_le_bytes());
+        overlap.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..2 {
+            overlap.push(SMALL_ARRAY);
+            overlap.extend_from_slice(&10u16.to_le_bytes()); // level 1 starts at 10
+        }
+        // Build 12 nested overlapping levels of fanout 2 (2^12 = 4096 nodes > doc.len()).
+        for _ in 0..12 {
+            overlap.extend_from_slice(&2u16.to_le_bytes());
+            overlap.extend_from_slice(&0u16.to_le_bytes());
+            for _ in 0..2 {
+                overlap.push(SMALL_ARRAY);
+                overlap.extend_from_slice(&10u16.to_le_bytes());
+            }
+        }
+        assert_eq!(decode(&overlap), None);
     }
 }

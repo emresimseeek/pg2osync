@@ -41,7 +41,7 @@ impl<'a> R<'a> {
         Self { b, pos: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos + n;
+        let end = self.pos.checked_add(n).ok_or(DecodeError::Eof)?;
         self.b
             .get(self.pos..end)
             .inspect(|_s| {
@@ -877,6 +877,12 @@ fn decode_value_inner(
             // TIME2: hours, minutes and seconds with the fraction behind them,
             // one big-endian number offset so that negative ones sort first
             let fsp = *meta.first().unwrap_or(&0) as usize;
+            if fsp > 6 {
+                return Err(DecodeError::UnsupportedType {
+                    ty: 19,
+                    col: "time2 fsp > 6".into(),
+                });
+            }
             let frac_bytes = fsp.div_ceil(2);
             let raw = r.take(3 + frac_bytes)?;
             let number = raw.iter().fold(0i64, |v, b| (v << 8) | i64::from(*b));
@@ -1075,6 +1081,9 @@ fn decode_decimal(r: &mut R, precision: usize, scale: usize) -> Result<Value, De
     let frac_last = scale - frac0 * 9;
 
     let total = intg0 * 4 + dig2bytes[intg_first] + frac0 * 4 + dig2bytes[frac_last];
+    if total == 0 {
+        return Err(DecodeError::Eof);
+    }
     let mut buf = r.take(total)?.to_vec();
 
     let positive = buf[0] & 0x80 != 0;
@@ -1150,6 +1159,12 @@ fn decode_decimal(r: &mut R, precision: usize, scale: usize) -> Result<Value, De
 /// The fraction of a temporal value of precision `fsp`, in microseconds: two
 /// digits to a byte, big-endian.
 fn read_fraction(r: &mut R, fsp: usize) -> Result<u64, DecodeError> {
+    if fsp > 6 {
+        return Err(DecodeError::UnsupportedType {
+            ty: 17,
+            col: "temporal fsp > 6".into(),
+        });
+    }
     let bytes = fsp.div_ceil(2);
     let stored = r
         .take(bytes)?
@@ -1160,7 +1175,7 @@ fn read_fraction(r: &mut R, fsp: usize) -> Result<u64, DecodeError> {
 
 /// `.` and the `fsp` digits the server's text has, nothing without a precision.
 fn fraction_text(micros: u64, fsp: usize) -> String {
-    if fsp == 0 {
+    if fsp == 0 || fsp > 6 {
         return String::new();
     }
     format!(".{:0fsp$}", micros / 10u64.pow(6 - fsp as u32))
@@ -1752,5 +1767,22 @@ mod tests {
             truncated_table("TRUNCATE TABLE `appdb`.`a``b`", "appdb"),
             Some(("appdb".into(), "a`b".into()))
         );
+    }
+
+    #[test]
+    fn corrupt_decimal_zero_precision_and_temporal_fsp_return_err() {
+        assert_eq!(decode_packed_decimal(&[], 0, 0), None);
+
+        let mut r = R::new(&[0u8; 16]);
+        assert!(r.take(usize::MAX).is_err());
+
+        for ty in [17u8, 18, 19] {
+            let mut r = R::new(&[0u8; 16]);
+            let meta = [7u8];
+            let err = decode_value_inner(&mut r, ty, &meta, false, None)
+                .expect_err("fsp > 6 must return error");
+            assert!(matches!(err, DecodeError::UnsupportedType { .. }));
+        }
+        assert_eq!(fraction_text(123_456, 7), "");
     }
 }
