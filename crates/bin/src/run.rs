@@ -1012,6 +1012,46 @@ pub(crate) async fn check_derived_identity_requirements(
             let what = format!("the count of {}", agg.field);
             add(&agg.table, column_need(&agg.foreign_key, &what));
         }
+        if !tbl.children.is_empty() || !tbl.aggregates.is_empty() {
+            let (schema, table) = split_qualified(&tbl.table);
+            let info = pg2osync_source::catalog::table_info(admin, schema, table)
+                .await
+                .with_context(|| format!("cannot inspect table {}", tbl.table))?;
+            if info.pk_columns.len() > 1 {
+                let Some(declared_key) = tbl.primary_key.as_deref() else {
+                    bail!(
+                        "{} has a composite primary key ({}) and embedded children or aggregates, \
+                         so pg2osync cannot guess which column links them. Set `primary_key = \"<column>\"` \
+                         in [sync.{key}] to name a unique parent key column",
+                        tbl.table,
+                        info.pk_columns.join(", ")
+                    );
+                };
+                let has_unique = pg2osync_source::catalog::column_has_unique_index(
+                    admin,
+                    schema,
+                    table,
+                    declared_key,
+                )
+                .await?;
+                if let Some(msg) = pg2osync_source::catalog::composite_parent_warning(
+                    &tbl.table,
+                    &info.pk_columns,
+                    declared_key,
+                    has_unique,
+                ) {
+                    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+                        std::sync::Mutex::new(std::collections::BTreeSet::new());
+                    let first = WARNED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(tbl.table.clone());
+                    if first {
+                        tracing::warn!(target: "pg2osync::source", "{msg}");
+                    }
+                }
+            }
+        }
         // no update or delete ever reaches an append-only table, so nothing
         // on it is ever rendered from a before-image
         if tbl.append_only {
@@ -1907,13 +1947,10 @@ async fn run_postgres(
 
             let mut children = child_specs_for(&cfg)?;
             resolve_child_order(&mut children, &admin, cfg.source.carried_by()).await?;
-            let aggregates = aggregate_specs_for(&cfg)?;
+            let mut aggregates = aggregate_specs_for(&cfg)?;
             let admitted = watched_tables(&cfg);
-            let key_columns = if polling {
-                HashMap::new()
-            } else {
-                key_columns_for(&cfg, &admin).await?
-            };
+            let key_columns = key_columns_for(&cfg, &admin).await?;
+            apply_catalog_parent_keys(&cfg, &key_columns, &mut children, &mut aggregates, None)?;
             // before anything is written, and asked again by the stream of
             // every description of a table
             let old_rows = if polling {
@@ -2512,6 +2549,7 @@ async fn attempt_postgres(
         pg2osync_source::tls::connect(tls, source_url)
             .await
             .context("cannot connect to source PostgreSQL")?;
+        pg2osync_source::tls::share_pinned_zone(source_url, admin_url);
     }
 
     // One SQL connection per attempt, shared by the checkpoint check, the
@@ -2570,6 +2608,7 @@ async fn attempt_postgres(
             durable,
             shutdown_rx.clone(),
         );
+        let poll_keys = src_cfg.tables.snapshot().key_columns.clone();
         let poll_runner =
             async {
                 let init_poll = pg2osync_source::poll::PollSource::new(poll_config(
@@ -2577,6 +2616,7 @@ async fn attempt_postgres(
                     source_url,
                     tls.clone(),
                     HashMap::new(),
+                    &poll_keys,
                 )?);
                 let initial_cursors = init_poll.read_initial_cursors().await?;
                 metrics.set_state(SourceState::Loading);
@@ -2600,6 +2640,7 @@ async fn attempt_postgres(
                     source_url,
                     tls.clone(),
                     initial_cursors,
+                    &poll_keys,
                 )?);
                 tokio::select! {
                     biased;
@@ -3029,13 +3070,19 @@ fn wal_config(
 ) -> Result<pg2osync_source::runner::WalSourceConfig> {
     let url = url::Url::parse(source_url).context("source url is not a valid URL")?;
     let mut child_parents = HashMap::new();
+    let key_snapshot = tables.snapshot().key_columns.clone();
     let mut parent_pk_columns = HashMap::new();
     for tbl in cfg.sync.values() {
         let (ps, pt) = split_qualified(&tbl.table);
-        parent_pk_columns.insert(
-            (ps.to_string(), pt.to_string()),
-            tbl.primary_key.clone().unwrap_or_else(|| "id".into()),
-        );
+        let key = (ps.to_string(), pt.to_string());
+        let parent_pk = match &tbl.primary_key {
+            Some(pk) => pk.clone(),
+            None => match key_snapshot.get(&key).map(Vec::as_slice) {
+                Some([single]) => single.clone(),
+                _ => "id".into(),
+            },
+        };
+        parent_pk_columns.insert(key, parent_pk);
         // the junction and the second level as well as the child: a row of
         // any of them is not a document, and each resolves to this parent
         for table in embedded_tables(tbl) {
@@ -3081,9 +3128,9 @@ fn wal_config(
     Ok(pg2osync_source::runner::WalSourceConfig {
         host: url.host_str().unwrap_or("localhost").into(),
         port: url.port().unwrap_or(5432),
-        user: url.username().into(),
-        password: url.password().unwrap_or_default().into(),
-        database: url.path().trim_start_matches('/').to_string(),
+        user: percent_decode(url.username()),
+        password: percent_decode(url.password().unwrap_or_default()),
+        database: percent_decode(url.path().trim_start_matches('/')),
         slot_name: cfg.source.slot_name.clone(),
         publication: cfg.source.publication.clone(),
         tables,
@@ -3109,11 +3156,81 @@ fn wal_config(
     })
 }
 
+/// Replace the `"id"` parent-key fallback with the catalog-discovered
+/// single-column primary key wherever `[sync.*]` omitted `primary_key`.
+///
+/// Refuses a composite-PK parent that embeds children or aggregates without an
+/// explicit `primary_key`, rather than silently joining on `"id"`.
+pub(crate) fn apply_catalog_parent_keys(
+    cfg: &AppConfig,
+    key_columns: &HashMap<(String, String), Vec<String>>,
+    children: &mut HashMap<(String, String), Vec<pg2osync_source::children::ChildSpec>>,
+    aggregates: &mut HashMap<(String, String), Vec<pg2osync_core::aggregate::AggregateSpec>>,
+    mut parent_pk_columns: Option<&mut HashMap<(String, String), String>>,
+) -> Result<()> {
+    for (section_key, tbl) in &cfg.sync {
+        if tbl.primary_key.is_some() {
+            continue;
+        }
+        let (schema, table) = split_qualified(&tbl.table);
+        let key = (schema.to_string(), table.to_string());
+        let Some(cols) = key_columns.get(&key) else {
+            continue;
+        };
+        if cols.len() > 1 && (!tbl.children.is_empty() || !tbl.aggregates.is_empty()) {
+            bail!(
+                "{} has a composite primary key ({}) and embedded children or aggregates, \
+                 so pg2osync cannot guess which column links them. Set `primary_key = \"<column>\"` \
+                 in [sync.{section_key}] to name a unique parent key column",
+                tbl.table,
+                cols.join(", ")
+            );
+        }
+        let [single] = cols.as_slice() else {
+            continue;
+        };
+        if let Some(specs) = children.get_mut(&key) {
+            for spec in specs {
+                spec.parent_column = single.clone();
+            }
+        }
+        if let Some(specs) = aggregates.get_mut(&key) {
+            for spec in specs {
+                spec.parent_column = single.clone();
+            }
+        }
+        if let Some(map) = parent_pk_columns.as_deref_mut() {
+            map.insert(key, single.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Primary-key columns for PostgreSQL `mode = "poll"`, preferring an explicit
+/// `primary_key`, then catalog-discovered single or composite key columns.
+pub(crate) fn poll_pk_columns_for(
+    tbl: &crate::config::TableSync,
+    key_columns: &HashMap<(String, String), Vec<String>>,
+) -> Vec<String> {
+    if tbl.append_only {
+        return Vec::new();
+    }
+    if let Some(pk) = &tbl.primary_key {
+        return vec![pk.clone()];
+    }
+    let (schema, table) = split_qualified(&tbl.table);
+    key_columns
+        .get(&(schema.to_string(), table.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn poll_config(
     cfg: &AppConfig,
     source_url: &str,
     tls: pg2osync_source::tls::TlsSettings,
     initial_cursors: HashMap<String, (String, Vec<String>)>,
+    key_columns: &HashMap<(String, String), Vec<String>>,
 ) -> Result<pg2osync_source::poll::PollSourceConfig> {
     Ok(pg2osync_source::poll::PollSourceConfig {
         url: source_url.to_string(),
@@ -3126,7 +3243,7 @@ fn poll_config(
                     .poll_column
                     .clone()
                     .unwrap_or_else(|| cfg.source.poll_column.clone()),
-                pk_columns: pk_columns_for(t),
+                pk_columns: poll_pk_columns_for(t, key_columns),
                 soft_delete: t.soft_delete.clone(),
             })
             .collect(),
@@ -4333,8 +4450,16 @@ async fn attempt_mysql(
             ),
         ))
     });
+    let prefix_file = if gtid_resume.is_some() {
+        mysql_catalog::master_position(&mut admin)
+            .await
+            .map(|(file, _)| file)
+            .unwrap_or_else(|_| start_file.clone())
+    } else {
+        start_file.clone()
+    };
     let (prefix, _) =
-        mysql_catalog::split_binlog_file(&start_file).unwrap_or_else(|| ("binlog".to_string(), 0));
+        mysql_catalog::split_binlog_file(&prefix_file).unwrap_or_else(|| ("binlog".to_string(), 0));
     let display = mysql_display_renderer(prefix.clone());
     let render: PositionRenderer = {
         let tracker = tracker.clone();
@@ -4663,7 +4788,7 @@ pub fn mysql_config_for(
 
 /// URL-encoded credentials are common in connection strings; MySQL auth needs
 /// the decoded bytes.
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -4854,63 +4979,72 @@ async fn add_table_postgres(deps: &PostgresSections, key: &str, file: &AppConfig
         "[sync.{key}] {} joined the pipeline; reading its rows into index {:?}",
         tbl.table, tbl.index_name(key));
     load.start().await?;
-    // No bulk-load settings: the other tables of these indices are live, and
-    // suspending refresh on them would make every search against them stale
-    // for as long as this takes.
-    let (current_gen, current_base) = {
-        let guard = deps.shared_state.lock().await;
-        (guard.generation, guard.version_base()?)
-    };
-    let load_start_lsn = read_current_lsn(&deps.tls, &deps.admin_url)
-        .await
-        .unwrap_or(position);
-    let load_border =
-        pg2osync_core::stream_state::VersionBase::new(current_base.encode(load_start_lsn.0)?)?;
-    let index_name = tbl
-        .index_target(key, &pk_columns_for(tbl))
-        .map(|t| t.pattern())
-        .unwrap_or_else(|_| tbl.index_name(key));
-    // Persist the hot-add sweep entry and updated publication fingerprint BEFORE
-    // the load starts so a crash mid-load or before sweeping resumes sweeping
-    // below `load_border` and a normal restart does not read drift.
-    let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
-        &admin,
-        &file.source.publication,
-    )
-    .await?;
-    crate::recovery::record_sweep_due(
-        deps.sink.as_ref(),
-        &deps.stream_id,
-        &tbl.table,
-        pg2osync_core::stream_state::SweepDue {
-            border: load_border.as_u64(),
-            reason: format!("re-added table {}", tbl.table),
-            blocked: None,
-            single_table: true,
-        },
-        pub_fp.as_deref(),
-        &deps.shared_state,
-    )
-    .await?;
-    crate::backfill::run_with_state(
-        &one,
-        &deps.source_url,
-        &deps.tls,
-        &admin,
-        &HashMap::new(),
-        &HashMap::new(),
-        load.rows,
-        deps.sink.as_ref(),
-        &deps.stream_id,
-        load.done,
-        &pg2osync_core::load::LoadScope::added_table(&tbl.table)
-            .with_marks(load.marks.clone())
-            .with_generation(current_gen)
-            .with_table_filters(table_filters(&one)?)
-            .with_waiting_gauge(deps.waiting.clone()),
-        Some(deps.shared_state.as_ref()),
-    )
-    .await?;
+    let load_rows_done = load.rows.clone();
+    let add_res = async {
+        // No bulk-load settings: the other tables of these indices are live, and
+        // suspending refresh on them would make every search against them stale
+        // for as long as this takes.
+        let (current_gen, current_base) = {
+            let guard = deps.shared_state.lock().await;
+            (guard.generation, guard.version_base()?)
+        };
+        let load_start_lsn = read_current_lsn(&deps.tls, &deps.admin_url)
+            .await
+            .unwrap_or(position);
+        let load_border =
+            pg2osync_core::stream_state::VersionBase::new(current_base.encode(load_start_lsn.0)?)?;
+        let index_name = tbl
+            .index_target(key, &pk_columns_for(tbl))
+            .map(|t| t.pattern())
+            .unwrap_or_else(|_| tbl.index_name(key));
+        // Persist the hot-add sweep entry and updated publication fingerprint BEFORE
+        // the load starts so a crash mid-load or before sweeping resumes sweeping
+        // below `load_border` and a normal restart does not read drift.
+        let pub_fp = pg2osync_source::catalog::publication_membership_fingerprint(
+            &admin,
+            &file.source.publication,
+        )
+        .await?;
+        crate::recovery::record_sweep_due(
+            deps.sink.as_ref(),
+            &deps.stream_id,
+            &tbl.table,
+            pg2osync_core::stream_state::SweepDue {
+                border: load_border.as_u64(),
+                reason: format!("re-added table {}", tbl.table),
+                blocked: None,
+                single_table: true,
+            },
+            pub_fp.as_deref(),
+            &deps.shared_state,
+        )
+        .await?;
+        crate::backfill::run_with_state(
+            &one,
+            &deps.source_url,
+            &deps.tls,
+            &admin,
+            &HashMap::new(),
+            &HashMap::new(),
+            load.rows,
+            deps.sink.as_ref(),
+            &deps.stream_id,
+            load.done,
+            &pg2osync_core::load::LoadScope::added_table(&tbl.table)
+                .with_marks(load.marks.clone())
+                .with_generation(current_gen)
+                .with_table_filters(table_filters(&one)?)
+                .with_waiting_gauge(deps.waiting.clone()),
+            Some(deps.shared_state.as_ref()),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((current_gen, index_name, pub_fp))
+    }
+    .await;
+    // Always close the load window opened by `load.start()`, even on error, so
+    // the engine stops retaining every future delete in `superseded`.
+    let _ = load_rows_done.send(ChangeEvent::LoadFinished).await;
+    let (current_gen, index_name, pub_fp) = add_res?;
     // Update the shared StreamState through the exact same mutex as attempt_postgres,
     // saving the new publication fingerprint in the same write as the table.
     crate::recovery::record_table_loaded(
@@ -5820,6 +5954,7 @@ table = "public.users"
             "postgres://u:p@localhost/db",
             Default::default(),
             HashMap::new(),
+            &HashMap::new(),
         )
         .expect("a poll config");
         let events = poll
@@ -5828,6 +5963,145 @@ table = "public.users"
             .find(|t| t.qualified == "public.events")
             .expect("configured");
         assert!(events.pk_columns.is_empty(), "the poll row carries no key");
+    }
+
+    #[test]
+    fn catalog_primary_keys_override_id_default_for_children_aggregates_and_poll() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+[source]
+url = "postgres://u:p@localhost/db"
+[target]
+url = "http://localhost:9200"
+
+[sync.customers]
+table = "public.customers"
+index = "customers"
+
+[[sync.customers.children]]
+table = "public.orders"
+field = "orders"
+foreign_key = "customer_id"
+
+[[sync.customers.aggregates]]
+table = "public.orders"
+field = "order_count"
+foreign_key = "customer_id"
+
+[sync.tenants]
+table = "public.tenants"
+index = "tenants"
+"#,
+        )
+        .expect("parses");
+        let mut children = child_specs_for(&cfg).expect("children");
+        let mut aggregates = aggregate_specs_for(&cfg).expect("aggregates");
+        let mut parent_pk_columns = HashMap::new();
+        parent_pk_columns.insert(("public".into(), "customers".into()), "id".into());
+        let mut key_columns = HashMap::new();
+        key_columns.insert(
+            ("public".into(), "customers".into()),
+            vec!["customer_id".to_string()],
+        );
+        key_columns.insert(
+            ("public".into(), "tenants".into()),
+            vec!["tenant_id".to_string(), "code".to_string()],
+        );
+        apply_catalog_parent_keys(
+            &cfg,
+            &key_columns,
+            &mut children,
+            &mut aggregates,
+            Some(&mut parent_pk_columns),
+        )
+        .expect("single-column parent succeeds");
+        let cust = ("public".to_string(), "customers".to_string());
+        assert_eq!(children[&cust][0].parent_column, "customer_id");
+        assert_eq!(aggregates[&cust][0].parent_column, "customer_id");
+        assert_eq!(parent_pk_columns[&cust], "customer_id");
+
+        let bad_cfg: AppConfig = toml::from_str(
+            r#"
+[source]
+url = "postgres://u:p@localhost/db"
+[target]
+url = "http://localhost:9200"
+[sync.items]
+table = "public.items"
+[[sync.items.children]]
+table = "public.notes"
+field = "notes"
+foreign_key = "item_id"
+"#,
+        )
+        .expect("parses");
+        let mut bad_children = child_specs_for(&bad_cfg).expect("children");
+        let mut bad_aggs = aggregate_specs_for(&bad_cfg).expect("aggregates");
+        let mut bad_keys = HashMap::new();
+        bad_keys.insert(
+            ("public".into(), "items".into()),
+            vec!["tenant_id".to_string(), "item_id".to_string()],
+        );
+        let err =
+            apply_catalog_parent_keys(&bad_cfg, &bad_keys, &mut bad_children, &mut bad_aggs, None)
+                .expect_err("composite parent without primary_key must be refused")
+                .to_string();
+        assert!(err.contains("composite primary key"), "{err}");
+        assert!(err.contains("primary_key"), "{err}");
+
+        let poll = poll_config(
+            &cfg,
+            "postgres://u:p@localhost/db",
+            Default::default(),
+            HashMap::new(),
+            &key_columns,
+        )
+        .expect("poll config");
+        let poll_cust = poll
+            .tables
+            .iter()
+            .find(|t| t.qualified == "public.customers")
+            .expect("customers");
+        let poll_ten = poll
+            .tables
+            .iter()
+            .find(|t| t.qualified == "public.tenants")
+            .expect("tenants");
+        assert_eq!(poll_cust.pk_columns, vec!["customer_id"]);
+        assert_eq!(poll_ten.pk_columns, vec!["tenant_id", "code"]);
+    }
+
+    #[test]
+    fn wal_config_percent_decodes_credentials_and_database() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+[source]
+url = "postgres://user%40org:p%40ss%231@localhost:5432/my%20db"
+[target]
+url = "http://localhost:9200"
+[sync.orders]
+table = "public.orders"
+"#,
+        )
+        .expect("parses");
+        let wal = wal_config(
+            &cfg,
+            "postgres://user%40org:p%40ss%231@localhost:5432/my%20db",
+            "postgres://user%40org:p%40ss%231@localhost:5432/my%20db",
+            pg2osync_core::tables::SharedTables::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &DurablePosition::default(),
+            &Default::default(),
+        )
+        .expect("wal config");
+        assert_eq!(wal.user, "user@org");
+        assert_eq!(wal.password, "p@ss#1");
+        assert_eq!(wal.database, "my db");
+        assert_eq!(
+            crate::backfill::qualify("public.OrderItems"),
+            "\"public\".\"OrderItems\""
+        );
     }
 
     #[test]

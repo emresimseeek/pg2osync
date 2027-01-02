@@ -993,7 +993,10 @@ async fn source_count(
         let where_clause = filter
             .map(|f| format!(" WHERE ({})", f.to_sql(&crate::backfill::pg_dialect_bare())))
             .unwrap_or_default();
-        let sql = format!("SELECT count(*) FROM {}{where_clause}", tbl.table);
+        let sql = format!(
+            "SELECT count(*) FROM {}{where_clause}",
+            crate::backfill::qualify(&tbl.table)
+        );
         let client = crate::connect_pg(cfg, source_url).await?;
         let filtered = cfg.source.sql_session_options().policies_filter_rows;
         let read = async {

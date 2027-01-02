@@ -231,6 +231,8 @@ still refer to the source name. `numeric` arrives as a string to keep its
 precision (except inside embedded [`children`](../configuration.md#nested-children),
 which PostgreSQL encodes via `to_jsonb` as JSON numbers); `transform = "number"`
 converts it if you accept float precision (see [Transforms](../configuration.md#transforms)).
+Inside `json` and `jsonb` columns, integers beyond 64 bits lose precision to
+`f64` and numbers outside `f64` range fail to decode.
 
 TOASTed columns (very large values) that an UPDATE did not modify arrive as
 markers rather than values. pg2osync completes them from the old tuple when the
@@ -301,7 +303,8 @@ Limitations:
   rows sharing a timestamp across a page boundary are never skipped.
 - `poll_overlap_secs` (default 5) rewinds temporal (`timestamp`/`timestamptz`)
   watermarks at the start of each cycle so late-committing transactions are
-  picked up.
+  picked up. Rows that commit later than `poll_overlap_secs` after their
+  timestamp are not seen.
 
 ## Nested children
 

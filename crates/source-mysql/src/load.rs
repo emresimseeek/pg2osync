@@ -737,7 +737,7 @@ fn chunk_statement(
 /// scan of everything before it. No `IS NOT NULL` guard accompanies the
 /// comparison even though MySQL sorts NULLs first: a `PRIMARY KEY` column is
 /// `NOT NULL` whether it was declared that way or not.
-fn after_predicate(key: &[String], values: &[String]) -> String {
+pub(crate) fn after_predicate(key: &[String], values: &[String]) -> String {
     let mut terms: Vec<String> = Vec::with_capacity(key.len());
     for i in 0..key.len() {
         let mut term: Vec<String> = (0..i)
@@ -750,7 +750,7 @@ fn after_predicate(key: &[String], values: &[String]) -> String {
 }
 
 /// The primary key of one row as SQL literals, in key order.
-fn key_literals(resolved: &TableSchema, row: &[Option<Vec<u8>>]) -> Option<Vec<String>> {
+pub(crate) fn key_literals(resolved: &TableSchema, row: &[Option<Vec<u8>>]) -> Option<Vec<String>> {
     resolved
         .pk_columns
         .iter()
@@ -775,13 +775,16 @@ fn literal(shape: &ValueShape, raw: &[u8]) -> String {
         let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         return format!("x'{hex}'");
     }
+    // The text protocol sends BIT(n) values as raw big-endian bytes, not ASCII
+    // decimal digits; interpreting 0x30 as '0' loops and non-UTF-8 bytes truncate.
+    if matches!(shape, ValueShape::Bits) {
+        return crate::typemap::be_uint(raw).to_string();
+    }
     let text = String::from_utf8_lossy(raw);
     let digits = text.strip_prefix('-').unwrap_or(&text);
     let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
-    let numeric = matches!(
-        shape,
-        ValueShape::Int | ValueShape::Decimal | ValueShape::Bits
-    ) && !int.is_empty()
+    let numeric = matches!(shape, ValueShape::Int | ValueShape::Decimal)
+        && !int.is_empty()
         && !frac.is_empty()
         && int.bytes().all(|b| b.is_ascii_digit())
         && frac.bytes().all(|b| b.is_ascii_digit());
@@ -994,5 +997,12 @@ mod tests {
         assert!(!m4.is_table_loaded("db.c"));
         assert!(m4.table_generation("db.c") > m.table_generation("db.c"));
         assert_eq!(m4.table_sweep_border("db.c"), Some(500));
+    }
+
+    #[test]
+    fn bit_cursor_literal_decodes_big_endian_bytes() {
+        assert_eq!(literal(&ValueShape::Bits, &[0x30]), "48");
+        assert_eq!(literal(&ValueShape::Bits, &[0xFF]), "255");
+        assert_eq!(literal(&ValueShape::Bits, &[0x01, 0x00]), "256");
     }
 }

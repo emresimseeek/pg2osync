@@ -2086,18 +2086,6 @@ async fn refresh_all_parents(
             _ => vec![cfg.parent_pk_column(&table.0, &table.1)],
         }
     };
-    let types = crate::catalog::column_types(admin, &table.0, &table.1, &pk_cols).await?;
-    let mut cast_types = Vec::with_capacity(pk_cols.len());
-    for col in &pk_cols {
-        let Some(ty) = types.get(col) else {
-            return Err(SourceError::Config(format!(
-                "cannot refresh {}.{} after child TRUNCATE: primary key column {col} not found",
-                table.0, table.1
-            )));
-        };
-        cast_types.push(ty.scalar.clone());
-    }
-
     tracing::warn!(target: "pg2osync::source",
         "child table of {}.{} was truncated; refreshing parent documents in chunks of {}",
         table.0, table.1, PENDING_FLUSH_ROWS);
@@ -2120,8 +2108,38 @@ async fn refresh_all_parents(
     let mut cursor: Option<Vec<String>> = None;
 
     loop {
-        let (where_clause, params): (String, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) =
-            match &cursor {
+        if crate::children::begin_verified_read_tx(
+            admin,
+            &table.0,
+            &table.1,
+            toast_cache,
+            cfg.expected_read_server.as_ref(),
+            txn_xid,
+            shutdown,
+            cfg.waiting_for_commit.as_deref(),
+        )
+        .await?
+            == crate::children::ReadTxStart::Shutdown
+        {
+            return Ok(false);
+        }
+        let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::new();
+        let page_res: Result<(usize, Option<Vec<String>>)> = async {
+            let types = crate::catalog::column_types(admin, &table.0, &table.1, &pk_cols).await?;
+            let mut cast_types = Vec::with_capacity(pk_cols.len());
+            for col in &pk_cols {
+                let Some(ty) = types.get(col) else {
+                    return Err(SourceError::Config(format!(
+                        "cannot refresh {}.{} after child TRUNCATE: primary key column {col} not found",
+                        table.0, table.1
+                    )));
+                };
+                cast_types.push(ty.scalar.clone());
+            }
+            let (where_clause, params): (
+                String,
+                Vec<&(dyn tokio_postgres::types::ToSql + Sync)>,
+            ) = match &cursor {
                 None => (String::new(), Vec::new()),
                 Some(vals) => {
                     let binds: Vec<String> = cast_types
@@ -2145,29 +2163,20 @@ async fn refresh_all_parents(
                     (clause, ps)
                 }
             };
-        let columns = crate::children::table_columns(admin, &table.0, &table.1).await?;
-        let sql = format!(
-            "SELECT {}, {key_select} FROM {quoted_table} t{where_clause} \
-             ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}",
-            crate::children::row_select(&columns),
-        );
-        if crate::children::begin_verified_read_tx(
-            admin,
-            &table.0,
-            &table.1,
-            toast_cache,
-            cfg.expected_read_server.as_ref(),
-            txn_xid,
-            shutdown,
-            cfg.waiting_for_commit.as_deref(),
-        )
-        .await?
-            == crate::children::ReadTxStart::Shutdown
-        {
-            return Ok(false);
-        }
-        let mut emitted: Vec<pg2osync_core::event::RowChange> = Vec::new();
-        let page_res: Result<(usize, Option<Vec<String>>)> = async {
+            let mut columns = crate::children::table_columns(admin, &table.0, &table.1).await?;
+            let left_out = crate::catalog::left_out_columns(
+                admin,
+                &table.0,
+                &table.1,
+                Some(&cfg.publication),
+            )
+            .await?;
+            columns.retain(|(name, _)| !left_out.contains(name));
+            let sql = format!(
+                "SELECT {}, {key_select} FROM {quoted_table} t{where_clause} \
+                 ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}",
+                crate::children::row_select(&columns),
+            );
             let rows = admin
                 .query(&sql, &params)
                 .await

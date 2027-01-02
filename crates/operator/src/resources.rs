@@ -280,7 +280,12 @@ pub fn deployment(
 
     let pipeline = Container {
         name: "pg2osync".to_string(),
-        image: Some(images.pipeline.clone()),
+        image: Some(
+            cr.spec
+                .image
+                .clone()
+                .unwrap_or_else(|| images.pipeline.clone()),
+        ),
         // A directory even for a single file: one code path here and one in
         // the pipeline, and adding a second source later is an edit to the
         // spec rather than a change of command line.
@@ -578,6 +583,19 @@ mod tests {
                 CONFIG_DIR.to_string()
             ])
         );
+    }
+
+    #[test]
+    fn deployment_uses_cr_spec_image_when_set() {
+        let images = Images {
+            pipeline: "default-img".to_string(),
+            reload_sidecar: "busybox:1.37".to_string(),
+        };
+        let mut spec = minimal();
+        spec["image"] = serde_json::json!("custom-img:2.2");
+        let dep = deployment(&cr(spec), &images, "sum", None);
+        let container = &dep.spec.unwrap().template.spec.unwrap().containers[0];
+        assert_eq!(container.image.as_deref(), Some("custom-img:2.2"));
     }
 
     #[test]

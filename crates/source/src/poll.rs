@@ -59,6 +59,9 @@ struct PollState {
     watermark: Option<String>,
     /// Primary-key tuple at `watermark` (in PostgreSQL text format).
     last_pk: Option<Vec<String>>,
+    /// True once DB clock has moved past `watermark + overlap_secs` with no
+    /// newer rows, so idle temporal polls stop rewinding and re-indexing.
+    settled: bool,
 }
 
 /// Where one page query starts.
@@ -142,11 +145,16 @@ impl PollSource {
                     t.qualified, t.poll_column
                 ))
             })?;
-            let pk_types: Vec<String> = t
-                .pk_columns
-                .iter()
-                .filter_map(|c| types.get(c).map(|ct| ct.scalar.clone()))
-                .collect();
+            let mut pk_types = Vec::with_capacity(t.pk_columns.len());
+            for pk in &t.pk_columns {
+                let ty = types.get(pk).ok_or_else(|| {
+                    SourceError::Config(format!(
+                        "poll primary-key column {}.{} not found",
+                        t.qualified, pk
+                    ))
+                })?;
+                pk_types.push(ty.scalar.clone());
+            }
 
             // B7: keyless tables cannot be keyset-paged safely because equal
             // watermark values exceeding page_size would be dropped. Stream
@@ -462,6 +470,7 @@ impl PollSource {
                     pk_types,
                     watermark,
                     last_pk,
+                    settled: false,
                 },
             );
         }
@@ -473,10 +482,148 @@ impl PollSource {
             for t in &self.cfg.tables {
                 let state = states.get_mut(&t.qualified).expect("inserted above");
                 let mut sent_any = false;
+                let mut advanced_watermark = false;
                 let mut page_wm = state.watermark.clone();
                 let mut page_pk = state.last_pk.clone();
                 let mut continuing = false;
                 let mut consecutive_timeouts = 0u32;
+
+                let clock_past_overlap = if state.is_temporal
+                    && self.cfg.overlap_secs > 0
+                    && !state.settled
+                    && let Some(wm) = state.watermark.as_deref()
+                {
+                    client
+                        .query_one(
+                            &format!(
+                                "SELECT ($1::text::{} + make_interval(secs => $2::double precision)) <= clock_timestamp()",
+                                state.poll_type
+                            ),
+                            &[&wm, &(self.cfg.overlap_secs as f64)],
+                        )
+                        .await
+                        .ok()
+                        .map(|r| r.get(0))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                // Keyless tables cannot be keyset-paged safely because equal
+                // watermark values exceeding page_size would loop forever.
+                if t.pk_columns.is_empty() && state.watermark.is_some() {
+                    let start = next_page_start(
+                        state.watermark.as_deref(),
+                        None,
+                        state.is_temporal,
+                        self.cfg.overlap_secs,
+                        state.settled,
+                    );
+                    let (sql, param_count) = page_query_inner(
+                        t,
+                        &state.poll_type,
+                        &state.pk_types,
+                        &start,
+                        state.watermark.as_deref().map(|wm| (wm, &[][..])),
+                        None,
+                        state.settled,
+                    );
+                    let mut owned: Vec<String> = Vec::with_capacity(param_count);
+                    if let PageStart::Overlap { watermark, .. }
+                    | PageStart::After { watermark, .. } = &start
+                    {
+                        owned.push((*watermark).to_string());
+                    }
+                    if let Some(hwm) = &state.watermark {
+                        owned.push(hwm.clone());
+                    }
+                    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
+                        .iter()
+                        .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+                        .collect();
+                    let cursor_sql =
+                        format!("DECLARE pg2osync_poll_page NO SCROLL CURSOR FOR {sql}");
+                    client
+                        .batch_execute("BEGIN READ ONLY")
+                        .await
+                        .catalog_ctx(|| format!("poll read tx open failed for {}", t.qualified))?;
+                    let open_res = client.execute(&cursor_sql, &params).await.catalog_ctx(|| {
+                        format!(
+                            "poll cursor open failed for {} (needs column {})",
+                            t.qualified, t.poll_column
+                        )
+                    });
+                    if let Err(err) = open_res {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(err);
+                    }
+                    let fetch_sql = format!("FETCH {page_size} FROM pg2osync_poll_page");
+                    let cursor_res: Result<()> = async {
+                        loop {
+                            if *shutdown.borrow() {
+                                return Ok(());
+                            }
+                            let rows = client.query(&fetch_sql, &[]).await.catalog_ctx(|| {
+                                format!("poll cursor fetch failed for {}", t.qualified)
+                            })?;
+                            if rows.is_empty() {
+                                break;
+                            }
+                            let page: Vec<PolledRow> = rows
+                                .into_iter()
+                                .map(|row| PolledRow {
+                                    doc: row.get(0),
+                                    watermark: row.get(1),
+                                    deleted: row.get(2),
+                                    past_high_watermark: row
+                                        .get::<_, Option<bool>>(3)
+                                        .unwrap_or(false),
+                                    pk_cursor: None,
+                                })
+                                .collect();
+                            let cycle = plan_cycle(t, page);
+                            for change in cycle.changes {
+                                tx.send(ChangeEvent::Row(change))
+                                    .await
+                                    .map_err(|_| SourceError::ChannelClosed)?;
+                                sent_any = true;
+                            }
+                            if let Some(m) = cycle.last_watermark
+                                && cycle.last_past_high_watermark
+                            {
+                                state.watermark = Some(m);
+                                state.last_pk = None;
+                                state.settled = false;
+                                advanced_watermark = true;
+                            }
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match cursor_res {
+                        Ok(()) => {
+                            let _ = client
+                                .batch_execute("CLOSE pg2osync_poll_page; COMMIT")
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                            return Err(err);
+                        }
+                    }
+                    if sent_any {
+                        tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
+                            position: None,
+                            commit_ts_micros: 0,
+                        }))
+                        .await
+                        .map_err(|_| SourceError::ChannelClosed)?;
+                    }
+                    if should_settle(clock_past_overlap, advanced_watermark) {
+                        state.settled = true;
+                    }
+                    continue;
+                }
 
                 loop {
                     if *shutdown.borrow() {
@@ -491,19 +638,13 @@ impl PollSource {
                             None => PageStart::Beginning,
                         }
                     } else {
-                        match state.watermark.as_deref() {
-                            None => PageStart::Beginning,
-                            Some(wm) if state.is_temporal && self.cfg.overlap_secs > 0 => {
-                                PageStart::Overlap {
-                                    watermark: wm,
-                                    overlap_secs: self.cfg.overlap_secs,
-                                }
-                            }
-                            Some(wm) => PageStart::After {
-                                watermark: wm,
-                                pk: state.last_pk.as_deref().unwrap_or(&[]),
-                            },
-                        }
+                        next_page_start(
+                            state.watermark.as_deref(),
+                            state.last_pk.as_deref(),
+                            state.is_temporal,
+                            self.cfg.overlap_secs,
+                            state.settled,
+                        )
                     };
                     let (sql, param_count) = page_query(
                         t,
@@ -613,6 +754,8 @@ impl PollSource {
                         if cycle.last_past_high_watermark {
                             state.watermark = Some(m.clone());
                             state.last_pk = cycle.last_pk.clone();
+                            state.settled = false;
+                            advanced_watermark = true;
                         }
                         page_wm = Some(m);
                         page_pk = cycle.last_pk;
@@ -654,6 +797,9 @@ impl PollSource {
                     }))
                     .await
                     .map_err(|_| SourceError::ChannelClosed)?;
+                }
+                if should_settle(clock_past_overlap, advanced_watermark) {
+                    state.settled = true;
                 }
             }
             let mut rx = shutdown.clone();
@@ -710,6 +856,34 @@ fn watermark_query(t: &PollTable) -> String {
 /// to keep arriving so the engine can turn it into the delete it now is;
 /// pushing the predicate in would simply stop reporting the row, which is the
 /// hole `soft_delete` exists to fill.
+/// Settle an idle temporal table only when the database clock sampled *before*
+/// the cycle's query had already passed `watermark + overlap_secs` and the
+/// cycle did not advance the watermark. Sampling before the query ensures a
+/// commit landing between the query and the clock check cannot be skipped.
+fn should_settle(clock_past_before_query: bool, advanced_watermark: bool) -> bool {
+    clock_past_before_query && !advanced_watermark
+}
+
+fn next_page_start<'a>(
+    watermark: Option<&'a str>,
+    last_pk: Option<&'a [String]>,
+    is_temporal: bool,
+    overlap_secs: u64,
+    settled: bool,
+) -> PageStart<'a> {
+    match watermark {
+        None => PageStart::Beginning,
+        Some(wm) if is_temporal && overlap_secs > 0 && !settled => PageStart::Overlap {
+            watermark: wm,
+            overlap_secs,
+        },
+        Some(wm) => PageStart::After {
+            watermark: wm,
+            pk: last_pk.unwrap_or(&[]),
+        },
+    }
+}
+
 fn page_query(
     t: &PollTable,
     poll_type: &str,
@@ -717,6 +891,26 @@ fn page_query(
     start: &PageStart<'_>,
     high_watermark: Option<(&str, &[String])>,
     page_size: i64,
+) -> (String, usize) {
+    page_query_inner(
+        t,
+        poll_type,
+        pk_types,
+        start,
+        high_watermark,
+        Some(page_size),
+        false,
+    )
+}
+
+fn page_query_inner(
+    t: &PollTable,
+    poll_type: &str,
+    pk_types: &[String],
+    start: &PageStart<'_>,
+    high_watermark: Option<(&str, &[String])>,
+    page_size: Option<i64>,
+    strict_keyless_after: bool,
 ) -> (String, usize) {
     let col = quote_ident(&t.poll_column);
     let mut param_idx = 0usize;
@@ -740,6 +934,8 @@ fn page_query(
                     rhs.push(format!("${param_idx}::text::{ty}"));
                 }
                 format!("WHERE ({}) > ({})", lhs.join(", "), rhs.join(", "))
+            } else if strict_keyless_after {
+                format!("WHERE {col} > {wm_param}")
             } else {
                 // Keyless tables use COPY for initial load and overlap-based
                 // queries for polling; never advance with strict `>` alone (B7).
@@ -781,15 +977,18 @@ fn page_query(
     // the predicate is evaluated inside the subquery, where the row's own
     // columns are in scope and typed
     let deleted = t.soft_delete.as_deref().unwrap_or("false");
+    let limit_clause = match page_size {
+        Some(n) => format!(" LIMIT {}", n.max(1)),
+        None => String::new(),
+    };
     let sql = format!(
         "SELECT to_jsonb(t) - 'pg2osync_deleted', t.{col}::text, \
                 t.pg2osync_deleted, {past_wm_expr}{pk_select} FROM (\
             SELECT *, ({deleted}) AS pg2osync_deleted \
-            FROM {tbl} {filter} ORDER BY {order} LIMIT {limit}\
+            FROM {tbl} {filter} ORDER BY {order}{limit_clause}\
          ) t",
         tbl = qualify(&t.qualified),
         order = order_cols.join(", "),
-        limit = page_size.max(1),
     );
     (sql, param_idx)
 }
@@ -1119,5 +1318,37 @@ mod tests {
             !sql.contains("WHERE \"updated_at\" > $1"),
             "B7: keyless table initial load drops equal-watermark rows past page_size: {sql}"
         );
+    }
+
+    #[test]
+    fn settled_temporal_poll_uses_after_and_keyless_cursor_has_no_limit() {
+        assert!(matches!(
+            next_page_start(Some("2026-01-01 00:00:00+00"), None, true, 5, false),
+            PageStart::Overlap { .. }
+        ));
+        assert!(matches!(
+            next_page_start(Some("2026-01-01 00:00:00+00"), None, true, 5, true),
+            PageStart::After { .. }
+        ));
+        let mut t = table();
+        t.pk_columns.clear();
+        let (sql, _) = page_query_inner(
+            &t,
+            "timestamp with time zone",
+            &[],
+            &PageStart::After {
+                watermark: "2026-01-01 00:00:00+00",
+                pk: &[],
+            },
+            None,
+            None,
+            true,
+        );
+        assert!(sql.contains("WHERE \"updated_at\" > $1"), "{sql}");
+        assert!(!sql.contains("LIMIT "), "{sql}");
+        assert!(should_settle(true, false));
+        assert!(!should_settle(false, false));
+        assert!(!should_settle(true, true));
+        assert!(!should_settle(false, true));
     }
 }

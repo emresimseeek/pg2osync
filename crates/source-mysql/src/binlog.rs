@@ -432,8 +432,19 @@ fn split_qualified_name(raw: &str, default_db: &str) -> Option<(String, String)>
 /// like a table nobody configured.
 fn read_identifier(raw: &str) -> Option<(String, &str)> {
     if let Some(quoted) = raw.strip_prefix('`') {
-        let end = quoted.find('`')?;
-        return Some((quoted[..end].to_string(), &quoted[end + 1..]));
+        let mut out = String::new();
+        let mut rest = quoted;
+        while let Some(pos) = rest.find('`') {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 1..];
+            if let Some(more) = after.strip_prefix('`') {
+                out.push('`');
+                rest = more;
+            } else {
+                return Some((out, after));
+            }
+        }
+        return None;
     }
     let end = raw
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
@@ -655,10 +666,12 @@ pub fn parse_rows(
     }
     let ncols = r.lenenc()?;
     let bmp_len = ncols.div_ceil(8);
-    let after_bmp = r.take(bmp_len)?.to_vec();
-    let before_bmp = match kind {
-        RowsKind::Update => r.take(bmp_len)?.to_vec(),
-        _ => Vec::new(),
+    // MySQL ROWS_EVENT encodes columns-present-bitmap1 (before-image for
+    // UPDATE, the sole image for WRITE/DELETE), then bitmap2 (after-image for
+    // UPDATE).
+    let (before_bmp, after_bmp) = match kind {
+        RowsKind::Update => (r.take(bmp_len)?.to_vec(), r.take(bmp_len)?.to_vec()),
+        _ => (Vec::new(), r.take(bmp_len)?.to_vec()),
     };
 
     let mut rows = Vec::new();
@@ -668,22 +681,14 @@ pub fn parse_rows(
         if r.rest_len() == 0 {
             break;
         }
-        // trailing padding/CRC bytes can look like an extra row start; per the
-        // convention used by every other connector, Eof mid-row ends cleanly
+        // Checksums are already stripped by the caller, so Eof mid-row means a
+        // truncated or misaligned event and must fail rather than drop rows.
         let before = if kind == RowsKind::Update {
-            match decode_image(&mut r, meta, ncols, &before_bmp) {
-                Ok(img) => Some(img),
-                Err(DecodeError::Eof) => break,
-                Err(e) => return Err(e),
-            }
+            Some(decode_image(&mut r, meta, ncols, &before_bmp)?)
         } else {
             None
         };
-        let after = match decode_image(&mut r, meta, ncols, &after_bmp) {
-            Ok(img) => img,
-            Err(DecodeError::Eof) => break,
-            Err(e) => return Err(e),
-        };
+        let after = decode_image(&mut r, meta, ncols, &after_bmp)?;
         rows.push(RowsRow {
             before,
             after: Some(after),
@@ -916,7 +921,16 @@ fn decode_value_inner(
                 // without the labels, which is why the load used to report a
                 // name where the stream reported a number.
                 247 => {
-                    let ordinal = r.u8v()? as u64;
+                    // meta[1] is the ENUM storage width (1 byte for <= 255
+                    // labels, 2 bytes for > 255 labels), encoded little-endian.
+                    let nbytes = meta.get(1).copied().unwrap_or(1).max(1) as usize;
+                    if nbytes > 2 {
+                        return Err(DecodeError::UnsupportedType {
+                            ty: 247,
+                            col: "enum".into(),
+                        });
+                    }
+                    let ordinal = read_uint_n(r, nbytes)?;
                     Ok(match shape {
                         Some(ValueShape::Enum(labels)) => {
                             crate::typemap::enum_label(labels, ordinal)
@@ -1481,7 +1495,7 @@ mod tests {
         // ENUM: an ordinal in the image, a label in the text protocol
         let shape = ValueShape::Enum(labels(&["low", "medium", "high"]));
         assert_eq!(
-            streamed(254, &[247, 0], &shape, &[2]),
+            streamed(254, &[247, 1], &shape, &[2]),
             loaded(&shape, b"medium")
         );
 
@@ -1646,6 +1660,97 @@ mod tests {
         assert_eq!(
             query_kind("XA ROLLBACK X'786131',X'',1"),
             Some(QueryKind::XaComplete)
+        );
+    }
+
+    #[test]
+    fn enum_with_more_than_255_labels_reads_two_bytes() {
+        let labels: Vec<String> = (1..=260).map(|i| format!("v{i}")).collect();
+        let shape = ValueShape::Enum(labels);
+        // Ordinal 257 (0x0101 LE) followed by an INT column (42).
+        let mut buf = vec![0x01, 0x01];
+        buf.extend_from_slice(&42i32.to_le_bytes());
+        let mut r = R::new(&buf);
+        let enum_val = decode_value_inner(&mut r, 254, &[247, 2], false, Some(&shape)).unwrap();
+        let int_val = decode_value_inner(&mut r, 3, &[], false, Some(&ValueShape::Int)).unwrap();
+        assert_eq!(enum_val, Value::String("v257".into()));
+        assert_eq!(int_val, Value::Number(42.into()));
+    }
+
+    #[test]
+    fn parse_rows_uses_before_then_after_bitmap_and_fails_on_truncated_row() {
+        let meta = TableMeta {
+            schema: "db".into(),
+            name: "t".into(),
+            columns: vec![
+                ColMeta {
+                    name: "id".into(),
+                    type_code: 3,
+                    meta: vec![],
+                    unsigned: false,
+                    primary_key: true,
+                    shape: Some(ValueShape::Int),
+                },
+                ColMeta {
+                    name: "val".into(),
+                    type_code: 3,
+                    meta: vec![],
+                    unsigned: false,
+                    primary_key: false,
+                    shape: Some(ValueShape::Int),
+                },
+            ],
+        };
+        // UPDATE_ROWS_V2 with bitmap1(before) = col0 only, bitmap2(after) = col0 + col1.
+        let mut p = Vec::new();
+        p.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // table_id
+        p.extend_from_slice(&0u16.to_le_bytes()); // flags
+        p.extend_from_slice(&2u16.to_le_bytes()); // extra_len = 2 (no extra bytes)
+        p.push(2); // ncols
+        p.push(0b01); // bitmap1: before has only col0
+        p.push(0b11); // bitmap2: after has col0 and col1
+        p.push(0x00); // before null bmp
+        p.extend_from_slice(&1i32.to_le_bytes()); // before col0 = 1
+        p.push(0x00); // after null bmp
+        p.extend_from_slice(&1i32.to_le_bytes()); // after col0 = 1
+        p.extend_from_slice(&2i32.to_le_bytes()); // after col1 = 2
+        let set = parse_rows(T_UPDATE_ROWS_V2, &p, &meta).expect("decodes update");
+        assert_eq!(set.rows.len(), 1);
+        assert_eq!(
+            set.rows[0].before.as_ref().unwrap(),
+            &[Some(Value::Number(1.into())), None]
+        );
+        assert_eq!(
+            set.rows[0].after.as_ref().unwrap(),
+            &[Some(Value::Number(1.into())), Some(Value::Number(2.into()))]
+        );
+
+        // Truncated second row in WRITE_ROWS_V2 must return Err(Eof), not drop row 2.
+        let mut w = Vec::new();
+        w.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
+        w.extend_from_slice(&0u16.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.push(1); // ncols
+        w.push(0b01); // present bmp
+        w.push(0x00);
+        w.extend_from_slice(&1i32.to_le_bytes());
+        w.push(0x00);
+        w.extend_from_slice(&[2, 0]); // truncated INT
+        let single_meta = TableMeta {
+            columns: meta.columns[..1].to_vec(),
+            ..meta
+        };
+        assert!(matches!(
+            parse_rows(T_WRITE_ROWS_V2, &w, &single_meta),
+            Err(DecodeError::Eof)
+        ));
+    }
+
+    #[test]
+    fn truncated_table_unescapes_doubled_backticks() {
+        assert_eq!(
+            truncated_table("TRUNCATE TABLE `appdb`.`a``b`", "appdb"),
+            Some(("appdb".into(), "a`b".into()))
         );
     }
 }

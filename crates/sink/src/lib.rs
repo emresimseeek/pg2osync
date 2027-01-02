@@ -3312,12 +3312,7 @@ impl Sink for OpenSearchSink {
                         &body,
                     ));
                 }
-                let live = body.get(&spec.name).ok_or_else(|| {
-                    CoreError::Sink(format!(
-                        "get mapping for {}: missing index entry in {body}",
-                        spec.name
-                    ))
-                })?;
+                let live = resolve_live_mapping(&spec.name, &body)?;
                 report_mapping(&spec.name, mapping, live)?;
             }
         }
@@ -4601,6 +4596,35 @@ impl Sink for OpenSearchSink {
 #[cfg(test)]
 pub(crate) fn test_position(n: u64) -> Option<Position> {
     Some(Position::from_bytes(n.to_be_bytes()))
+}
+
+/// Look up `name`'s mapping entry in a `GET /{name}/_mapping` body.
+///
+/// When `name` is an alias, OpenSearch and Elasticsearch key the response by
+/// the concrete backing index name instead of the alias name.
+pub(crate) fn resolve_live_mapping<'a>(
+    name: &str,
+    body: &'a Value,
+) -> Result<&'a Value, CoreError> {
+    if let Some(entry) = body.get(name) {
+        return Ok(entry);
+    }
+    if let Some(map) = body.as_object() {
+        if map.len() == 1 {
+            return Ok(map.values().next().expect("checked len == 1"));
+        }
+        if map.len() > 1 {
+            let names: Vec<&str> = map.keys().map(String::as_str).collect();
+            return Err(CoreError::Sink(format!(
+                "get mapping for {name}: alias resolves to multiple indices ({}); \
+                 expected a single backing index",
+                names.join(", ")
+            )));
+        }
+    }
+    Err(CoreError::Sink(format!(
+        "get mapping for {name}: missing index entry in {body}"
+    )))
 }
 
 #[cfg(test)]
@@ -8567,5 +8591,30 @@ mod retry_tests {
             "must never PUT: {reqs:?}"
         );
         assert!(reqs.iter().any(|r| r.contains("/a,b/_settings")));
+    }
+
+    #[test]
+    fn resolve_live_mapping_supports_alias_and_rejects_multi_index_alias() {
+        let direct = json!({"users": {"mappings": {"properties": {"id": {"type": "long"}}}}});
+        assert_eq!(
+            resolve_live_mapping("users", &direct).unwrap(),
+            &direct["users"]
+        );
+
+        let aliased =
+            json!({"users-1767328000": {"mappings": {"properties": {"id": {"type": "long"}}}}});
+        assert_eq!(
+            resolve_live_mapping("users", &aliased).unwrap(),
+            &aliased["users-1767328000"]
+        );
+
+        let multi = json!({"users-1": {"mappings": {}}, "users-2": {"mappings": {}}});
+        let err = resolve_live_mapping("users", &multi)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple indices"), "{err}");
+
+        let empty = json!({});
+        assert!(resolve_live_mapping("users", &empty).is_err());
     }
 }

@@ -1126,12 +1126,7 @@ impl Sink for ElasticsearchSink {
                         &live,
                     ));
                 }
-                let entry = live.get(&spec.name).ok_or_else(|| {
-                    CoreError::Sink(format!(
-                        "get mapping for {}: missing index entry in {live}",
-                        spec.name
-                    ))
-                })?;
+                let entry = crate::resolve_live_mapping(&spec.name, &live)?;
                 crate::report_mapping(&spec.name, mapping, entry)?;
             }
         }

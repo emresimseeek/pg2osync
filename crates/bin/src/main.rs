@@ -834,8 +834,8 @@ async fn eligible_tables(source_url: &str, mysql: bool) -> Result<Vec<SourceTabl
             &pg2osync_source_mysql::connection::MySqlConfig {
                 host: url.host_str().unwrap_or("localhost").into(),
                 port: url.port().unwrap_or(3306),
-                user: url.username().into(),
-                password: url.password().unwrap_or_default().into(),
+                user: run::percent_decode(url.username()),
+                password: run::percent_decode(url.password().unwrap_or_default()),
                 database: None,
                 // Only used by a replication stream, and this opens none.
                 server_id: 0,
@@ -1982,6 +1982,13 @@ impl pg2osync_core::sink::Sink for ReplayRecorderSink {
     }
 }
 
+fn encode_pg_replay_version(
+    state: &pg2osync_core::stream_state::StreamState,
+    lsn: u64,
+) -> Result<u64> {
+    Ok(state.version_base()?.encode(lsn)?)
+}
+
 pub(crate) async fn current_source_version(
     cfg: &config::AppConfig,
     source_url: &str,
@@ -2008,7 +2015,13 @@ pub(crate) async fn current_source_version(
         let lsn: Lsn = text
             .parse()
             .map_err(|e| anyhow::anyhow!("cannot parse pg_current_wal_lsn {text:?}: {e}"))?;
-        return Ok((Some(lsn.to_position()), Some(lsn.0)));
+        let stream_id = cfg.stream_id();
+        let configured = run::configured_table_indices(cfg);
+        let ckpt = sink.read_checkpoint(&stream_id).await?.is_some();
+        let (state, _) =
+            pg2osync_core::stream_state::load_state(sink, &stream_id, &configured, ckpt).await?;
+        let version = encode_pg_replay_version(&state, lsn.0)?;
+        return Ok((Some(lsn.to_position()), Some(version)));
     }
     Ok((None, None))
 }
@@ -3056,7 +3069,7 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
         println!("✓ wal_level = logical");
     }
     let mut tables: Vec<String> = Vec::new();
-    for table in cfg.sync.values() {
+    for (key, table) in &cfg.sync {
         let exists = client
             .query_opt(
                 "SELECT 1 FROM to_regclass($1) WHERE to_regclass IS NOT NULL",
@@ -3131,7 +3144,10 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
             let sql = pg2osync_core::filter::Filter::parse(spec)
                 .map_err(|e| anyhow::anyhow!("where {spec:?} of {}: {e}", table.table))?
                 .to_sql(&backfill::pg_dialect_bare());
-            let probe = format!("SELECT 1 FROM {} WHERE ({sql}) LIMIT 0", table.table);
+            let probe = format!(
+                "SELECT 1 FROM {} WHERE ({sql}) LIMIT 0",
+                backfill::qualify(&table.table)
+            );
             client.query(&probe, &[]).await.with_context(|| {
                 format!(
                     "the `where` predicate of {} is not valid SQL against that table",
@@ -3142,6 +3158,33 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
                 "✓ where predicate of {} runs against the table",
                 table.table
             );
+        }
+        if (!table.children.is_empty() || !table.aggregates.is_empty()) && info.pk_columns.len() > 1
+        {
+            let Some(declared_key) = table.primary_key.as_deref() else {
+                bail!(
+                    "{} has a composite primary key ({}) and embedded children or aggregates, \
+                     so pg2osync cannot guess which column links them. Set `primary_key = \"<column>\"` \
+                     in [sync.{key}] to name a unique parent key column",
+                    table.table,
+                    info.pk_columns.join(", ")
+                );
+            };
+            let has_unique = pg2osync_source::catalog::column_has_unique_index(
+                &client,
+                schema,
+                name,
+                declared_key,
+            )
+            .await?;
+            if let Some(msg) = pg2osync_source::catalog::composite_parent_warning(
+                &table.table,
+                &info.pk_columns,
+                declared_key,
+                has_unique,
+            ) {
+                println!("! warning: {msg}");
+            }
         }
         tables.push(table.table.clone());
         for child in &table.children {
@@ -3215,9 +3258,9 @@ async fn validate_postgres(cfg: &config::AppConfig, source_url: &str) -> Result<
         pg2osync_source::catalog::fetch_live_identity_and_history(
             url.host_str().unwrap_or("localhost"),
             url.port().unwrap_or(5432),
-            url.username(),
-            url.password().unwrap_or_default(),
-            url.path().trim_start_matches('/'),
+            &run::percent_decode(url.username()),
+            &run::percent_decode(url.password().unwrap_or_default()),
+            &run::percent_decode(url.path().trim_start_matches('/')),
             &cfg.source.slot_name,
             &cfg.source.publication,
             &tls,
@@ -3804,8 +3847,8 @@ fn mysql_source(
         pg2osync_source_mysql::runner::MySqlSourceConfig {
             host: url.host_str().unwrap_or("localhost").into(),
             port: url.port().unwrap_or(3306),
-            user: url.username().into(),
-            password: url.password().unwrap_or_default().into(),
+            user: run::percent_decode(url.username()),
+            password: run::percent_decode(url.password().unwrap_or_default()),
             server_id: cfg.source.server_id,
             tables: pg2osync_core::tables::SharedTables::new(pg2osync_core::tables::TableSet {
                 tables: cfg
@@ -4544,6 +4587,15 @@ mod tests {
         assert_eq!(
             refused.refused_reason.as_deref(),
             Some("mapper_parsing_exception")
+        );
+
+        let bumped = pg2osync_core::stream_state::StreamState {
+            version_base: pg2osync_core::stream_state::BASE_MARGIN,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_pg_replay_version(&bumped, 120).unwrap(),
+            pg2osync_core::stream_state::BASE_MARGIN + 120
         );
 
         // MySQL & PostgreSQL key predicates escape identifiers and literals.

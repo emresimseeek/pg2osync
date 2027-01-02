@@ -1267,7 +1267,7 @@ pub fn split_qualified(qualified: &str) -> (&str, &str) {
     qualified.split_once('.').unwrap_or(("public", qualified))
 }
 
-fn qualify(qualified: &str) -> String {
+pub(crate) fn qualify(qualified: &str) -> String {
     let (s, t) = split_qualified(qualified);
     format!("{}.{}", quote_ident(s), quote_ident(t))
 }

@@ -105,7 +105,7 @@ pub async fn fetch_many(
     let fk_shape = fk_shape(spec, &resolved, junction.as_ref());
     let element_key = element_key_shape(spec, &resolved);
     let projected = project(spec, &resolved);
-    let sql = fetch_statement(spec, &projected, keys);
+    let sql = fetch_statement(spec, &projected, keys, &fk_shape);
     let mut rows = conn
         .text_query(&sql)
         .await
@@ -160,6 +160,12 @@ pub async fn refetch_parents(
             resolved.pk_columns.len()
         )));
     };
+    let pk_shape = resolved
+        .columns
+        .iter()
+        .find(|c| c.name == *pk_column)
+        .map(|c| c.shape.clone())
+        .unwrap_or(crate::typemap::ValueShape::Text);
     let sql = format!(
         "SELECT {} FROM {}.{} WHERE {} IN ({})",
         resolved
@@ -171,7 +177,7 @@ pub async fn refetch_parents(
         catalog::quote_ident(schema),
         catalog::quote_ident(table),
         catalog::quote_ident(pk_column),
-        key_list(keys),
+        key_list_typed(keys, &pk_shape),
     );
     let mut rows = conn
         .text_query(&sql)
@@ -273,7 +279,12 @@ fn project(spec: &ChildSpec, resolved: &TableSchema) -> TableSchema {
 /// Ordered by the child's key so the same rows come back twice running, capped by
 /// the server rather than after the fact, and carrying the count before the cap so
 /// a cut array can say how much it is missing.
-fn fetch_statement(spec: &ChildSpec, resolved: &TableSchema, keys: &[Value]) -> String {
+fn fetch_statement(
+    spec: &ChildSpec,
+    resolved: &TableSchema,
+    keys: &[Value],
+    fk_shape: &crate::typemap::ValueShape,
+) -> String {
     let columns: Vec<String> = resolved
         .columns
         .iter()
@@ -322,7 +333,7 @@ fn fetch_statement(spec: &ChildSpec, resolved: &TableSchema, keys: &[Value]) -> 
         columns.join(", "),
         catalog::quote_ident(&spec.schema),
         catalog::quote_ident(&spec.table),
-        key_list(keys),
+        key_list_typed(keys, fk_shape),
     );
     let selected: Vec<String> = resolved
         .columns
@@ -422,8 +433,9 @@ pub async fn parents_of_children(
     }
     let resolved = catalog::table_schema(conn, &spec.schema, &spec.table, true).await?;
     let shape = fk_shape(spec, &resolved, None);
+    let key_shape = element_key_shape(spec, &resolved).unwrap_or(crate::typemap::ValueShape::Text);
     let mut rows = conn
-        .text_query(&walk_up_statement(spec, key, child_keys))
+        .text_query(&walk_up_statement(spec, key, child_keys, &key_shape))
         .await
         .catalog_ctx(|| format!("walk-up to the parent failed for {}", spec.qualified()))?;
     let mut out = Vec::new();
@@ -434,14 +446,19 @@ pub async fn parents_of_children(
     Ok(out)
 }
 
-fn walk_up_statement(spec: &ChildSpec, key: &str, child_keys: &[Value]) -> String {
+fn walk_up_statement(
+    spec: &ChildSpec,
+    key: &str,
+    child_keys: &[Value],
+    key_shape: &crate::typemap::ValueShape,
+) -> String {
     let fk = catalog::quote_ident(&spec.foreign_key);
     format!(
         "SELECT DISTINCT c.{fk} FROM {}.{} c WHERE c.{} IN ({}) AND c.{fk} IS NOT NULL",
         catalog::quote_ident(&spec.schema),
         catalog::quote_ident(&spec.table),
         catalog::quote_ident(key),
-        key_list(child_keys),
+        key_list_typed(child_keys, key_shape),
     )
 }
 
@@ -463,13 +480,19 @@ pub async fn parents_through(
     }
     let junction = catalog::table_schema(conn, &through.schema, &through.table, true).await?;
     let shape = fk_shape(spec, &junction, Some(&junction));
+    let through_key_shape = junction
+        .columns
+        .iter()
+        .find(|c| c.name == through.through_key)
+        .map(|c| c.shape.clone())
+        .unwrap_or(crate::typemap::ValueShape::Text);
     let sql = format!(
         "SELECT DISTINCT j.{} FROM {}.{} j WHERE j.{} IN ({})",
         catalog::quote_ident(&spec.foreign_key),
         catalog::quote_ident(&through.schema),
         catalog::quote_ident(&through.table),
         catalog::quote_ident(&through.through_key),
-        key_list(child_keys),
+        key_list_typed(child_keys, &through_key_shape),
     );
     let mut rows = conn
         .text_query(&sql)
@@ -488,10 +511,30 @@ pub async fn parents_through(
 /// The values come from the source itself, and are emitted through the same
 /// literal rules the chunked load uses so a number stays a number and anything
 /// else is quoted and escaped.
+#[cfg(test)]
 pub(crate) fn key_list(keys: &[Value]) -> String {
+    key_list_typed(keys, &crate::typemap::ValueShape::Text)
+}
+
+/// Parent keys as SQL literals matching the column's declared shape.
+///
+/// Binary keys arrive as base64 strings from `catalog::build_document`; quoting
+/// them as ASCII text would compare base64 characters against raw bytes and
+/// silently match zero rows.
+pub(crate) fn key_list_typed(keys: &[Value], shape: &crate::typemap::ValueShape) -> String {
     keys.iter()
         .map(|k| match k {
             Value::Number(n) => n.to_string(),
+            Value::String(s) if matches!(shape, crate::typemap::ValueShape::Bytes) => {
+                use base64::Engine as _;
+                match base64::engine::general_purpose::STANDARD.decode(s) {
+                    Ok(bytes) => {
+                        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        format!("x'{hex}'")
+                    }
+                    Err(_) => catalog::quote_str(s),
+                }
+            }
             Value::String(s) => catalog::quote_str(s),
             other => catalog::quote_str(&other.to_string()),
         })
@@ -535,7 +578,7 @@ mod tests {
     fn the_read_is_ordered_capped_and_filtered_inside_the_window() {
         let mut spec = spec();
         spec.max_rows = Some(5);
-        let sql = fetch_statement(&spec, &schema(), &[json!(1), json!(2)]);
+        let sql = fetch_statement(&spec, &schema(), &[json!(1), json!(2)], &ValueShape::Int);
         assert!(
             sql.contains("PARTITION BY t.`parent_id` ORDER BY t.`id`"),
             "the same rows have to come back twice running: {sql}"
@@ -555,7 +598,7 @@ mod tests {
 
     #[test]
     fn without_a_cap_nothing_is_dropped() {
-        let sql = fetch_statement(&spec(), &schema(), &[json!(1)]);
+        let sql = fetch_statement(&spec(), &schema(), &[json!(1)], &ValueShape::Int);
         assert!(!sql.contains("pg2osync_rn <="), "{sql}");
         assert!(
             sql.contains("ORDER BY r.pg2osync_fk, r.pg2osync_rn"),
@@ -568,7 +611,7 @@ mod tests {
         let mut spec = spec();
         spec.columns = Some(vec!["id".into()]);
         let projected = project(&spec, &schema());
-        let sql = fetch_statement(&spec, &projected, &[json!(1)]);
+        let sql = fetch_statement(&spec, &projected, &[json!(1)], &ValueShape::Int);
         assert!(
             sql.contains("SELECT t.`id`, t.`parent_id` AS pg2osync_fk"),
             "{sql}"
@@ -643,7 +686,7 @@ mod tests {
     fn a_many_to_many_collection_is_the_same_read_with_one_join() {
         let mut spec = through_spec();
         spec.max_rows = Some(3);
-        let sql = fetch_statement(&spec, &schema(), &[json!(1), json!(2)]);
+        let sql = fetch_statement(&spec, &schema(), &[json!(1), json!(2)], &ValueShape::Int);
         assert!(
             sql.contains(JOINED),
             "the junction joins the child on the child's own key: {sql}"
@@ -692,14 +735,15 @@ mod tests {
     #[test]
     fn an_intermediate_reads_its_key_beside_its_projection() {
         assert!(
-            !fetch_statement(&spec(), &schema(), &[json!(1)]).contains("pg2osync_ek"),
+            !fetch_statement(&spec(), &schema(), &[json!(1)], &ValueShape::Int)
+                .contains("pg2osync_ek"),
             "no second level, no key"
         );
         let mut spec = intermediate();
         spec.exclude_columns = vec!["id".into()];
         spec.max_rows = Some(2);
         let projected = project(&spec, &schema());
-        let sql = fetch_statement(&spec, &projected, &[json!(1)]);
+        let sql = fetch_statement(&spec, &projected, &[json!(1)], &ValueShape::Int);
         assert!(
             sql.contains("SELECT t.`parent_id`, t.`parent_id` AS pg2osync_fk"),
             "the projection still leaves the key out: {sql}"
@@ -731,7 +775,12 @@ mod tests {
 
     #[test]
     fn the_walk_up_reads_the_intermediate_by_its_key() {
-        let sql = walk_up_statement(&intermediate(), "id", &[json!(10), json!(11)]);
+        let sql = walk_up_statement(
+            &intermediate(),
+            "id",
+            &[json!(10), json!(11)],
+            &ValueShape::Int,
+        );
         assert_eq!(
             sql,
             "SELECT DISTINCT c.`parent_id` FROM `shop`.`items` c \
@@ -743,6 +792,15 @@ mod tests {
     fn keys_are_literals_of_their_own_type() {
         assert_eq!(key_list(&[json!(7), json!(8)]), "7, 8");
         assert_eq!(key_list(&[json!("O'Hara")]), "'O''Hara'");
+        assert_eq!(
+            key_list_typed(&[json!("AP8Q")], &ValueShape::Bytes),
+            "x'00ff10'"
+        );
+        let sql = fetch_statement(&spec(), &schema(), &[json!("AP8Q")], &ValueShape::Bytes);
+        assert!(
+            sql.contains("WHERE t.`parent_id` IN (x'00ff10')"),
+            "binary parent keys must be encoded as hex literals: {sql}"
+        );
     }
 
     #[test]

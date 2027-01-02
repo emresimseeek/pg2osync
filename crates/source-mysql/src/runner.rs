@@ -213,6 +213,8 @@ impl MySqlSource {
             (Some(crate::gtid::GtidPosition::MySql(set)), false, true) => set.encode(),
             _ => None,
         };
+        let mut awaiting_initial_rotate =
+            by_gtid.is_some() || (support.mariadb && tracking && self.cfg.gtid_resume.is_some());
         match by_gtid {
             Some(sids) => {
                 if let Some(position) = &self.cfg.gtid_resume {
@@ -297,16 +299,22 @@ impl MySqlSource {
                 }
                 binlog::T_ROTATE => {
                     // The server opens every dump with a rotate naming the file
-                    // being resumed, which has moved nothing: acting on it would
-                    // reset the position to that event's own and throw away
-                    // table registrations that are still valid.
+                    // being resumed, which has moved nothing on coordinate
+                    // resumes. On a GTID resume after failover the replica may
+                    // reuse the same filename at a lower offset, so take the
+                    // opening rotate's coordinate once.
                     if let Some(rot) = binlog::parse_rotate(body)
-                        && rot.next_file != current_file
+                        && should_apply_rotate(
+                            &rot.next_file,
+                            &current_file,
+                            awaiting_initial_rotate,
+                        )
                     {
                         tracing::info!(target: "pg2osync::source",
                             "binlog rotated to {}", rot.next_file);
                         current_file = rot.next_file;
                         current_pos = rot.position as u32;
+                        awaiting_initial_rotate = false;
                         // table ids are only valid within one binlog file
                         registered.clear();
                     }
@@ -436,7 +444,18 @@ impl MySqlSource {
                                 tx_visible = false;
                                 xa_active = false;
                                 tx_touched_table = None;
-                                if pending.is_empty() {
+                                if pending.is_empty() && txn_open {
+                                    tx.send(ChangeEvent::Transaction(
+                                        TransactionBoundary::Commit {
+                                            position: Some(catalog::position(
+                                                &current_file,
+                                                end_pos,
+                                            )),
+                                            commit_ts_micros: 0,
+                                        },
+                                    ))
+                                    .await
+                                    .map_err(|_| MySqlError::ChannelClosed)?;
                                     txn_open = false;
                                 }
                             }
@@ -447,20 +466,69 @@ impl MySqlSource {
                         // keep every document of a table the source emptied
                         if let Some((schema, table)) = binlog::truncated_table(&q.sql, &q.database)
                         {
-                            if self.is_configured(&schema, &table) {
-                                tx.send(ChangeEvent::TableTruncated {
-                                    schema,
-                                    table,
-                                    version: Some(version_at(&current_file, end_pos)),
-                                })
-                                .await
-                                .map_err(|_| MySqlError::ChannelClosed)?;
-                                continue;
+                            match classify_truncate(&self.cfg, &schema, &table) {
+                                TruncateAction::ConfiguredParent => {
+                                    tx.send(ChangeEvent::TableTruncated {
+                                        schema,
+                                        table,
+                                        version: Some(version_at(&current_file, end_pos)),
+                                    })
+                                    .await
+                                    .map_err(|_| MySqlError::ChannelClosed)?;
+                                    continue;
+                                }
+                                TruncateAction::RefreshParent(parent) => {
+                                    let child_key = (schema.clone(), table.clone());
+                                    pending.discard_table(&child_key);
+                                    tx.send(ChangeEvent::TableTruncated {
+                                        schema,
+                                        table,
+                                        version: Some(version_at(&current_file, end_pos)),
+                                    })
+                                    .await
+                                    .map_err(|_| MySqlError::ChannelClosed)?;
+                                    // TRUNCATE is a QUERY event with no XID; wrap
+                                    // the refresh in Begin/Commit so the engine
+                                    // flushes it and advances the checkpoint even
+                                    // when no other transaction follows.
+                                    if !txn_open {
+                                        tx.send(ChangeEvent::Transaction(
+                                            TransactionBoundary::Begin {
+                                                position: catalog::position(&current_file, end_pos),
+                                            },
+                                        ))
+                                        .await
+                                        .map_err(|_| MySqlError::ChannelClosed)?;
+                                    }
+                                    refresh_all_parents(
+                                        &self.cfg,
+                                        &parent,
+                                        &mut admin,
+                                        &tx,
+                                        Some(version_at(&current_file, end_pos)),
+                                    )
+                                    .await?;
+                                    tx.send(ChangeEvent::Transaction(
+                                        TransactionBoundary::Commit {
+                                            position: Some(catalog::position(
+                                                &current_file,
+                                                end_pos,
+                                            )),
+                                            commit_ts_micros: 0,
+                                        },
+                                    ))
+                                    .await
+                                    .map_err(|_| MySqlError::ChannelClosed)?;
+                                    txn_open = false;
+                                    continue;
+                                }
+                                TruncateAction::Ignored => {
+                                    // a truncate we decline to act on is worth naming:
+                                    // silence here reads exactly like a decoding fault
+                                    tracing::debug!(target: "pg2osync::source",
+                                        "TRUNCATE of unconfigured table {schema}.{table} ignored");
+                                }
                             }
-                            // a truncate we decline to act on is worth naming:
-                            // silence here reads exactly like a decoding fault
-                            tracing::debug!(target: "pg2osync::source",
-                                "TRUNCATE of unconfigured table {schema}.{table} ignored");
                         }
                         if let Some((schema, table)) = binlog::dropped_table(&q.sql, &q.database)
                             && self.is_configured(&schema, &table)
@@ -614,7 +682,12 @@ impl MySqlSource {
                 binlog::T_HEARTBEAT => {
                     // Never confirm a position past pending rows or an open
                     // transaction / XA group.
-                    if pending.is_empty() && !xa_active && tx_touched_table.is_none() {
+                    if heartbeat_can_confirm(
+                        txn_open,
+                        pending.is_empty(),
+                        xa_active,
+                        tx_touched_table.is_some(),
+                    ) {
                         tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
                             position: Some(catalog::position(&current_file, end_pos)),
                             commit_ts_micros: 0,
@@ -1277,6 +1350,154 @@ async fn flush_pending(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TruncateAction {
+    ConfiguredParent,
+    RefreshParent((String, String)),
+    Ignored,
+}
+
+fn classify_truncate(cfg: &MySqlSourceConfig, schema: &str, table: &str) -> TruncateAction {
+    let key = (schema.to_string(), table.to_string());
+    // Child, junction and aggregate tables are also listed in `tables` so the
+    // stream admits them; check `child_parents` first so their TRUNCATE
+    // refreshes the parent instead of being dropped as an unmapped table.
+    if let Some(parent) = cfg.child_parents.get(&key) {
+        return TruncateAction::RefreshParent(parent.clone());
+    }
+    if cfg.tables.snapshot().tables.contains(&key) {
+        return TruncateAction::ConfiguredParent;
+    }
+    TruncateAction::Ignored
+}
+
+/// Re-read every row of a parent table after one of its child, junction or
+/// aggregate tables was truncated, so embedded arrays and counts drop stale rows.
+async fn refresh_all_parents(
+    cfg: &MySqlSourceConfig,
+    table: &(String, String),
+    conn: &mut MySqlConnection,
+    tx: &pg2osync_core::EventSender,
+    version: Option<u64>,
+) -> Result<()> {
+    let specs = cfg.children.get(table).cloned().unwrap_or_default();
+    let aggregates = cfg.aggregates.get(table).cloned().unwrap_or_default();
+    if specs.is_empty() && aggregates.is_empty() {
+        return Ok(());
+    }
+    let resolved = catalog::table_schema(conn, &table.0, &table.1, false).await?;
+    if resolved.pk_columns.is_empty() {
+        return Err(MySqlError::Config(format!(
+            "cannot refresh {}.{} after child TRUNCATE: table has no primary key",
+            table.0, table.1
+        )));
+    }
+    tracing::warn!(target: "pg2osync::source",
+        "child table of {}.{} was truncated; refreshing parent documents in chunks of {}",
+        table.0, table.1, PENDING_FLUSH_ROWS);
+
+    let select_cols = resolved
+        .columns
+        .iter()
+        .map(|c| catalog::quote_ident(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted_pks: Vec<String> = resolved
+        .pk_columns
+        .iter()
+        .map(|c| catalog::quote_ident(c))
+        .collect();
+    let order_by = quoted_pks.join(", ");
+    let mut cursor: Option<Vec<String>> = None;
+
+    loop {
+        let where_clause = match &cursor {
+            Some(vals) => format!(" WHERE {}", crate::load::after_predicate(&quoted_pks, vals)),
+            None => String::new(),
+        };
+        let sql = format!(
+            "SELECT {select_cols} FROM {}.{}{where_clause} \
+             ORDER BY {order_by} LIMIT {PENDING_FLUSH_ROWS}",
+            catalog::quote_ident(&table.0),
+            catalog::quote_ident(&table.1),
+        );
+        let mut rows = conn
+            .text_query(&sql)
+            .await
+            .catalog_ctx(|| format!("parent refresh failed for {}.{}", table.0, table.1))?;
+        let mut emitted: Vec<RowChange> = Vec::new();
+        let mut last_cursor: Option<Vec<String>> = None;
+        while let Some(row) = rows.next().await? {
+            last_cursor = crate::load::key_literals(&resolved, &row);
+            let (doc, pk) = catalog::build_document(&resolved, &row);
+            emitted.push(RowChange {
+                schema: table.0.clone(),
+                table: table.1.clone(),
+                kind: RowKind::Insert { pk, doc },
+                version,
+            });
+        }
+        if emitted.is_empty() {
+            break;
+        }
+        let fetched_len = emitted.len();
+        for spec in &specs {
+            let keys: Vec<Value> = emitted.iter().map(|r| r.pk().clone()).collect();
+            let by_key = crate::children::fetch_many(spec, conn, &keys).await?;
+            let mut cut = 0usize;
+            let mut duplicates = pg2osync_core::children::Duplicates::default();
+            for change in emitted.iter_mut() {
+                let key = change.pk().clone();
+                let Some(doc) = change.doc_mut() else {
+                    continue;
+                };
+                let (arr, total) = match by_key.get(&pg2osync_core::children::key_lookup(&key)) {
+                    Some((arr, total)) => (arr.clone(), *total),
+                    None => (Value::Array(Vec::new()), 0),
+                };
+                let applied = pg2osync_core::children::apply_collection(doc, spec, arr, total);
+                if applied.truncated {
+                    cut += 1;
+                }
+                duplicates.record(spec, &key, applied.matched);
+            }
+            if let Some(message) = duplicates.message(spec) {
+                tracing::warn!(target: "pg2osync::source", "{message}");
+            }
+            if cut > 0 {
+                tracing::warn!(target: "pg2osync::source",
+                    "{cut} document(s) embed only max_rows of {}, and say so in {} and {}",
+                    spec.qualified(), spec.truncated_field(), spec.total_field());
+            }
+            let mut collections: Vec<&mut Value> = emitted
+                .iter_mut()
+                .filter_map(|change| change.doc_mut())
+                .filter_map(|doc| doc.get_mut(&spec.field))
+                .collect();
+            crate::children::attach_second_level(spec, conn, &mut collections).await?;
+        }
+        crate::aggregate::attach_aggregates(conn, &aggregates, &mut emitted).await?;
+        for change in emitted {
+            tx.send(ChangeEvent::Row(change))
+                .await
+                .map_err(|_| MySqlError::ChannelClosed)?;
+        }
+        if fetched_len < PENDING_FLUSH_ROWS || last_cursor.is_none() {
+            break;
+        }
+        // Flush intermediate pages without advancing the checkpoint so large
+        // parent tables stay bounded in memory.
+        tx.send(ChangeEvent::Transaction(TransactionBoundary::Commit {
+            position: None,
+            commit_ts_micros: 0,
+        }))
+        .await
+        .map_err(|_| MySqlError::ChannelClosed)?;
+        cursor = last_cursor;
+    }
+    Ok(())
+}
+
 /// The event between its 19-byte header and the checksum the server appends.
 ///
 /// Validate one binlog dump packet (OK marker, header, event size, and body
@@ -1491,6 +1712,25 @@ fn primary_key(
     } else {
         Value::Object(key)
     })
+}
+
+/// Whether a `T_HEARTBEAT` may emit a position-advancing `Commit`.
+///
+/// An open transaction (`txn_open`) may already have recorded its GTID at its
+/// opening event before any configured table row arrives, so confirming past
+/// it would checkpoint an unwritten transaction.
+fn heartbeat_can_confirm(
+    txn_open: bool,
+    pending_empty: bool,
+    xa_active: bool,
+    touched_table: bool,
+) -> bool {
+    !txn_open && pending_empty && !xa_active && !touched_table
+}
+
+/// Whether a `T_ROTATE` event should replace `current_file` and `current_pos`.
+fn should_apply_rotate(next_file: &str, current_file: &str, awaiting_initial_rotate: bool) -> bool {
+    awaiting_initial_rotate || next_file != current_file
 }
 
 #[cfg(test)]
@@ -1872,5 +2112,76 @@ mod tests {
         assert!(body.is_empty());
         assert!(*rx.borrow());
         assert!(signalled);
+    }
+
+    #[test]
+    fn classify_truncate_distinguishes_parent_child_and_unconfigured() {
+        let mut cfg = MySqlSourceConfig {
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "u".into(),
+            password: "p".into(),
+            server_id: 1,
+            tables: pg2osync_core::tables::SharedTables::new(pg2osync_core::tables::TableSet {
+                tables: vec![
+                    ("shop".into(), "orders".into()),
+                    ("shop".into(), "order_items".into()),
+                ],
+                ..Default::default()
+            }),
+            start_file: None,
+            start_pos: 0,
+            tls: pg2osync_tls::TlsSettings::default(),
+            children: HashMap::new(),
+            aggregates: HashMap::new(),
+            child_parents: [(
+                ("shop".into(), "order_items".into()),
+                ("shop".into(), "orders".into()),
+            )]
+            .into_iter()
+            .collect(),
+            gtid: None,
+            gtid_resume: None,
+            version_base: 0,
+            on_connected: None,
+            waiting_for_commit: None,
+        };
+        assert_eq!(
+            classify_truncate(&cfg, "shop", "orders"),
+            TruncateAction::ConfiguredParent
+        );
+        assert_eq!(
+            classify_truncate(&cfg, "shop", "order_items"),
+            TruncateAction::RefreshParent(("shop".into(), "orders".into()))
+        );
+        assert_eq!(
+            classify_truncate(&cfg, "shop", "other"),
+            TruncateAction::Ignored
+        );
+        cfg.child_parents.clear();
+        assert_eq!(
+            classify_truncate(&cfg, "shop", "order_items"),
+            TruncateAction::ConfiguredParent
+        );
+    }
+
+    #[test]
+    fn heartbeat_does_not_confirm_open_transaction() {
+        assert!(!heartbeat_can_confirm(true, true, false, false));
+        assert!(!heartbeat_can_confirm(false, false, false, false));
+        assert!(!heartbeat_can_confirm(false, true, true, false));
+        assert!(!heartbeat_can_confirm(false, true, false, true));
+        assert!(heartbeat_can_confirm(false, true, false, false));
+    }
+
+    #[test]
+    fn rotate_resets_cursor_on_initial_gtid_resume_even_with_same_filename() {
+        assert!(should_apply_rotate("binlog.000001", "binlog.000001", true));
+        assert!(!should_apply_rotate(
+            "binlog.000001",
+            "binlog.000001",
+            false
+        ));
+        assert!(should_apply_rotate("binlog.000002", "binlog.000001", false));
     }
 }

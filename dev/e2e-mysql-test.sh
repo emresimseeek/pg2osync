@@ -3040,5 +3040,165 @@ TOML
   vis_cleanup
 fi
 
+say "child TRUNCATE refreshes parents without a following transaction"
+CTCONFIG=$(mktemp /tmp/pg2osync-ct.XXXXXX)
+CTSID=990041
+cat > "$CTCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $CTSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 34))"
+
+[sync.ct_parent]
+table = "sourcedb.ct_parent"
+index = "e2e_mysql_ct"
+
+[[sync.ct_parent.children]]
+table = "sourcedb.ct_child"
+field = "items"
+foreign_key = "parent_id"
+TOML
+my "DROP TABLE IF EXISTS ct_child, ct_parent; CREATE TABLE ct_parent(id int PRIMARY KEY, name varchar(16)); CREATE TABLE ct_child(id int PRIMARY KEY, parent_id int, sku varchar(16), INDEX(parent_id)); INSERT INTO ct_parent VALUES (1,'one'); INSERT INTO ct_child VALUES (10,1,'a'),(11,1,'b');"
+curl -s -XDELETE "$OS/e2e_mysql_ct?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$CTSID?ignore_unavailable=true" > /dev/null
+sync_spawn "$CTCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_len e2e_mysql_ct 1 items)" = "2" ] && break
+  sleep 0.5
+done
+check "child rows loaded before TRUNCATE" "$(os_len e2e_mysql_ct 1 items)" "2"
+ct_ckpt_before=$(curl -s "$OS/.pg2osync_meta/_doc/mysql-$CTSID" | jqf "(d.get('_source') or {}).get('position','')")
+my "TRUNCATE TABLE ct_child;"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_len e2e_mysql_ct 1 items)" = "0" ] && break
+  sleep 0.5
+done
+ct_ckpt_after=""
+for _ in $(seq 1 20); do
+  ct_ckpt_after=$(curl -s "$OS/.pg2osync_meta/_doc/mysql-$CTSID" | jqf "(d.get('_source') or {}).get('position','')")
+  [ -n "$ct_ckpt_after" ] && [ "$ct_ckpt_after" != "$ct_ckpt_before" ] && break
+  sleep 0.25
+done
+stop_sync
+check "child TRUNCATE cleared parent items with no following transaction" "$(os_len e2e_mysql_ct 1 items)" "0"
+if [ -n "$ct_ckpt_after" ] && [ "$ct_ckpt_after" != "$ct_ckpt_before" ]; then
+  ok "checkpoint advanced after child TRUNCATE ($ct_ckpt_before -> $ct_ckpt_after)"
+else
+  bad "checkpoint did not advance after child TRUNCATE ($ct_ckpt_before -> $ct_ckpt_after)"
+fi
+my "DROP TABLE IF EXISTS ct_child, ct_parent;"
+rm -f "$CTCONFIG"
+
+say "BINARY(16) key ending in 0x00 with children"
+BKCONFIG=$(mktemp /tmp/pg2osync-bk.XXXXXX)
+BKSID=990042
+cat > "$BKCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $BKSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 35))"
+
+[sync.bk_parent]
+table = "sourcedb.bk_parent"
+index = "e2e_mysql_bk"
+
+[[sync.bk_parent.children]]
+table = "sourcedb.bk_child"
+field = "items"
+foreign_key = "parent_id"
+TOML
+BKZERO="00112233445566778899aabbccddee00"
+BKID=$(python3 -c "import base64; print(base64.b64encode(bytes.fromhex('$BKZERO')).decode())")
+BKID_ENC=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$BKID', safe=''))")
+my "DROP TABLE IF EXISTS bk_child, bk_parent; CREATE TABLE bk_parent(id binary(16) PRIMARY KEY, name varchar(16)); CREATE TABLE bk_child(id int PRIMARY KEY, parent_id binary(16), sku varchar(16), INDEX(parent_id)); INSERT INTO bk_parent VALUES (UNHEX('$BKZERO'),'z'); INSERT INTO bk_child VALUES (1,UNHEX('$BKZERO'),'loaded');"
+curl -s -XDELETE "$OS/e2e_mysql_bk?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$BKSID?ignore_unavailable=true" > /dev/null
+sync_spawn "$BKCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_mysql_bk)" = "1" ] && break
+  sleep 0.5
+done
+check "BINARY(16) ending in 0x00 finds child on load" \
+  "$(curl -s "$OS/e2e_mysql_bk/_doc/$BKID_ENC" | jqf "len((d.get('_source') or {}).get('items') or [])")" "1"
+my "INSERT INTO bk_child VALUES (2,UNHEX('$BKZERO'),'streamed');"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(curl -s "$OS/e2e_mysql_bk/_doc/$BKID_ENC" | jqf "len((d.get('_source') or {}).get('items') or [])")" = "2" ] && break
+  sleep 0.5
+done
+check "BINARY(16) ending in 0x00 finds child on stream" \
+  "$(curl -s "$OS/e2e_mysql_bk/_doc/$BKID_ENC" | jqf "len((d.get('_source') or {}).get('items') or [])")" "2"
+my "UPDATE bk_parent SET name='z2' WHERE id=UNHEX('$BKZERO');"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(curl -s "$OS/e2e_mysql_bk/_doc/$BKID_ENC" | jqf "(d.get('_source') or {}).get('name')")" = "z2" ] && break
+  sleep 0.5
+done
+stop_sync
+check "streamed parent UPDATE keeps same _id with trailing 0x00" "$(os_count e2e_mysql_bk)" "1"
+my "DROP TABLE IF EXISTS bk_child, bk_parent;"
+rm -f "$BKCONFIG"
+
+say "ENUM with 300 labels followed by another column"
+ENCONFIG=$(mktemp /tmp/pg2osync-en.XXXXXX)
+ENSID=990043
+ENLABELS=$(python3 -c "print(','.join(f\"'v{i}'\" for i in range(1, 301)))")
+cat > "$ENCONFIG" <<TOML
+[source]
+flavor = "mysql"
+url_env = "PG2OSYNC_MYSQL_URL"
+server_id = $ENSID
+
+[target]
+url = "$OS"
+flavor = "$TARGET_FLAVOR"
+
+[metrics]
+bind = "127.0.0.1:$((PORT_BASE + 36))"
+
+[sync.en_probe]
+table = "sourcedb.en_probe"
+index = "e2e_mysql_en"
+TOML
+my "DROP TABLE IF EXISTS en_probe; CREATE TABLE en_probe(id int PRIMARY KEY, e enum($ENLABELS), n int); INSERT INTO en_probe VALUES (1,'v257',42);"
+curl -s -XDELETE "$OS/e2e_mysql_en?ignore_unavailable=true" > /dev/null
+curl -s -XDELETE "$OS/.pg2osync_meta/_doc/mysql-$ENSID?ignore_unavailable=true" > /dev/null
+sync_spawn "$ENCONFIG"
+for _ in $(seq 1 60); do
+  refresh
+  [ "$(os_count e2e_mysql_en)" = "1" ] && break
+  sleep 0.5
+done
+my "INSERT INTO en_probe VALUES (2,'v258',99);"
+for _ in $(seq 1 40); do
+  refresh
+  [ "$(os_count e2e_mysql_en)" = "2" ] && break
+  sleep 0.5
+done
+stop_sync
+check "wide ENUM loaded label" "$(os_field e2e_mysql_en 1 e)" "v257"
+check "wide ENUM loaded next column" "$(os_field e2e_mysql_en 1 n)" "42"
+check "wide ENUM streamed label" "$(os_field e2e_mysql_en 2 e)" "v258"
+check "wide ENUM streamed next column" "$(os_field e2e_mysql_en 2 n)" "99"
+my "DROP TABLE IF EXISTS en_probe;"
+rm -f "$ENCONFIG"
+
 printf "\n\033[1mRESULT: %d passed, %d failed\033[0m\n" "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
